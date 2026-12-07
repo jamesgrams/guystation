@@ -6,10 +6,11 @@ var QUIT_TIME = 2500; // Time to hold escape to quit a game
 var SCREENCAST_TIME = 5000; // Time to hold enter to screencast a game in fullscreen.
 var GAMEPAD_INTERVAL = 500;
 var GAMEPAD_INPUT_INTERVAL = 10;
+var SCREENCAST_GAMEPAD_INPUT_INTERVAL = 4;
 var REDRAW_INTERVAL = 10000;
 var FOCUS_NEXT_INTERVAL = 500;
 var BLOCK_MENU_MOVE_INTERVAL = 250;
-var SEND_INPUT_TIME = 1000;
+var GAMEPAD_AXIS_REFRESH_INTERVAL = 1000;
 var BROWSER_ADDRESS_HEARTBEAT_TIME = 500;
 var TABS_HEARTBEAT_TIME = 500;
 var SEARCH_TIMEOUT_TIME = 350;
@@ -30,7 +31,8 @@ var RELOAD_MESSAGES_INTERVAL = 5000;
 var CHATTING_MESSAGES_INTERVAL = 1000;
 var SCREENCAST_AXIS_FUZZINESS = 15;
 var MAX_JOYSTICK_VALUE = 128;
-var MOUSE_MOVE_SEND_INTERVAL = 100;
+// Pipeline a few frames across a round trip and coalesce further movement locally.
+var MAX_UNACKED_MOUSE_MOVES = 3;
 var AXIS_MIN_TO_BE_BUTTON = 0.5; // we have to be at least 0.5 beyond the last value to set
 var EZ_AXIS_ALLOW_FOR_NEXT_INPUT = 0.2; // we will set the last value within this much (allowing for another set), or when we set
 var CHANGES_DETECTED = "Changes detected";
@@ -340,7 +342,9 @@ var DEFAULT_KEY_MAPPING_LANDSCAPE = [{"key":"▲","x":143,"y":152},{"key":"◀",
 var CONTROLS_SET_MESSAGE = "Controls set for player";
 var COULD_NOT_SET_CONTROLS_MESSAGE = "Could not set controls";
 var SCALE_DOWN_TIMEOUT = 1000;
-var SCALE_OPTIONS = [1,1.5,2,3,4,6]; // 1080p, 720p, 540p, 360p, 270p, 180p
+var AUTO_SCALE = "Auto (up to 720p)"; // Stored preference and value sent to streaming peers.
+var AUTO_SCALE_LABEL = "Auto";
+var SCALE_OPTIONS = [AUTO_SCALE, 1, 1.5, 2, 3, 4, 6];
 var CONTROLLER_CONNECT_OPTIONS = ["auto",0,1,2,3,4];
 var MAX_TOUCH_COUNT = 3;
 var VIDEO_DETECTION_WIDTH = 1920;
@@ -392,17 +396,20 @@ var messages = [];
 var fetchedMessages = false;
 var swRegistration;
 var autoplayMedia = false; // manually force autoplay on remote media
-var scaleDownByTimeouts = {};
 var fullscreenPip = false;
 var voiceRecording = false;
 var rtmpRecorder = null;
 var rtmpStatusInterval = null;
 var currentConnectedVirtualControllers = 0;
+var screencastPadSlots = [];
+var autoExpandScreencastPads = false;
+var screencastViewerId;
 var touchCount = 0;
 var touchDirection = null;
 var screencastCounter = 0;
 var sendChannel = null;
-var gamepadInputCounter = 0;
+var stopScreencastPointer;
+var lastGamepadAxisRefresh = 0;
 var didRestart = false;
 var didGetStream = false;
 var captureInterval = null;
@@ -837,7 +844,7 @@ function load() {
         endRequest();
         resetBubbleScreenshots();
         startTime();
-        gamePadInterval = setInterval(pollGamepads, GAMEPAD_INTERVAL);
+        setTimeout(manageGamepadInput, GAMEPAD_INTERVAL);
         addDog();
         document.body.onclick = closeMenu;
         document.querySelector("#functions").onclick = function(e) {
@@ -873,7 +880,7 @@ function load() {
         } );
         // Check for new messages every second
         var reloadMessages = function() {
-            makeRequest( "GET", "/message", {}, function(responseText) {
+            makeRequest( "GET", "/message", { omitSystems: true }, function(responseText) {
                 var response = JSON.parse(responseText);
                 if( JSON.stringify(messages) != JSON.stringify(response.messages) ) {
                     var maxId = messages.length ? messages[messages.length-1].id : -1;
@@ -1141,15 +1148,12 @@ function enableControls() {
             if( event.key === "SoftRight" && buttonsUp["SoftRight"] ) {
                 buttonsUp["SoftRight"] = false;
                 if( document.fullscreenElement ) {
-                    if( !window.localStorage.guystationScaleDownFactor ) {
-                        window.localStorage.guystationScaleDownFactor = "1";
-                    }
-                    var sdIndex = SCALE_OPTIONS.indexOf( parseFloat(window.localStorage.guystationScaleDownFactor) );
+                    var sdIndex = SCALE_OPTIONS.indexOf(savedScreencastScale());
                     sdIndex ++;
                     if( sdIndex >= SCALE_OPTIONS.length ) sdIndex = 0;
                     window.localStorage.guystationScaleDownFactor = SCALE_OPTIONS[sdIndex];
-                    createToast("Scale set to " + SCALE_OPTIONS[sdIndex]);
-                    makeRequest( "POST", "/screencast/scale", { id: socket.id, factor: window.localStorage.guystationScaleDownFactor } );
+                    createToast("Scale set to " + (SCALE_OPTIONS[sdIndex] === AUTO_SCALE ? AUTO_SCALE_LABEL : SCALE_OPTIONS[sdIndex]));
+                    makeRequest( "POST", "/screencast/scale", { id: socket.id, omitSystems: true, factor: window.localStorage.guystationScaleDownFactor } );
                 }
                 else if( document.querySelector("#remote-screencast-form") ) {
                     fullscreenVideo( document.querySelector("#remote-screencast-form video") );
@@ -3358,9 +3362,9 @@ function displayBrowserControls() {
         // start letting the server know we exist after it is now looking for us i.e. won't accept another connection
         // (serverSocketId is set)
         resetCancelStreamingInterval = setInterval( function() {
-            makeRequest( "GET", "/screencast/reset-cancel", { id: socket.id } );
+            makeRequest( "GET", "/screencast/reset-cancel", { id: socket.id, omitSystems: true } );
         }, RESET_CANCEL_STREAMING_INTERVAL );
-        connectToSignalServer(false);
+        connectToSignalServer(false, video.querySelector("video"));
     }, function(responseText) { standardFailure(responseText, true) } );
     form.appendChild(video);
 
@@ -3370,7 +3374,7 @@ function displayBrowserControls() {
     browserAddressHeartbeat = setInterval( function() {
         var addressInput = document.querySelector("#address-bar");
         if( addressInput ) {
-            makeRequest( "GET", "/browser/url", {}, function(data) {
+            makeRequest( "GET", "/browser/url", { omitSystems: true }, function(data) {
                 try {
                     if( addressInput ) {
 
@@ -3396,7 +3400,7 @@ function displayBrowserControls() {
     }
     tabsHeartbeat = setInterval( function() {
         if( tabsDiv ) {
-            makeRequest( "GET", "/browser/tabs", {}, function(data) {
+            makeRequest( "GET", "/browser/tabs", { omitSystems: true }, function(data) {
                 try {
                     if( tabsDiv ) {
                         var newTabsDiv = document.createElement("div");
@@ -3909,11 +3913,17 @@ function getAndUpdateCurrentAutoloadProfiles() {
 }
 
 /**
- * Determine if we are on desktop and do not have a gamepad connected.
- * @returns {boolean} - True if we are on a desktop without a gamepad.
+ * Read the browser's gamepad slots, including any empty slots.
  */
-function desktopAndNoClientGamepad() {
-    return !(isTouch()) && (navigator.getGamepads ? ( (navigator.getGamepads() && navigator.getGamepads()[0]) ? false : true) : true);
+function getClientGamepads() {
+    var read = navigator.getGamepads || navigator.webkitGetGamepads;
+    try {
+        return read && read.call(navigator) || [];
+    }
+    catch(err) {
+        if( err.name === "SecurityError" ) return [];
+        throw err;
+    }
 }
 
 /**
@@ -3921,10 +3931,8 @@ function desktopAndNoClientGamepad() {
  * @returns {number} - The default virtual controller count.
  */
 function defaultVirtualControllerCount() {
-    if( desktopAndNoClientGamepad() ) return 0;
     if( isTouch() ) return 1;
-    var gamepads = navigator.getGamepads();
-    return gamepads.filter( el => gamepads[el] ).length;
+    return Math.min(4, Array.from(getClientGamepads()).filter(pad => pad && pad.connected !== false).length);
 }
 
 /**
@@ -4182,19 +4190,19 @@ function displayScreencast( fullscreen, fitscreen, callback ) {
     form.setAttribute("id", "remote-screencast-form");
     form.appendChild(video);
 
-    // we will make sure the server scales down once the video starts - see gotRemoteStream
     // Handle the onchange event for the select scale
-    var scaleMenu = createMenu( parseFloat(window.localStorage.guystationScaleDownFactor), SCALE_OPTIONS, "screencast-scale-select", "Scale Down By", function() {
+    var scaleMenu = createMenu( savedScreencastScale(), SCALE_OPTIONS, "screencast-scale-select", "Scale Down By", function() {
         window.localStorage.guystationScaleDownFactor = this.options[this.selectedIndex].value;
-        makeRequest( "POST", "/screencast/scale", { id: socket.id, factor: window.localStorage.guystationScaleDownFactor } );
+        makeRequest( "POST", "/screencast/scale", { id: socket.id, omitSystems: true, factor: window.localStorage.guystationScaleDownFactor } );
     } );
+    scaleMenu.querySelector('option[value="' + AUTO_SCALE + '"]').text = AUTO_SCALE_LABEL;
 
     // mute box
     var muteBox = createInput( window.localStorage.guystationScreencastMute === "true", "screencast-mute-checkbox", "Mute", "checkbox"  );
     var muteBoxInput = muteBox.querySelector("input");
     muteBoxInput.onchange = function() {
         window.localStorage.guystationScreencastMute = muteBoxInput.checked;
-        makeRequest( "POST", "/screencast/mute", { id: socket.id, mute: muteBoxInput.checked } );
+        makeRequest( "POST", "/screencast/mute", { id: socket.id, omitSystems: true, mute: muteBoxInput.checked } );
     }
 
     // remote mode
@@ -4319,23 +4327,43 @@ function displayScreencast( fullscreen, fitscreen, callback ) {
     pipButton.classList.add("screen-button");
     form.appendChild(pipButton);
 
-    var connectController = localStorage.guystationConnectController;
-    if( connectController ) {
-        connectController = parseInt(connectController); // parseInt of "auto" will fail into default
-        if( !connectController && connectController !== 0 ) connectController = defaultVirtualControllerCount();
+    var savedCount = parseInt(localStorage.guystationConnectController);
+    var autoControllers = !Number.isInteger(savedCount);
+    var connectController = autoControllers ? defaultVirtualControllerCount() : savedCount;
+    var viewerId = socket.id;
+    var updatingControllers = false;
+
+    function connectedControllers(responseText, requested) {
+        var count = JSON.parse(responseText).numControllers;
+        currentConnectedVirtualControllers = Number.isInteger(count) ? Math.min(count, requested) : requested;
+        if( currentConnectedVirtualControllers < requested ) createToast("The host could not connect all requested gamepads", "failure");
     }
-    else connectController = defaultVirtualControllerCount();
-    currentConnectedVirtualControllers = connectController;
 
     autoloadEzProfiles( function() {
-        makeRequest( "GET", "/screencast/connect", { id: socket.id, numControllers: connectController }, function() {
+        makeRequest( "GET", "/screencast/connect", { id: viewerId, numControllers: connectController }, function(responseText) {
+            connectedControllers(responseText, connectController);
+            autoExpandScreencastPads = autoControllers && !isTouch();
             // start letting the server know we exist after it is now looking for us i.e. won't accept another connection
             // (serverSocketId is set)
             resetCancelStreamingInterval = setInterval( function() {
-                makeRequest( "GET", "/screencast/reset-cancel", { id: socket.id } );
+                makeRequest( "GET", "/screencast/reset-cancel", { id: viewerId, omitSystems: true } );
+                if( !autoExpandScreencastPads || updatingControllers ) return;
+                var detected = defaultVirtualControllerCount();
+                // Keep existing virtual ports when a physical pad briefly disappears.
+                if( detected === connectController ) return;
+                connectController = detected;
+                if( detected <= currentConnectedVirtualControllers ) return;
+                updatingControllers = true;
+                makeRequest("GET", "/screencast/connect", { id: viewerId, numControllers: detected, omitSystems: true }, function(data) {
+                    updatingControllers = false;
+                    if( video.isConnected && viewerId === screencastViewerId ) connectedControllers(data, detected);
+                }, function() {
+                    updatingControllers = false;
+                    connectController = currentConnectedVirtualControllers;
+                });
             }, RESET_CANCEL_STREAMING_INTERVAL );
             rtmpStatusInterval = setInterval( function() {
-                makeRequest( "GET", "/rtmp/status", {}, function(data) {
+                makeRequest( "GET", "/rtmp/status", { omitSystems: true }, function(data) {
                     try {
                         var rtmp = JSON.parse(data).rtmp;
                         if( rtmp ) {
@@ -4357,9 +4385,8 @@ function displayScreencast( fullscreen, fitscreen, callback ) {
                 } );
             }, RTMP_STATUS_INTERVAL );
 
-            screencastCounter = 0; // reset the screencast counter
-            launchModal( form, function() { stopConnectionToPeer(false, "server"); currentConnectedVirtualControllers = 0; } );
-            connectToSignalServer(false);
+            launchModal( form, function() { stopConnectionToPeer(false, "server"); } );
+            connectToSignalServer(false, video.querySelector("video"));
             if( fullscreen ) fullscreenVideo( video );
             else if(fitscreen) fitscreenVideo();
             if( callback ) callback();
@@ -4454,8 +4481,7 @@ function fullscreenRemoteMedia() {
  * @param {HTMLElement} element - The video element to fullscreen.
  */
 function fullscreenVideo( element ) {
-	let gamepads = navigator.getGamepads();
-    let forceNative = gamepads.filter(el => gamepads[el] ).length ||  (window.localStorage.guystationFsNative && window.localStorage.guystationFsNative !== "false");
+    let forceNative = Array.from(getClientGamepads()).some(pad => pad && pad.connected !== false) || (window.localStorage.guystationFsNative && window.localStorage.guystationFsNative !== "false");
     if( isTouch() && !forceNative ) {
         // this should be for iOS safari
         //element.webkitEnterFullScreen();
@@ -4726,55 +4752,58 @@ function createKeyButton( selected, x, y ) {
         keyButton.style.left = e.touches[0].clientX - squareButtonSideHalf;
         keyButton.style.top = e.touches[0].clientY - squareButtonSideHalf;
     }
-    var curTarget;
-    // changeKey won't be assigned with moveJoystick for the same key
-    var changeKey = function(e) {
-        var correctTouch = Array.from(e.touches).filter( (el) => el.identifier == curTouchIdentifier );
-        if( !correctTouch.length ) return;
-        correctTouch = correctTouch[0];
-        var newTarget = document.elementFromPoint(correctTouch.clientX, correctTouch.clientY);
-        if( curTarget != newTarget &&
-            newTarget.classList.contains("key-button") ) {
-            // keyup for the old target and then keydown for the new target
-            handleKeyButton( curTarget, false, function() { handleKeyButton(newTarget, true); } );
-            curTarget = newTarget;
+    var touchTargets = new Map();
+    keyButton.pressedTouches = new Set();
+    function setTouchTarget(id, next) {
+        var previous = touchTargets.get(id);
+        if( previous === next ) return;
+        if( previous ) {
+            previous.pressedTouches.delete(id);
+            if( !previous.pressedTouches.size ) handleKeyButton(previous, false);
+            touchTargets.delete(id);
+        }
+        if( next ) {
+            if( !next.pressedTouches.size ) handleKeyButton(next, true);
+            next.pressedTouches.add(id);
+            touchTargets.set(id, next);
         }
     }
+    keyButton.ontouchmove = function(e) {
+        for( var touch of e.changedTouches ) {
+            if( !touchTargets.has(touch.identifier) ) continue;
+            var element = document.elementFromPoint(touch.clientX, touch.clientY);
+            var target = element && element.closest(".key-button");
+            if( target && !target.querySelector(".analog-stick") ) setTouchTarget(touch.identifier, target);
+        }
+    };
     keyButton.ontouchstart = function(e) {
         if( document.querySelector(".black-background #action-button:not(.hidden) .fa-arrows-alt") ) {
-            window.addEventListener( "touchmove", dragKey );
+            window.addEventListener("touchmove", dragKey);
         }
-        
-        if( ! document.querySelector(".black-background #edit-button .fa-check") ) {
-            curTouchIdentifier = e.targetTouches[0].identifier;
-            if( keyDisplay.classList.contains("analog") ) {
+        if( document.querySelector(".black-background #edit-button .fa-check") ) return;
+        if( keyDisplay.classList.contains("analog") ) {
+            if( curTouchIdentifier == null ) {
+                curTouchIdentifier = e.changedTouches[0].identifier;
                 moveJoystick(e);
-                window.addEventListener( "touchmove", moveJoystick );
+                window.addEventListener("touchmove", moveJoystick);
             }
-            else {
-                curTarget = keyButton;
-                handleKeyButton( keyButton, true );
-                window.addEventListener( "touchmove", changeKey );
-            }
-            e.preventDefault(); // this is important because otherwise on ios the document gets fake-slide up (momentum scroll)
-            // even though the visuals remain in place, the event touch areas move. You can see this in inspector if you hover over
-            // a button or analog stick element, touch and drag up on the phone - you'll see the box move up like if momentum scroll was enabled.
         }
-    }
-    keyButton.ontouchend = function(e) {
+        else {
+            for( var touch of e.changedTouches ) setTouchTarget(touch.identifier, keyButton);
+        }
+        e.preventDefault(); // Keep iOS from scrolling the controls away from their touch targets.
+    };
+    keyButton.ontouchend = keyButton.ontouchcancel = function(e) {
         window.removeEventListener("touchmove", dragKey);
-        window.removeEventListener("touchmove", changeKey);
-        window.removeEventListener("touchmove", moveJoystick);
-
-        if( ! document.querySelector(".black-background #edit-button .fa-check") ) {
-            if( keyDisplay.classList.contains("analog") ) {
+        for( var touch of e.changedTouches ) {
+            setTouchTarget(touch.identifier, null);
+            if( touch.identifier === curTouchIdentifier ) {
+                window.removeEventListener("touchmove", moveJoystick);
+                curTouchIdentifier = null;
                 moveJoystick();
             }
-            else {
-                handleKeyButton( curTarget, false );
-            }
         }
-    }
+    };
 
     return keyButton;
 }
@@ -4783,20 +4812,17 @@ function createKeyButton( selected, x, y ) {
  * Handle a key button press - either make a request to gamepad or buttons.
  * @param {HTMLElement} keyButton - The key button element.
  * @param {boolean} down - True if the key is down, false if up.
- * @param {Function} callback - The callback function.
  */
-function handleKeyButton(keyButton, down, callback) {
+function handleKeyButton(keyButton, down) {
     var displayValue = keyButton.querySelector(".key-display").innerText;
     // it's a gamepad key
     if( PADCODES[displayValue] ) {
-        socket.emit("/screencast/gamepad", { "event": { "type": 0x01, "code": PADCODES[displayValue], "value": down ? 1 : 0 }, "id": socket.id, "controllerNum": 0, "counter": screencastCounter, "timestamp": Date.now() },
-        function() { if(callback) callback(); } );
+        socket.emit("/screencast/gamepad", { "event": { "type": 0x01, "code": PADCODES[displayValue], "value": down ? 1 : 0 }, "id": socket.id, "controllerNum": 0, "counter": screencastCounter, "timestamp": Date.now() } );
         screencastCounter++;
     }
     // it's a keyboard key
     else {
-        socket.emit("/screencast/buttons", { "down": down, "buttons": [KEYCODES[displayValue]], "counter": screencastCounter, "timestamp": Date.now() },
-        function() { if(callback) callback(); } );
+        socket.emit("/screencast/buttons", { "down": down, "buttons": [KEYCODES[displayValue]], "counter": screencastCounter, "timestamp": Date.now() } );
         screencastCounter++;
     }
 }
@@ -4931,112 +4957,9 @@ function createInteractiveScreencast() {
     video.setAttribute("autoplay", "true");
     video.setAttribute("playsinline", "true");
 
-    var getMousePercentLocation = function(event) {
-        var nativeWidth = video.videoWidth;
-        var nativeHeight = video.videoHeight;
-        var areaWidth = video.offsetWidth;
-        var areaHeight = video.offsetHeight;
-        var actualWidth;
-        var actualHeight;
-        var offsetLeft = 0;
-        var offsetTop = 0;
-        if( nativeWidth/nativeHeight > areaWidth/areaHeight ) {
-            actualWidth = areaWidth;
-            actualHeight = actualWidth * (nativeHeight/nativeWidth);
-            offsetTop = (areaHeight - actualHeight) / 2;
-        }
-        else {
-            actualHeight = areaHeight;
-            actualWidth = actualHeight * (nativeWidth/nativeHeight);
-            offsetLeft = (areaWidth - actualWidth) / 2;
-        }
-        var rect = video.getBoundingClientRect();
-        var x = event.clientX - rect.left;
-        var y = event.clientY - rect.top;
-        var xPercent = (x - offsetLeft)/actualWidth;
-        var yPercent = (y - offsetTop)/actualHeight;
-        return { xPercent: xPercent, yPercent: yPercent };
-    }
-
     video.onclick = function(event) {
         event.preventDefault(); // prevent pausing the video onclick
-    }
-    var lastTouchEvent;
-    var mouseDown = false;
-    var lastMoveSent = 0;
-    video.onmousedown = function(event) {
-        if( !document.querySelector(".black-background #edit-button .fa-check") ) { // dont record clicks if editing the interface
-            if( document.activeElement ) document.activeElement.blur();
-            var mousePercentLocation = getMousePercentLocation(event);
-            var xPercent = mousePercentLocation.xPercent;
-            var yPercent = mousePercentLocation.yPercent;
-            if( xPercent > 0 && yPercent > 0 && xPercent < 1 && yPercent < 1 ) {
-                mouseDown = true;
-                lastMoveSent = Date.now();
-                sendRTCMessage( {"path": "/screencast/mouse", "body": { "down": true, "xPercent": xPercent, "yPercent": yPercent, "button": event.which == 1 ? "left" : event.which == 3 ? "right" : "middle", "counter": screencastCounter, "timestamp": Date.now() } } );
-                screencastCounter++;
-            }
-            try {
-                event.preventDefault();
-            }
-            catch(err) {}
-        }
     };
-    var recordLastTouchEvent = function(event) {
-        lastTouchEvent = event;
-    }
-    video.ontouchstart = function(event) {
-        if( !document.querySelector(".black-background #edit-button .fa-check") ) { // dont record clicks if editing the interface
-            var fakeEvent = { which: 1, clientX: event.targetTouches[0].clientX, clientY: event.targetTouches[0].clientY };
-            video.onmousedown(fakeEvent);
-            recordLastTouchEvent(event);
-            video.addEventListener("touchmove", recordLastTouchEvent);
-            event.preventDefault();
-        }
-    }
-    video.onmousemove = function(event) {
-        if( !document.querySelector(".black-background #edit-button .fa-check") ) { // dont record clicks if editing the interface
-            var now = Date.now();
-            if( now - lastMoveSent > MOUSE_MOVE_SEND_INTERVAL ) {
-                var mousePercentLocation = getMousePercentLocation(event);
-                var xPercent = mousePercentLocation.xPercent;
-                var yPercent = mousePercentLocation.yPercent;
-                if( xPercent > 0 && yPercent > 0 && xPercent < 1 && yPercent < 1 ) {
-                    lastMoveSent = now;
-                    sendRTCMessage( {"path": "/screencast/mouse", "body": { "down": mouseDown, "xPercent": xPercent, "yPercent": yPercent, "button": event.which == 1 ? "left" : event.which == 3 ? "right" : "middle", "counter": screencastCounter, "timestamp": Date.now() } } );
-                    screencastCounter++;
-                }
-                try {
-                    event.preventDefault();
-                }
-                catch(err) {}
-            }
-        }
-    }
-    video.onmouseup = function(event) {
-        if( !document.querySelector(".black-background #edit-button .fa-check") ) { // dont record clicks if editing the interface
-            var mousePercentLocation = getMousePercentLocation(event);
-            var xPercent = mousePercentLocation.xPercent;
-            var yPercent = mousePercentLocation.yPercent;
-            if( xPercent > 0 && yPercent > 0 && xPercent < 1 && yPercent < 1 ) {
-                mouseDown = false;
-                sendRTCMessage( {"path": "/screencast/mouse", "body": { "down": false, "xPercent": xPercent, "yPercent": yPercent, "button": event.which == 1 ? "left" : event.which == 3 ? "right" : "middle", "counter": screencastCounter, "timestamp": Date.now() } } );
-                screencastCounter++;
-            }
-            try {
-                event.preventDefault();
-            }
-            catch(err) {}
-        }
-    };
-    video.ontouchend = function(event) {
-        if( !document.querySelector(".black-background #edit-button .fa-check") ) { // dont record clicks if editing the interface
-            var fakeEvent = { which: 1, clientX: lastTouchEvent.targetTouches[0].clientX, clientY: lastTouchEvent.targetTouches[0].clientY };
-            video.onmouseup(fakeEvent);
-            video.removeEventListener("touchmove", recordLastTouchEvent);
-            event.preventDefault();
-        }
-    }
     video.oncontextmenu = function(event) {
         event.preventDefault();
         return false;
@@ -5051,6 +4974,123 @@ function createInteractiveScreencast() {
         forceRedraw(video);
     });
     return wrapper;
+}
+
+/**
+ * Send positions directly to the host on the ordered signaling socket.
+ * Button transitions carry their own position and supersede any unsent move.
+ */
+function bindScreencastPointer(video) {
+    var pendingMove;
+    var frame;
+    var movesInFlight = 0;
+    var heldButtons = new Set();
+    var lastPosition;
+    var touchId = null;
+    var buttonNames = ["left", "middle", "right"];
+
+    function position(point, clamp) {
+        var rect = video.getBoundingClientRect();
+        if( !rect.width || !rect.height || !video.videoWidth || !video.videoHeight ) return;
+        var scale = Math.min(rect.width / video.videoWidth, rect.height / video.videoHeight);
+        var width = video.videoWidth * scale;
+        var height = video.videoHeight * scale;
+        var x = (point.clientX - rect.left - (rect.width - width) / 2) / width;
+        var y = (point.clientY - rect.top - (rect.height - height) / 2) / height;
+        if( !clamp && (x < 0 || x > 1 || y < 0 || y > 1) ) return;
+        return { xPercent: Math.max(0, Math.min(1, x)), yPercent: Math.max(0, Math.min(1, y)) };
+    }
+
+    function scheduleMove() {
+        if( frame != null || !pendingMove ) return;
+        frame = requestAnimationFrame(function() {
+            frame = null;
+            var event = pendingMove;
+            if( !event ) return;
+            var canControl = socket.connected && !document.querySelector(".black-background #edit-button .fa-check");
+            var point = canControl && position(event, heldButtons.size > 0);
+            if( event.type === "mousemove" ) video.style.cursor = point ? "none" : "";
+            if( point && movesInFlight >= MAX_UNACKED_MOUSE_MOVES ) return;
+            pendingMove = null;
+            if( !point ) return;
+            lastPosition = point;
+            movesInFlight++;
+            socket.emit("/screencast/pointer", point, function() {
+                movesInFlight--;
+                scheduleMove();
+            });
+        });
+    }
+
+    function move(event) {
+        pendingMove = event;
+        scheduleMove();
+    }
+
+    function buttonEvent(point, button, down) {
+        if( !point || !button || down === heldButtons.has(button) ) return;
+        pendingMove = null;
+        lastPosition = point;
+        if( down ) heldButtons.add(button);
+        else heldButtons.delete(button);
+        if( socket.connected ) socket.emit("/screencast/pointer", Object.assign({ button: button, down: down }, point));
+    }
+
+    video.onmousemove = move;
+    video.onmousedown = function(event) {
+        if( document.querySelector(".black-background #edit-button .fa-check") ) return;
+        if( document.activeElement ) document.activeElement.blur();
+        var point = position(event);
+        video.style.cursor = socket.connected && point ? "none" : "";
+        buttonEvent(point, buttonNames[event.button], true);
+        event.preventDefault();
+    };
+    function mouseUp(event) {
+        if( heldButtons.has(buttonNames[event.button]) ) {
+            buttonEvent(position(event, true) || lastPosition, buttonNames[event.button], false);
+        }
+    }
+    function releaseButtons() {
+        heldButtons.forEach(function(button) { buttonEvent(lastPosition, button, false); });
+        pendingMove = null;
+        video.style.cursor = "";
+        touchId = null;
+    }
+    window.addEventListener("mouseup", mouseUp, true);
+    window.addEventListener("blur", releaseButtons);
+
+    // Follow the finger that started the drag while other fingers operate virtual controls.
+    video.ontouchstart = function(event) {
+        if( touchId !== null || document.querySelector(".black-background #edit-button .fa-check") ) return;
+        var touch = event.changedTouches[0];
+        var point = position(touch);
+        if( !point ) return;
+        if( document.activeElement ) document.activeElement.blur();
+        touchId = touch.identifier;
+        buttonEvent(point, "left", true);
+        event.preventDefault();
+    };
+    video.ontouchmove = video.ontouchend = video.ontouchcancel = function(event) {
+        for( var i = 0; i < event.changedTouches.length; i++ ) {
+            var touch = event.changedTouches[i];
+            if( touch.identifier !== touchId ) continue;
+            if( event.type === "touchmove" ) move(touch);
+            else {
+                buttonEvent(position(touch, true) || lastPosition, "left", false);
+                touchId = null;
+            }
+            event.preventDefault();
+            break;
+        }
+    };
+    return function() {
+        releaseButtons();
+        cancelAnimationFrame(frame);
+        window.removeEventListener("mouseup", mouseUp, true);
+        window.removeEventListener("blur", releaseButtons);
+        video.onmousemove = video.onmousedown = null;
+        video.ontouchstart = video.ontouchmove = video.ontouchend = video.ontouchcancel = null;
+    };
 }
 
 /**
@@ -5211,6 +5251,8 @@ function displayPowerOptions() {
         warning.classList.add("clear", "break");
         form.appendChild( warning );
         form.appendChild(label);
+        var lowLatency = createInput(json.lowLatencyScreencast !== false, "low-latency-screencast", "Low-latency streaming", "checkbox");
+        form.appendChild(lowLatency);
 
         // Create the motion detect game section
         var motionDetectGameLabel = createInput( json.motionDetectGame ? true: false, "motion-detect-game-checkbox", "Motion Detect Game: ", "checkbox");
@@ -5245,6 +5287,7 @@ function displayPowerOptions() {
             makeRequest("PUT", "/settings", {
                 settings: {
                     windowed: input.checked,
+                    lowLatencyScreencast: lowLatency.querySelector("input").checked,
                     motionDetectGame: motionDetectGame
                 }
             }, function() {
@@ -7065,7 +7108,8 @@ function sendButtonsToServer( clientButton, down, clientControllerNum, actualCon
     // we send the codes that correspond with the buttons numbers. So padcodes have A as button 0, so when
     // the client controller presses button 0, we send A, which means button 0 on the server unless a mapping specifies otherwise
     // i is the client controller button
-    var screencastControllerMap = screencastControllerMaps[actualControllerNum] || [];
+    var slot = screencastPadSlots.indexOf(actualControllerNum);
+    var screencastControllerMap = screencastControllerMaps[slot] || screencastControllerMaps[actualControllerNum] || [];
     var scMapKeys = Object.keys(screencastControllerMap); // the keys here are the buttons for the fake controller created on the server, the values are the buttons on the client controller
     var serverButtonsForClientButton = scMapKeys.filter( el => screencastControllerMap[el] == clientButton );
     if( !screencastControllerMap[clientButton] && !clientButton.toString().match(/\+|\-/) && ( ( clientButton.toString().match(/^a/) && parseInt(clientButton.replace("a","")) < Object.keys(AXISCODES).length ) || ( !clientButton.toString().match(/^a/) && parseInt(clientButton) < Object.keys(PADCODES).length ) ) ) serverButtonsForClientButton.push( clientButton ); // if nothing is mapped for this button on the server, send this button. this means 2 == 2 as we intentionally left that blank - sent so long as it is not an axis to a button.
@@ -7099,58 +7143,76 @@ function sendButtonsToServer( clientButton, down, clientControllerNum, actualCon
     }
 }
 
-/**
- * Poll for gamepads. 
- * Used for Chrome support
- * See here: https://developer.mozilla.org/en-US/docs/Web/API/Gamepad_API/Using_the_Gamepad_API
- */
-function pollGamepads() {
-    var gamepads = navigator.getGamepads ? navigator.getGamepads() : (navigator.webkitGetGamepads ? navigator.webkitGetGamepads : []);
-    for (var i = 0; i < gamepads.length; i++) {
-        var gp = gamepads[i];
-        if (gp) {
-            manageGamepadInput();
-            clearInterval(gamePadInterval);
+function releaseScreencastPad(slot, index) {
+    var port = Math.min(currentConnectedVirtualControllers - 1, slot);
+    var buttons = gamepadButtonsDown[index] || {};
+    for( var button of Object.keys(buttons) ) {
+        if( buttons[button] ) sendButtonsToServer(button, false, port, index);
+    }
+    var axes = gamepadAxisLastValues[index] || {};
+    for( var axis of Object.keys(axes) ) {
+        if( axes[axis] ) {
+            axes[axis] = 0;
+            sendButtonsToServer("a" + axis, undefined, port, index);
         }
     }
+    delete gamepadButtonsDown[index];
+    delete gamepadAxisLastValues[index];
 }
 
 /**
  * Manage gamepad input.
  */
 function manageGamepadInput() {
-
-    gamepadInputCounter++;
-    if( gamepadInputCounter > 100 ) gamepadInputCounter = 0;
-
-    var gamepads = navigator.getGamepads ? navigator.getGamepads() : (navigator.webkitGetGamepads ? navigator.webkitGetGamepads : []);
-    if(!gamepads) {
-        gamePadInterval = setInterval(pollGamepads, GAMEPAD_INTERVAL);
-        return;
-    }
-    
+    var nextPoll = GAMEPAD_INTERVAL;
     try {
-        for (var i=0; i<gamepads.length; i++) {
+        var gamepads = getClientGamepads();
+        var focused = document.hasFocus();
+        var isScreencast = focused && document.querySelector(".screencast-wrapper");
+        var isJoypadConfigForm = focused && document.querySelector("#joypad-config-form");
+        var isMedia = focused && document.querySelector(".modal #remote-media-form");
+        var now = performance.now();
+        var refreshAxes = now - lastGamepadAxisRefresh >= GAMEPAD_AXIS_REFRESH_INTERVAL;
+        if( refreshAxes ) lastGamepadAxisRefresh = now;
+
+        // Release inputs before a missing or unfocused pad can leave them held on the host.
+        for( var slot=0; slot<screencastPadSlots.length; slot++ ) {
+            var index = screencastPadSlots[slot];
+            if( index == null ) continue;
+            var pad = gamepads[index];
+            if( focused && pad && pad.connected !== false ) continue;
+            releaseScreencastPad(slot, index);
+            if( !pad || pad.connected === false ) delete screencastPadSlots[slot];
+        }
+        for (var i=0; gamepads && i<gamepads.length; i++) {
             var gp = gamepads[i];
-            if( !gp ) continue;
-
-            var isMenu = !disableMenuControls && document.hasFocus() && gp && gp.buttons;
-            var isJoypadConfigForm = document.hasFocus() && document.querySelector("#joypad-config-form");
-            var isScreencast = document.hasFocus() && document.querySelector(".screencast-wrapper");
-            var isMedia = document.hasFocus() && document.querySelector(".modal #remote-media-form");
-
-            if(!gamepadButtonsDown[i] || !document.hasFocus()) {
+            if( !gp || gp.connected === false ) continue;
+            nextPoll = isScreencast && currentConnectedVirtualControllers > 0 ? SCREENCAST_GAMEPAD_INPUT_INTERVAL : GAMEPAD_INPUT_INTERVAL;
+            var isMenu = !disableMenuControls && focused && gp.buttons;
+            if(!gamepadButtonsDown[i] || !focused) {
                 gamepadButtonsDown[i] = {};
                 gamepadAxisLastValues[i] = {};
             }
             // reset each time
             gamepadButtonsPressed[i] = {};
 
-            if( !document.hasFocus() ) continue;
+            if( !focused ) continue;
 
             // determine which controller should be sent to the server. If we connect two virtual contollers
             // controller 1 will go to controller 1 and 2 will go to 2, if one, then both will go to one.
-            var clientControllerNum = Math.min( currentConnectedVirtualControllers - 1, i );
+            var clientControllerNum = -1;
+            if( isScreencast && currentConnectedVirtualControllers ) {
+                slot = screencastPadSlots.indexOf(i);
+                if( slot === -1 ) {
+                    slot = screencastPadSlots.findIndex(index => index == null);
+                    if( slot === -1 ) slot = screencastPadSlots.length;
+                    if( autoExpandScreencastPads && slot >= currentConnectedVirtualControllers ) continue;
+                    screencastPadSlots[slot] = i;
+                    gamepadButtonsDown[i] = {};
+                    gamepadAxisLastValues[i] = {};
+                }
+                clientControllerNum = Math.min(currentConnectedVirtualControllers - 1, slot);
+            }
 
             // Check the gamepad's buttons
             // First we will determine what buttons are pressed, then we will use those buttons
@@ -7172,10 +7234,11 @@ function manageGamepadInput() {
 
                 // the axis is mapped to a button
                 var direction = gp.axes[j] >= 0 ? "+" : "-";
-                var previousDirection = gamepadAxisLastValues[i][j] >= 0 ? "+" : "-";
-                var forceUpdate = false; // we must always update on up or down. It is otherwise theoretically possible to go down without hitting the fuzziness threshold to record our last value. then, we would never go up, because the last recorded value would be below the threshold.
-                if( gamepadInputCounter == 0 ) forceUpdate = true; // The same problem can happen in games, but we don't know the thresholds (We have 0.5, but could be, e.g. 0.6). As such, always send a value every second
-                if( Math.abs(gp.axes[j]) >= AXIS_MIN_TO_BE_BUTTON && ( Math.abs(gamepadAxisLastValues[i][j]/MAX_JOYSTICK_VALUE) < AXIS_MIN_TO_BE_BUTTON || previousDirection != direction ) ) {
+                var previousValue = gamepadAxisLastValues[i][j] || 0;
+                var previousDirection = previousValue >= 0 ? "+" : "-";
+                // Refresh axes once a second even when small changes stay below the movement threshold.
+                var forceUpdate = refreshAxes;
+                if( Math.abs(gp.axes[j]) >= AXIS_MIN_TO_BE_BUTTON && ( Math.abs(previousValue/MAX_JOYSTICK_VALUE) < AXIS_MIN_TO_BE_BUTTON || previousDirection != direction ) ) {
                     var oppositeDirection = direction == "+" ? "-" : "+";
                     if( isScreencast ) {
                         sendButtonsToServer( j + direction, true, clientControllerNum, i );
@@ -7185,8 +7248,8 @@ function manageGamepadInput() {
                     gamepadButtonsDown[i][ j + direction ] = true;
                     gamepadButtonsPressed[i][ j + direction ] = true;
                     // in case we rapidly switched directions and it didn't get cleared out
-                    gamepadButtonsDown[i][ oppositeDirection ] = false;
-                    gamepadButtonsPressed[i][ oppositeDirection ] = false;
+                    gamepadButtonsDown[i][ j + oppositeDirection ] = false;
+                    gamepadButtonsPressed[i][ j + oppositeDirection ] = false;
                     forceUpdate = true;
                 }
                 else if( Math.abs(gp.axes[j]) < AXIS_MIN_TO_BE_BUTTON && Math.abs(gamepadAxisLastValues[i][j]/MAX_JOYSTICK_VALUE) >= AXIS_MIN_TO_BE_BUTTON ) {
@@ -7365,10 +7428,9 @@ function manageGamepadInput() {
     }
     catch( err ) {
         console.log(err);
-        gamePadInterval = setInterval(pollGamepads, GAMEPAD_INTERVAL);
-        return;
+        nextPoll = GAMEPAD_INTERVAL;
     }
-    setTimeout(manageGamepadInput, GAMEPAD_INPUT_INTERVAL);
+    setTimeout(manageGamepadInput, nextPoll);
 }
 
 /**
@@ -7679,17 +7741,20 @@ var peerConnections = [];
  * In those versions, the "Experimental Web Platform features" flag needs to be enabled.
  */
 function getDisplayMedia() {
+    // Include the host's cursor so the viewer sees the pointer used by the remote app.
+    var options = { video: { cursor: "always", frameRate: { ideal: 60 } }, audio: false };
     if( navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia ) {
-        return navigator.mediaDevices.getDisplayMedia({"video": { "cursor": "never" }, "audio": false});
+        return navigator.mediaDevices.getDisplayMedia(options);
     }
-    return navigator.getDisplayMedia({"video": true, "audio": false});
+    return navigator.getDisplayMedia(options);
 }
 
 /**
  * Connect to the signal server.
  * @param {boolean} isStreamer - True if this is being called from the menuPage of guystation > we stream from guystation.
+ * @param {HTMLVideoElement} [video] - The interactive video on the receiving client.
  */
-function connectToSignalServer( isStreamer ) {
+function connectToSignalServer( isStreamer, video ) {
 
     var event = "connect-screencast-" + (isStreamer ? "streamer" : "client");
     socket.emit( event, { noDataChannel: !isStreamer && isKaiOs() } );
@@ -7699,6 +7764,12 @@ function connectToSignalServer( isStreamer ) {
 
     if( isStreamer ) {
         getDisplayMedia().then(getDisplayMediaSuccess).catch(errorHandler);
+    }
+    else {
+        if( stopScreencastPointer ) stopScreencastPointer();
+        screencastViewerId = socket.id;
+        screencastCounter = 0;
+        stopScreencastPointer = bindScreencastPointer(video);
     }
 
 }
@@ -7711,7 +7782,8 @@ function connectToSignalServer( isStreamer ) {
 function getDisplayMediaSuccess(stream) {
     navigator.mediaDevices.getUserMedia({"audio": {
         echoCancellation: false,
-        noiseSupression: false,
+        noiseSuppression: false,
+        latency: { ideal: 0.01 },
         autoGainControl: false,
     }}).then( function(audio) {
         stream.getTracks()[0].contentHint = CONTENT_HINT; // See here: https://webrtc.github.io/samples/src/content/capture/video-contenthint/
@@ -7737,7 +7809,7 @@ function startConnectionToPeer( isStreamer, id, noDataChannel ) {
     var peerConnection = new RTCPeerConnection({ iceServers: [{
         urls: "stun:stun.l.google.com:19302"
     }] });
-    peerConnections.push( {"id": id, "peerConnection": peerConnection } );
+    peerConnections.push( {id: id, peerConnection: peerConnection, pendingIce: []} );
     // https://developer.mozilla.org/en-US/docs/Web/API/RTCPeerConnection/onicecandidate
     // onicecandidate is not called when you do addIceCandidate. It is called whenever
     // it is deemed necessary that you send your ice candidates to the signal server
@@ -7757,7 +7829,7 @@ function startConnectionToPeer( isStreamer, id, noDataChannel ) {
         // the offerer MUST create the data channel
         if( !noDataChannel ) {
             var tmpChannel = peerConnection.createDataChannel("guystation-channel");
-            tmpChannel.onmessage = handleReceiveMessage;
+            tmpChannel.onmessage = event => handleReceiveMessage(event, id);
         }
         // the streamer will create an offer once it creates its peer connection
         peerConnection.createOffer().then(function(data) {createdDescription(id, data)}).catch(errorHandler);
@@ -7776,9 +7848,9 @@ function receiveChannelCallback(event) {
  * Handle receiving a message.
  * param {Object} event - An event with the data we need.
  */
-function handleReceiveMessage(event) {
+function handleReceiveMessage(event, peerId) {
     var data = JSON.parse(event.data);
-    guystationPerform(data.path, data.body);
+    guystationPerform(data.path, data.body, peerId);
 }
 
 /**
@@ -7786,29 +7858,58 @@ function handleReceiveMessage(event) {
  * @param {message} The message to send.
  */
 function sendRTCMessage(message) {
-    if( !sendChannel ) makeRequest("POST", message.path, message.body);
+    if( !sendChannel || sendChannel.readyState !== "open" ) makeRequest("POST", message.path, Object.assign({ omitSystems: true }, message.body, { id: screencastViewerId || socket.id }));
     else sendChannel.send(JSON.stringify(message));
 }
 
-/**
- * Set the scale down by factor.
- * @param {string} id - The id of the peer to scale.
- * @param {number} factor - The factor to scale down by.
- */
-function setScaleDownBy( id, factor ) {
-    clearTimeout( scaleDownByTimeouts[id] );
-    var peerConnection = peerConnections.filter(el => el.id == id)[0];
-    if( !peerConnection ) return; // there should always be a peer connection
-    var sender = peerConnection.peerConnection.getSenders().filter( el => el.track.kind == "video" )[0];
-    // we need all sendings to have their encodings set which can take a little time
-    if( !sender.getParameters().encodings || !sender.getParameters().encodings.length ) {
-        scaleDownByTimeouts[id] = setTimeout( function() { setScaleDownBy(id, factor) }, SCALE_DOWN_TIMEOUT );
-        return;
-    }
+function savedScreencastScale() {
+    var saved = Number(window.localStorage.guystationScaleDownFactor);
+    return SCALE_OPTIONS.includes(saved) ? saved : AUTO_SCALE;
+}
 
-    var parameters = sender.getParameters();
-    parameters.encodings[0].scaleResolutionDownBy = factor;
-    sender.setParameters(parameters);
+/**
+ * Apply this viewer's scale to the current capture track. Serialize updates so a
+ * resize or a quick second selection uses fresh RTP sender parameters.
+ */
+async function setScaleDownBy(id, factor) {
+    var peer = peerConnections.find(el => el.id === id);
+    if( !peer ) return;
+    if( factor !== AUTO_SCALE ) {
+        factor = Number(factor);
+        if( !Number.isFinite(factor) || factor < 1 ) return;
+    }
+    peer.scale = factor;
+    clearTimeout(peer.scaleTimer);
+    peer.scaleUpdate = (peer.scaleUpdate || Promise.resolve()).catch(errorHandler).then(function() {
+        var pc = peer.peerConnection;
+        if( pc.signalingState !== "stable" || !pc.remoteDescription ) return;
+        var sender = pc.getSenders().find(el => el.track && el.track.kind === "video");
+        if( !sender ) return;
+        var params = sender.getParameters();
+        if( !params.encodings || !params.encodings.length ) {
+            clearTimeout(peer.scaleTimer);
+            peer.scaleTimer = setTimeout(() => setScaleDownBy(id, peer.scale).catch(errorHandler), SCALE_DOWN_TIMEOUT);
+            return;
+        }
+
+        var scale = peer.scale;
+        if( scale === AUTO_SCALE ) {
+            var size = sender.track.getSettings();
+            var longEdge = Math.max(size.width, size.height);
+            var shortEdge = Math.min(size.width, size.height);
+            scale = Math.max(1, longEdge / 1280, shortEdge / 720) || 1;
+        }
+        params.encodings[0].scaleResolutionDownBy = scale;
+        params.degradationPreference = "maintain-framerate";
+        return sender.setParameters(params).catch(function(err) {
+            if( err.name !== "NotSupportedError" ) throw err;
+            // Some senders support scaling but reject a degradation preference.
+            var scaleOnly = sender.getParameters();
+            scaleOnly.encodings[0].scaleResolutionDownBy = scale;
+            return sender.setParameters(scaleOnly);
+        });
+    });
+    return peer.scaleUpdate;
 }
 
 /**
@@ -7840,10 +7941,12 @@ function renegotiate() {
         av.addTrack(stream.getTracks()[0]);
         av.addTrack(localStream.getAudioTracks()[0]);
         localStream = av;
-        for( var peerConnection of peerConnections ) {
+        for( let peerConnection of peerConnections ) {
             var newTrack = localStream.getVideoTracks()[0];
             var sender = peerConnection.peerConnection.getSenders().filter( el => el.track.kind == newTrack.kind )[0];
-            sender.replaceTrack(newTrack);
+            sender.replaceTrack(newTrack).then(function() {
+                if( peerConnection.scale === AUTO_SCALE ) return setScaleDownBy(peerConnection.id, AUTO_SCALE);
+            }).catch(errorHandler);
         }
     }).catch(errorHandler);
 }
@@ -7872,20 +7975,29 @@ function handlePotentialDisconnect( id ) {
  * @param {boolean} tryAgain - True if we should try again.
  */
 function stopConnectionToPeer( isStreamer, id, useIdAsSocketId, tryAgain ) {
+    if( !isStreamer && !isServer ) {
+        screencastPadSlots.forEach((index, slot) => releaseScreencastPad(slot, index));
+        screencastPadSlots = [];
+        autoExpandScreencastPads = false;
+        currentConnectedVirtualControllers = 0;
+    }
     if( peerConnections.length ) {
-        var peerConnection = peerConnections.filter(el => el.id==id)[0].peerConnection;
-        peerConnection.close();
-        if( scaleDownByTimeouts[peerConnection.id] ) clearTimeout(scaleDownByTimeouts[peerConnection.id]);
+        var peer = peerConnections.find(el => el.id == id);
+        peer.peerConnection.close();
+        clearTimeout(peer.scaleTimer);
         peerConnections = peerConnections.filter(el => el.id != id);
     }
     if( !isStreamer ) {
+        if( stopScreencastPointer ) stopScreencastPointer();
+        stopScreencastPointer = null;
         sendChannel = null;
-        var stopLettingServerKnowWeExist = function() { clearInterval(resetCancelStreamingInterval); };
+        clearInterval(resetCancelStreamingInterval);
         clearInterval(rtmpStatusInterval); // either way, stop rtmp status interval check
         
         // stop letting the server know we exist once it stops expecting us
         // this will only stop the server if this is the last connection
-        makeRequest("GET", "/screencast/stop", {id: useIdAsSocketId ? id : socket.id}, stopLettingServerKnowWeExist, stopLettingServerKnowWeExist);
+        makeRequest("GET", "/screencast/stop", {id: useIdAsSocketId ? id : screencastViewerId || socket.id});
+        screencastViewerId = null;
 
         // this should only be called on the client
         // if this is because the server disconnects, we'll close the modal here
@@ -7926,6 +8038,12 @@ function stopConnectionToPeer( isStreamer, id, useIdAsSocketId, tryAgain ) {
     }
 }
  
+// The viewer can receive either the offer or an ICE candidate first.
+function getSignalingPeer(id) {
+    if( !isServer && id === "server" && !peerConnections.length ) startConnectionToPeer(false);
+    return peerConnections.find(peer => peer.id === id);
+}
+
 /**
  * Handle an offer/answer in WebRTC protocol.
  * Note how this expects data modified by the server to have some identification metadata.
@@ -7934,19 +8052,25 @@ function stopConnectionToPeer( isStreamer, id, useIdAsSocketId, tryAgain ) {
  * @param {Object} data.sdp - The data associated with the offer/answer.
  */
 function handleRemoteSdp(data) {
-    // this is to create the peer connection on the client (an offer has been received from guystation)
-    if(!peerConnections.length) startConnectionToPeer(false);
-
-    var peerConnection = peerConnections.filter( (el) => el.id == data.id )[0].peerConnection;
+    var peer = getSignalingPeer(data.id);
+    if( !peer ) return;
+    var peerConnection = peer.peerConnection;
 
     // Set the information about the remote peer set in the offer/answer
     peerConnection.setRemoteDescription(new RTCSessionDescription(data.sdp)).then(function() {
+        for( var candidate of peer.pendingIce.splice(0) ) {
+            peerConnection.addIceCandidate(candidate).catch(errorHandler);
+        }
         // If this was an offer sent from guystation, respond to the it
         if( data.sdp.type == "offer" ) {
             // Send an answer
             peerConnection.createAnswer().then(function(data) {createdDescription("server", data)}).catch(errorHandler);
         }
-    });
+        else if( data.sdp.type === "answer" ) {
+            // An older viewer supplies its scale through the scale endpoint.
+            return setScaleDownBy(data.id, peer.scale || data.scale || 1);
+        }
+    }).catch(errorHandler);
 }
 
 /**
@@ -7958,13 +8082,14 @@ function handleRemoteSdp(data) {
  * @param {Object} data.sdp - The data associated with the ice candidates.
  */
 function handleRemoteIce(data) {
-    // this is to create the peer connection on the client (an offer has been received from guystation)
-    if(!peerConnections.length) startConnectionToPeer(false);
-
-    var peerConnection = peerConnections.filter( (el) => el.id == data.id )[0].peerConnection;
-
-    // Set the information about the remote peer set in the offer/answer
-    peerConnection.addIceCandidate(new RTCIceCandidate(data.ice)).catch(errorHandler);
+    var peer = getSignalingPeer(data.id);
+    if( !peer ) return;
+    if( peer.peerConnection.remoteDescription ) {
+        peer.peerConnection.addIceCandidate(data.ice).catch(errorHandler);
+    }
+    else {
+        peer.pendingIce.push(data.ice);
+    }
 }
 
 /**
@@ -7990,7 +8115,7 @@ function createdDescription(id, description) {
     var arr = description.sdp.split('\r\n');
     arr.forEach((str, i) => {
         if (/^a=fmtp:\d*/.test(str)) {
-            arr[i] = str + ';x-google-max-bitrate=20000;x-google-min-bitrate=0;x-google-start-bitrate=12000';
+            arr[i] = str + ';x-google-max-bitrate=20000;x-google-min-bitrate=0';
         }
         else if (/^a=mid:(1|video)/.test(str)) {
             arr[i] += '\r\nb=AS:20000';
@@ -8001,7 +8126,9 @@ function createdDescription(id, description) {
         sdp: arr.join('\r\n'),
     });
     peerConnection.setLocalDescription(description).then(function() {
-        socket.emit("sdp", {id: id, description: peerConnection.localDescription});
+        var message = {id: id, description: peerConnection.localDescription};
+        if( description.type === "answer" ) message.scale = savedScreencastScale();
+        socket.emit("sdp", message);
     }).catch(errorHandler);
 }
 
@@ -8011,22 +8138,18 @@ function createdDescription(id, description) {
  */
 function gotRemoteStream(event) {
     didGetStream = true;
-    // Set the playout delay hint to be very low
-    // See here: https://stackoverflow.com/questions/56510151/change-playout-delay-in-webrtc-stream
-    // https://github.com/w3c/webrtc-extensions/issues/8
-    event.receiver.playoutDelayHint = 0;
+    if( "jitterBufferTarget" in event.receiver ) event.receiver.jitterBufferTarget = 0;
+    else if( "playoutDelayHint" in event.receiver ) event.receiver.playoutDelayHint = 0;
     var stream = new MediaStream( [event.track] );
     if( event.track.kind === "video" ) {
         document.querySelector(".modal #remote-screencast-form video, .modal #browser-controls-form video, .black-background video").srcObject = stream;
     }
     else {
         document.querySelector(".modal #remote-screencast-form audio, .modal #browser-controls-form audio, .black-background audio").srcObject = stream;
+        if( window.localStorage.guystationScreencastMute === "true" ) {
+            makeRequest("POST", "/screencast/mute", { id: socket.id, mute: true, omitSystems: true });
+        }
     }
-    // scale the screencast on the server to the previous setting
-    // we want to do this after the sender already exists, so we can only do it to this client
-    var scale = parseFloat(window.localStorage.guystationScaleDownFactor);
-    makeRequest( "POST", "/screencast/scale", { id: socket.id, factor: scale ? scale : SCALE_OPTIONS[0] } );
-    makeRequest( "POST", "/screencast/mute", { id: socket.id, mute: window.localStorage.guystationScreencastMute === "true" } );
 }
 
 /**

@@ -24,7 +24,7 @@ self.addEventListener('fetch', event => {
  * Display any new messages if needed.
  */
 function syncMessages(){
-    fetch( "//" + self.location.hostname + ":8080/message", {
+    fetch( "//" + self.location.hostname + ":8080/message?omitSystems=true", {
         method: "get",
         credentials: "include"
     } )

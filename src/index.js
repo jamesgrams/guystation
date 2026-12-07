@@ -11,6 +11,7 @@ const fs = require('fs');
 const fsExtra = require('fs-extra');
 const util = require('util');
 const exec = util.promisify(proc.exec);
+const execFile = util.promisify(proc.execFile);
 const path = require('path');
 const ip = require('ip');
 const ioHook = require('iohook');
@@ -24,9 +25,10 @@ const server = require('http').createServer();
 const io = require('socket.io')(server);
 const axios = require('axios');
 const robot = require("robotjs");
-const keycode = require("keycode");
+robot.setMouseDelay(0); // The client already paces pointer movement to its display.
 const ioctl = require("ioctl");
 const uinput = require("./lib/uinput");
+const ScreencastInputQueue = require("./lib/screencast-input");
 const uinputStructs = require("./lib/uinput_structs");
 const ua = require('all-unpacker');
 const youtubedl = require('ytdl-core');
@@ -311,9 +313,6 @@ const SORT_PLAYTIME = "totalPlaytime";
 const SORT_RECENT = "mostRecentPlaytime";
 const STOPWORDS = ["i", "me", "my", "myself", "we", "our", "ours", "ourselves", "you", "your", "yours", "yourself", "yourselves", "he", "him", "his", "himself", "she", "her", "hers", "herself", "it", "its", "itself", "they", "them", "their", "theirs", "themselves", "what", "which", "who", "whom", "this", "that", "these", "those", "am", "is", "are", "was", "were", "be", "been", "being", "have", "has", "had", "having", "do", "does", "did", "doing", "a", "an", "the", "and", "but", "if", "or", "because", "as", "until", "while", "of", "at", "by", "for", "with", "about", "against", "between", "into", "through", "during", "before", "after", "above", "below", "to", "from", "in", "out", "over", "under", "again", "further", "then", "once", "here", "there", "when", "where", "why", "how", "all", "any", "both", "each", "few", "more", "most", "other", "some", "such", "no", "nor", "not", "only", "own", "same", "so", "than", "too", "very", "s", "t", "can", "will", "just", "don", "should", "now", "on", "off", "up", "down"];
 
-const QUEUE_MAX_ATTEMPTS = 10;
-const QUEUE_WAIT_TIME = 10;
-const MAX_COMMAND_INTERVAL = 100;
 const SAMBA_SAVE_NAND_TRIES = 3;
 const SAMBA_SAVE_NAND_TIME = 10000;
 const DISCONNECT_CONTROLLER_TIMEOUT = 30000;
@@ -440,14 +439,6 @@ const ERROR_MESSAGES = {
     "watchTimeMedia": "Timestamp can only be set for media",
     "playlistTrack": "Tracks can only be set for playlists"
 }
-// http://jsfiddle.net/vWx8V/ - keycode
-// http://robotjs.io/docs/syntax - robotjs
-const KEYCODE_TO_ROBOT_JS = {
-    "esc": "escape",
-    "page up": "pageup",
-    "page down": "pagedown",
-    "ctrl": "control",
-}
 const USERNAME_OPTIONS = ["🐵", "🐶", "🦊", "🐱", "🦁", "🐯", "🐮", "🐷", "🐘", "🐹", "🐰", "🐻", "🐨", "🐼", "🐣", "🐧", "🐸", "🦕", "🐳", "🐬"];
 
 // We will only allow for one request at a time for app
@@ -494,9 +485,8 @@ let expressDynamic = null;
 let socketsServer = null;
 let pcUnpacking = false;
 let streamIsFetching = false;
-let screencastLastCounters = {};
-let screencastLastTimestamps = {};
-let screencastLastRuns = {};
+const screencastInputQueues = new Map();
+let screencastKeyboardWrite = Promise.resolve();
 
 let sambaIndex = process.argv.indexOf(SAMBA_FLAG);
 let sambaOn = sambaIndex != -1;
@@ -895,7 +885,8 @@ app.get("/screencast/connect", async function(request, response) {
         try {
             let errorMessage = await connectScreencast( request.query.id, parseInt(request.query.numControllers) );
             requestLocked = false;
-            writeActionResponse( request, response, errorMessage );
+            if( errorMessage ) writeActionResponse( request, response, errorMessage );
+            else writeResponse( request, response, SUCCESS, { numControllers: Object.keys(gamepadFileDescriptors[request.query.id] || {}).length } );
         }
         catch(err) {
             console.log(err);
@@ -925,14 +916,14 @@ app.get("/screencast/reset-cancel", async function(request, response) {
 // Send a click event in a screencast
 app.post("/screencast/mouse", async function(request, response) {
     console.log("app serving /screencast/mouse with body: " + JSON.stringify(request.body));
-    let errorMessage = await performScreencastMouse( request.body.xPercent, request.body.yPercent, request.body.button, request.body.down, parseInt(request.body.counter), parseInt(request.body.timestamp) );
+    let errorMessage = await performScreencastMouse( request.body.xPercent, request.body.yPercent, request.body.button, request.body.down, parseInt(request.body.counter), parseInt(request.body.timestamp), request.body.id );
     writeActionResponse( request, response, errorMessage );
 });
 
 // Press some buttons on a screencast
 app.post("/screencast/buttons", async function(request, response) {
     console.log("app serving /screencast/buttons with body: " + JSON.stringify(request.body));
-    let errorMessage = await performScreencastButtons( request.body.buttons, request.body.down, parseInt(request.body.counter), parseInt(request.body.timestamp) );
+    let errorMessage = await performScreencastButtons( request.body.buttons, request.body.down, parseInt(request.body.counter), parseInt(request.body.timestamp), request.body.id );
     writeActionResponse( request, response, errorMessage );
 });
 
@@ -1485,9 +1476,10 @@ function writeResponse( request, response, status, object, code, contentType ) {
     response.writeHead(code, {'Content-Type': 'application/json'});
     
     let structure = request.body && Object.keys(request.body).length ? request.body : request.query;
-    // systems can become a huge json object, so if nonessential is set, just like we don't force server side processing on the request,
-    // save bandwidth as well
-    let responseSystemsDict = (structure.nonessential && structure.systemsDictHash && structure.systemsDictHash == systemsDictHash) ? null : systemsDict;
+    // Status polls never consume the library, even if its hash changed during play.
+    let omitSystems = structure.omitSystems === true || structure.omitSystems === "true";
+    let libraryUnchanged = structure.nonessential && structure.systemsDictHash && structure.systemsDictHash == systemsDictHash;
+    let responseSystemsDict = omitSystems || libraryUnchanged ? null : systemsDict;
 
     let responseObject = Object.assign( {status:status, systems: responseSystemsDict, systemsDictHash: systemsDictHash, systemsDictHashNoPlaytimeInfo: systemsDictHashNoPlaytimeInfo, fullscreenPip: fullscreenPip, ip: IP}, object );
     response.end(JSON.stringify(responseObject));
@@ -1530,6 +1522,10 @@ async function launchBrowser() {
         ignoreDefaultArgs: ["--disable-extensions"],
         userDataDir: USER_DATA_DIR
     };
+    // Advertise immediate video playout to interactive WebRTC viewers that support it.
+    if( settings.lowLatencyScreencast !== false ) {
+        options.args.push("--force-fieldtrials=WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/");
+    }
     if( !settings.windowed ) options.args.push("--start-fullscreen");
     if(process.argv.indexOf(CHROMIUM_ARG) == -1) {
         options.executablePath = LINUX_CHROME_PATH;
@@ -1614,16 +1610,16 @@ async function launchBrowser() {
  */
 async function exposeFunctions() {
     if( !menuPage || menuPage.isClosed() ) return ERROR_MESSAGES.menuPageClosed;
-    await menuPage.exposeFunction( "guystationPerform", (path, body) => {
+    await menuPage.exposeFunction( "guystationPerform", (path, body, peerId) => {
         switch(path) {
             case "/screencast/mouse":
-                performScreencastMouse( body.xPercent, body.yPercent, body.button, body.down, parseInt(body.counter), parseInt(body.timestamp) );
+                performScreencastMouse( body.xPercent, body.yPercent, body.button, body.down, parseInt(body.counter), parseInt(body.timestamp), peerId || body.id );
                 break;
             case "/screencast/buttons":
-                performScreencastButtons( body.buttons, body.down, parseInt(body.counter), parseInt(body.timestamp) );
+                performScreencastButtons( body.buttons, body.down, parseInt(body.counter), parseInt(body.timestamp), peerId || body.id );
                 break;
             case "/screencast/gamepad":
-                performScreencastGamepad( body.event, body.id, parseInt(body.controllerNum), parseInt(body.counter), parseInt(body.timestamp) );
+                performScreencastGamepad( body.event, peerId || body.id, parseInt(body.controllerNum), parseInt(body.counter), parseInt(body.timestamp), peerId );
                 break;
             break;
         }
@@ -6165,8 +6161,8 @@ async function createVirtualGamepad( id, controllerNum ) {
     // hat axis
     //ioctl(gamepadFileDescriptor, uinput.UI_SET_ABSBIT, uinput.ABS_HAT0X);
     //ioctl(gamepadFileDescriptor, uinput.UI_SET_ABSBIT, uinput.ABS_HAT0Y);
-    uidev = new uinputStructs.uinput_user_dev;
-    uidev_buffer = uidev.ref();
+    let uidev = new uinputStructs.uinput_user_dev;
+    let uidev_buffer = uidev.ref();
     uidev_buffer.fill(0);
     uidev.name = Array.from(VIRTUAL_GAMEPAD_NAME);
     uidev.id.bustype = uinput.BUS_USB;
@@ -6211,12 +6207,12 @@ async function disconnectVirtualGamepad( id ) {
     if( !idControllers ) {
         return Promise.resolve(ERROR_MESSAGES.gamepadNotConnected);
     }
+    delete gamepadFileDescriptors[id];
     for( let controllerNum in idControllers ) {
         let gamepadFileDescriptor = idControllers[controllerNum];
         ioctl(gamepadFileDescriptor, uinput.UI_DEV_DESTROY);
         await fsExtra.close(gamepadFileDescriptor);
     }
-    delete gamepadFileDescriptors[id];
     return Promise.resolve(false);
 }
 
@@ -6229,20 +6225,21 @@ async function disconnectVirtualGamepad( id ) {
  */
 async function createGamepadEvent(event, gamepadFileDescriptor) {
     if( gamepadFileDescriptor ) {
-        ev = new uinputStructs.input_event;
+        let now = Date.now();
+        let ev = new uinputStructs.input_event;
         ev.type = event.type;
         ev.code = event.code;
         ev.value = event.value;
-        ev.time.tv_sec = Math.round(Date.now() / 1000);
-        ev.time.tv_usec = Math.round(Date.now() % 1000 * 1000);
-        ev_buffer = ev.ref();
-        ev_end = new uinputStructs.input_event;
-        ev_end.type = 0;
-        ev_end.code = 0;
-        ev_end.value = 0;
-        ev_end.time.tv_sec = Math.round(Date.now() / 1000);
-        ev_end.time.tv_usec = Math.round(Date.now() % 1000 * 1000);
-        ev_end_buffer = ev_end.ref();
+        ev.time.tv_sec = Math.floor(now / 1000);
+        ev.time.tv_usec = (now % 1000) * 1000;
+        let ev_buffer = ev.ref();
+        let sync = new uinputStructs.input_event;
+        sync.type = 0;
+        sync.code = 0;
+        sync.value = 0;
+        sync.time.tv_sec = ev.time.tv_sec;
+        sync.time.tv_usec = ev.time.tv_usec;
+        let ev_end_buffer = sync.ref();
         try {
             await fsExtra.write(gamepadFileDescriptor, ev_buffer, 0, ev_buffer.length, null);
         }
@@ -6327,6 +6324,7 @@ let SERVER_ID = "server";
 let serverSocketId;
 let clientSocketIds = [];
 let clientNoDataChannels = {};
+const screencastPointers = new Map();
 let startedClientIds = [];
 let cancelStreamingTimeouts = {};
 let disconnectControllerTimeouts = {};
@@ -6377,7 +6375,7 @@ io.on('connection', function(socket) {
             io.to(message.id).emit("sdp", { "id": SERVER_ID, "sdp": message.description });
         }
         else if( clientSocketIds.includes(socket.id) ) {
-            io.to(serverSocketId).emit("sdp", { "id": socket.id, "sdp": message.description } );
+            io.to(serverSocketId).emit("sdp", { "id": socket.id, "sdp": message.description, "scale": message.scale } );
         }
     } );
     socket.on("ice", function(message) {
@@ -6394,13 +6392,25 @@ io.on('connection', function(socket) {
     // We will usually try to use UDP for these (WebRTC), but sometimes we need a response
     // That's why these are kept around with the ack function.
     socket.on("/screencast/buttons", function(body, ack) {
-        performScreencastButtons( body.buttons, body.down, parseInt(body.counter), parseInt(body.timestamp) );
+        performScreencastButtons( body.buttons, body.down, parseInt(body.counter), parseInt(body.timestamp), socket.id );
         if(ack) ack();
     } );
     socket.on("/screencast/gamepad", function(body, ack) {
-        performScreencastGamepad( body.event, body.id, parseInt(body.controllerNum), parseInt(body.counter), parseInt(body.timestamp) );
+        performScreencastGamepad( body.event, body.id || socket.id, parseInt(body.controllerNum), parseInt(body.counter), parseInt(body.timestamp), socket.id );
         if(ack) ack();
     } );
+    socket.on("/screencast/pointer", function(event, ack) {
+        let pointer = screencastPointers.get(socket.id);
+        if( !pointer || !event ) {
+            if( ack ) ack();
+            return;
+        }
+        // Await display and sharing-prompt lookups in arrival order, including quick click pairs.
+        pointer.pending = pointer.pending.then(() => applyScreencastPointer(socket.id, pointer, event))
+            .catch(err => console.log(err.message));
+        if( ack ) pointer.pending.then(() => ack());
+    });
+    socket.on("disconnect", () => stopScreencastPointer(socket.id));
     // generalized request handler through socket.io
     // body should contain method and url keys
     // https://stackoverflow.com/questions/33090091/is-it-possible-to-call-express-router-directly-from-code-with-a-fake-request
@@ -6504,10 +6514,10 @@ process.on('uncaughtException', function(err) {
 function resetScreencastTimeout( id ) {
     clearTimeout(cancelStreamingTimeouts[id]);
     cancelStreamingTimeouts[id] = setTimeout( function() {
-        if( serverSocketId ) { 
-            stopScreencast(id); } 
-        },
-    STREAMING_HEARTBEAT_TIME );
+        delete cancelStreamingTimeouts[id];
+        if( clientSocketIds.includes(id) ) stopScreencast(id);
+        else if( gamepadFileDescriptors[id] && !disconnectControllerTimeouts[id] ) disconnectVirtualGamepad(id);
+    }, STREAMING_HEARTBEAT_TIME );
     return false;
 }
 
@@ -6527,14 +6537,12 @@ async function connectScreencast( id, numControllers ) {
     // so it never disconnects
 
     // connect the virtual gamepad if necessary
-    if( !gamepadFileDescriptors[id] && numControllers ) {
-        for( let i=0; i<numControllers; i++ ) {
-            await createVirtualGamepad( id, i );
+    clearTimeout(disconnectControllerTimeouts[id]);
+    delete disconnectControllerTimeouts[id];
+    for( let i=0; i<Math.min(numControllers, 4); i++ ) {
+        if( !gamepadFileDescriptors[id] || gamepadFileDescriptors[id][i] === undefined ) {
+            if( await createVirtualGamepad(id, i) ) break;
         }
-    }
-    else if( gamepadFileDescriptors[id] ) {
-        clearTimeout( disconnectControllerTimeouts[id] );
-        delete disconnectControllerTimeouts[id];
     }
 
     // do not connect again if we are already connected
@@ -6615,11 +6623,10 @@ async function startScreencast( id ) {
         return Promise.resolve(ERROR_MESSAGES.screencastAlreadyStarted);
     }
     // failsafe
-    delete screencastLastRuns[id];
-    delete screencastLastCounters[id];
-    delete screencastLastTimestamps[id];
+    endScreencastInput(id);
     let currentStartedClientIdsLength = startedClientIds.length; 
     startedClientIds.push(id);
+    screencastPointers.set(id, { heldButtons: new Set(), pending: Promise.resolve() });
     await menuPage.evaluate( (id, noDataChannel) => startConnectionToPeer(true, id, noDataChannel), id, clientNoDataChannels[id] );
 
     await screencastFix(currentStartedClientIdsLength);
@@ -6667,28 +6674,28 @@ async function screencastFix(alreadyStarted) {
  * @returns {Promise<(boolean|string)>} An error message if there is one or false if there is not.
  */
 async function stopScreencast(id) {
+    stopScreencastPointer(id);
     if( !menuPage || menuPage.isClosed() ) {
         return Promise.resolve(ERROR_MESSAGES.menuPageClosed);
     }
     if( !serverSocketId || !clientSocketIds.length ) {
         return Promise.resolve(ERROR_MESSAGES.clientAndServerAreNotBothConnected );
     }
-    if( !clientSocketIds.length ) {
+    if( !clientSocketIds.includes(id) ) {
         return Promise.resolve(ERROR_MESSAGES.screencastNotStarted);
     }
 
     console.log( "stopping: " + id );
     clientSocketIds = clientSocketIds.filter( el => el != id );
     delete clientNoDataChannels[id];
-    startedClientIds = clientSocketIds.filter( el => el != id );
+    startedClientIds = startedClientIds.filter( el => el != id );
     clearTimeout(cancelStreamingTimeouts[id]);
     delete cancelStreamingTimeouts[id];
-    delete screencastLastRuns[id];
-    delete screencastLastCounters[id];
-    delete screencastLastTimestamps[id];
+    endScreencastInput(id);
 
     // Give the user 30 seconds to try to reconnect before unplugging their controller
     disconnectControllerTimeouts[id] = setTimeout( function() {
+        delete disconnectControllerTimeouts[id];
         disconnectVirtualGamepad( id ); // Disconnect the virtual gamepad.
     }, DISCONNECT_CONTROLLER_TIMEOUT);
 
@@ -6706,15 +6713,74 @@ async function stopScreencast(id) {
     clientNoDataChannels = {};
     startedClientIds = [];
     cancelStreamingTimeouts = [];
-    screencastLastRuns = {};
-    screencastLastCounters = {};
-    screencastLastTimestamps = {};
+    for( let clientId of screencastInputQueues.keys() ) endScreencastInput(clientId);
     try {
         if( await menuPageIsActive() ) await ensureProperResolution(); // we might have gone home and changed to resolution in preparation to go back to the emulator. If there was an error, we might not have gone back to the emulator. In this case, once the reset timeout fails, we should make sure we have the correct resolution.
     }
     catch(err) { /* ok */ }
     stopRtmp(); // stop any rtmp streams
     return Promise.resolve(false);
+}
+
+// Use the primary output's bounds. RobotJS reports the whole X11 desktop on multi-monitor hosts.
+let pointerDisplayBounds;
+let pointerBoundsReadAt = 0;
+async function getScreencastPoint(xPercent, yPercent) {
+    if( !pointerDisplayBounds || Date.now() - pointerBoundsReadAt >= 1000 ) {
+        pointerBoundsReadAt = Date.now();
+        pointerDisplayBounds = execPromise("xrandr --current").then(output => {
+            let geometry = / connected (primary )?(\d+)x(\d+)([+-]\d+)([+-]\d+)/;
+            let outputs = output.split("\n").map(line => line.match(geometry)).filter(Boolean);
+            let primary = outputs.find(match => match[1]) || outputs[0];
+            if( !primary ) throw new Error("Could not determine screen bounds for the screencast pointer");
+            let [width, height, left, top] = primary.slice(2).map(Number);
+            return { width, height, left, top };
+        });
+    }
+    let { width, height, left, top } = await pointerDisplayBounds;
+    return {
+        x: left + Math.min(width - 1, Math.floor(xPercent * width)),
+        y: top + Math.min(height - 1, Math.floor(yPercent * height))
+    };
+}
+
+function releaseScreencastButton(heldButtons, button) {
+    if( !heldButtons.delete(button) ) return;
+    for( let pointer of screencastPointers.values() ) {
+        if( pointer.heldButtons.has(button) ) return;
+    }
+    robot.mouseToggle(UP, button);
+}
+
+function stopScreencastPointer(id) {
+    let pointer = screencastPointers.get(id);
+    if( !pointer ) return;
+    screencastPointers.delete(id);
+    pointer.heldButtons.forEach(button => releaseScreencastButton(pointer.heldButtons, button));
+}
+
+async function applyScreencastPointer(id, pointer, event) {
+    let { xPercent, yPercent, button, down } = event;
+    if( !Number.isFinite(xPercent) || !Number.isFinite(yPercent) ||
+        xPercent < 0 || xPercent > 1 || yPercent < 0 || yPercent > 1 ) return;
+    if( button !== undefined || down !== undefined ) {
+        if( !["left", "middle", "right"].includes(button) || typeof down !== "boolean" ) return;
+    }
+    try {
+        if( screencastPointers.get(id) !== pointer ) return;
+        let { x, y } = await getScreencastPoint(xPercent, yPercent);
+        if( down ) await moveSharingPromptFrom(x, y);
+        if( screencastPointers.get(id) !== pointer ) return;
+        // On X11 a position change also drags any buttons already held.
+        robot.moveMouse(x, y);
+        if( down && !pointer.heldButtons.has(button) ) {
+            robot.mouseToggle(DOWN, button);
+            pointer.heldButtons.add(button);
+        }
+    }
+    finally {
+        if( down === false ) releaseScreencastButton(pointer.heldButtons, button);
+    }
 }
 
 /**
@@ -6726,24 +6792,37 @@ async function stopScreencast(id) {
  * @param {boolean} [down] - True if we are pushing the mouse down, false if up.
  * @param {number} counter - The current screencast counter for commands.
  * @param {number} timestamp - The timestamp for the event.
+ * @param {string} [id] - The viewer whose input sequence contains this event.
  * @returns {Promise<(boolean|string)>} A promise that is false if the action was successful or contains an error message if not.
  */
-async function performScreencastMouse( xPercent, yPercent, button, down, counter, timestamp ) {
+async function performScreencastMouse( xPercent, yPercent, button, down, counter, timestamp, id ) {
     if( xPercent < 0 || yPercent < 0 || xPercent > 1 || yPercent > 1 ) {
         return Promise.resolve( ERROR_MESSAGES.browsePageInvalidCoordinates );
     }
 
-    let screenResolution = (await execPromise(GET_RESOLUTION_COMMAND)).toString().split("x");
-    let width = parseInt(screenResolution[0]);
-    let height = parseInt(screenResolution[1]);
-    let x = width * xPercent;
-    let y = height * yPercent;
-
-    queueScreencastEvent( async () => {
-        await performMouse(x, y, button, down);
-    }, null, counter, timestamp );
+    try {
+        let { x, y } = await getScreencastPoint(xPercent, yPercent);
+        queueScreencastEvent( () => performMouse(x, y, button, down), id, counter, timestamp );
+    }
+    catch(err) {
+        return err.message;
+    }
     
     return Promise.resolve(false);
+}
+
+async function moveSharingPromptFrom(x, y) {
+    try {
+        let windowInfo = (await execPromise(SHARING_PROMPT_GET_WINDOW_INFO_COMMAND)).toString();
+        let [, windowLeft, windowTop, windowWidth, windowHeight] = windowInfo.match(/Absolute upper-left X:\s+(-?\d+).*Absolute upper-left Y:\s+(-?\d+).*Width:\s+(\d+).*Height:\s+(\d+)/s).map(Number);
+        // the click is within the window, so move the window before we perform the click
+        if( x > windowLeft && x < (windowLeft + windowWidth) && y > windowTop && y < (windowTop + windowHeight) ) {
+            await execPromise(SHARING_PROMPT_MOVE_WINDOW + windowLeft + " " + (windowTop > SHARING_PROMPT_TOP_AREA ? SHARING_PROMPT_MINIMUM : SHARING_PROMPT_MAXIMUM));
+        }
+    }
+    catch(err) {
+        // ok not streaming
+    }
 }
 
 /**
@@ -6755,19 +6834,7 @@ async function performScreencastMouse( xPercent, yPercent, button, down, counter
  * @returns {Promise} A promise containing false.
  */
 async function performMouse( x, y, button, down ) {
-    try {
-        // move the screenshare if we have to
-        let windowInfo = (await execPromise(SHARING_PROMPT_GET_WINDOW_INFO_COMMAND)).toString();
-        let [windowAll, windowLeft, windowTop, windowWidth, windowHeight] = windowInfo.match(/Absolute upper-left X:\s+(\d+).*Absolute upper-left Y:\s+(\d+).*Width:\s+(\d+).*Height:\s+(\d+)/s);
-        // the click is within the window, so move the window before we perform the click
-        if( x > windowLeft && x < (windowLeft + windowWidth) && y > windowTop && y < (windowTop + windowHeight) ) {
-            await execPromise(SHARING_PROMPT_MOVE_WINDOW + windowLeft + " " + (windowTop > SHARING_PROMPT_TOP_AREA ? SHARING_PROMPT_MINIMUM : SHARING_PROMPT_MAXIMUM));
-        }
-    }
-    catch(err) {
-        // ok not streaming
-    }
-
+    await moveSharingPromptFrom(x, y);
     if( down ) { // before you toggle, expect the mouse to be in the other state
         robot.moveMouse(x, y);
     }
@@ -6784,25 +6851,22 @@ async function performMouse( x, y, button, down ) {
  * @param {boolean} [down] - True if we are pushing the buttons down, false if up.
  * @param {number} counter - The current screencast counter for commands.
  * @param {number} timestamp - The timestamp for the event.
+ * @param {string} [id] - The viewer whose input sequence contains this event.
  * @returns {Promise<(boolean|string)>} A promise that is false if the action was successful or contains an error message if not.
  */
-async function performScreencastButtons( buttons, down, counter, timestamp ) {
-
-    for( let button of buttons ) {
-        try {
-            let curKeycode = keycode(button);
-            if( KEYCODE_TO_ROBOT_JS[curKeycode] ) curKeycode = KEYCODE_TO_ROBOT_JS[curKeycode];
-            queueScreencastEvent( () => {
-                try {
-                    robot.keyToggle( curKeycode, down ? DOWN : UP);
-                }
-                catch(err) {/*ok*/}
-            }, null, counter, timestamp );
+async function performScreencastButtons( buttons, down, counter, timestamp, id ) {
+    queueScreencastEvent( () => {
+        const keys = buttons.filter(Number.isInteger).map(button => x11Map[button]).filter(Boolean);
+        if( keys.length ) {
+            // All viewers share the X11 keyboard, including older clients without sequence numbers.
+            const env = process.env.DISPLAY ? process.env : { ...process.env, DISPLAY: ":0.0" };
+            const args = [down ? "keydown" : "keyup", "--delay", "0", ...keys];
+            screencastKeyboardWrite = screencastKeyboardWrite.then(() => execFile("xdotool", args, { env }))
+                .catch(err => console.error(err));
+            return screencastKeyboardWrite;
         }
-        catch(err) {/* invalid key code - ok */};
-    }
-
-    return Promise.resolve(false);
+    }, id, counter, timestamp );
+    return false;
 }
 
 /**
@@ -6812,63 +6876,42 @@ async function performScreencastButtons( buttons, down, counter, timestamp ) {
  * @param {number} [controllerNum] - The controller number to use from the particular id.
  * @param {number} counter - The current screencast counter for commands.
  * @param {number} timestamp - The timestamp for the event.
+ * @param {string} [viewerId] - The input sequence owner when addressing a shared controller.
  * @returns {boolean|string} False if the action was successful or an error message if not.
  */
-async function performScreencastGamepad( event, id, controllerNum=0, counter, timestamp ) {
+async function performScreencastGamepad( event, id, controllerNum=0, counter, timestamp, viewerId=id ) {
     let idControllers = gamepadFileDescriptors[id];
     // set to not make a new controller, so use the first controller
-    if( !idControllers  ) {
-        let keys = Object.keys(gamepadFileDescriptors);
-        if( keys ) {
-            idControllers = gamepadFileDescriptors[keys[0]];
-        }
-    }
-    let gamepadFileDescriptor = idControllers[controllerNum];
-    if( !gamepadFileDescriptor ) {
-        return ERROR_MESSAGES.gamepadNotConnected;
-    }
-    else {
-        queueScreencastEvent( async () => {
-            await createGamepadEvent( event, gamepadFileDescriptor );
-        }, id, counter, timestamp );
-        return false;
+    if( !idControllers ) idControllers = Object.values(gamepadFileDescriptors)[0];
+    let gamepadFileDescriptor = idControllers && idControllers[controllerNum];
+    // Consume the sequence number even if this client has no virtual controller.
+    queueScreencastEvent( () => {
+        if( gamepadFileDescriptor ) return createGamepadEvent(event, gamepadFileDescriptor);
+    }, viewerId, counter, timestamp );
+    return gamepadFileDescriptor ? false : ERROR_MESSAGES.gamepadNotConnected;
+}
+
+function endScreencastInput(id) {
+    let queue = screencastInputQueues.get(id);
+    if( queue ) {
+        screencastInputQueues.delete(id);
+        queue.end();
     }
 }
 
-/**
- * Queue screencast event.
- * @param {Function} action - The action to run. 
- * @param {string} id - The client id. 
- * @param {number} counter - The current counter for the event.
- * @param {number} timestamp - The current timestamp for the vent.
- * @param {number} [attempts] - The current number of attempts that have been made for the input to go through. 
- */
-function queueScreencastEvent( action, id, counter, timestamp, attempts=0 ) {
-    let lastCounter = screencastLastCounters[id] || -1;
-    let lastTimestamp = screencastLastTimestamps[id] || -1;
-    let lastRun = screencastLastRuns[id] || -1;
-    if( counter > lastCounter + 1 && attempts <= QUEUE_MAX_ATTEMPTS ) {
-        setTimeout( () => {
-            queueScreencastEvent( action, id, counter, timestamp, attempts+1 );
-        }, QUEUE_WAIT_TIME );
+async function queueScreencastEvent(action, id, counter, timestamp) {
+    // Older HTTP callers can send an individual action without a sequence number.
+    if( !Number.isSafeInteger(counter) || counter < 0 ) {
+        try { await action(); }
+        catch(err) { console.error(err); }
         return;
     }
-    if( counter < lastCounter + 1 ) return; // the input timed out, ignore now
-    // At this point, we are certain we are in the right order
-    // we want to maintain the delay between commands on the client between commands on the server
-    // within reason (not important for long waits between commands)
-    // The goal of this is say we get a button down then up at the same time, but the client actually pressed them
-    // 100ms apart - we want to delay the second one. But we don't want to keep delaying presses.
-    let commandInterval = timestamp - lastTimestamp; // interval between presses on the client
-    if( commandInterval > MAX_COMMAND_INTERVAL ) commandInterval = 0; //
-    let newRuntime = lastRun + commandInterval; // server side runtime is last server side runtime + that same interval
-    let offset = newRuntime - Date.now(); // relative to now
-    setTimeout( () => {
-        action();
-        screencastLastCounters[id] = counter;
-        screencastLastTimestamps[id] = timestamp;
-        screencastLastRuns[id] = Date.now(); // Don't update last run if we just did a max out - that way we won't get a delay for the next command
-    }, offset );
+    let queue = screencastInputQueues.get(id);
+    if( !queue ) {
+        queue = new ScreencastInputQueue();
+        screencastInputQueues.set(id, queue);
+    }
+    queue.add(action, counter, timestamp);
 }
 
 /**
