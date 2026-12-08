@@ -439,6 +439,7 @@ var enterDown = null;
 // Hold start for 5 seconds to start streaming in fullscreen
 var startDown = {};
 var startDownTimes = {};
+var profileTaps = [];
 
 // These buttons need to be pressed again to trigger the action again
 // These use the same keys as EZ config
@@ -3845,6 +3846,17 @@ function getCurrentAutoloadProfiles() {
     return null;
 }
 
+function handleProfileTap(controller, reverse, now) {
+    var previous = profileTaps[controller];
+    if( previous && previous.reverse === reverse && now - previous.time <= DOUBLE_TAP_TIME ) {
+        delete profileTaps[controller];
+        toggleAutoloadProfile(reverse);
+    }
+    else {
+        profileTaps[controller] = { reverse: reverse, time: now };
+    }
+}
+
 /**
  * Toggle Autoload profile for player 1.
  * This will select the next profile or delete the profile if at the end of the list.
@@ -7172,6 +7184,8 @@ function manageGamepadInput() {
         var isJoypadConfigForm = focused && document.querySelector("#joypad-config-form");
         var isMedia = focused && document.querySelector(".modal #remote-media-form");
         var now = performance.now();
+        // Discard pending taps when leaving the menu or removing a controller.
+        profileTaps.length = focused && !disableMenuControls ? gamepads.length : 0;
         var refreshAxes = now - lastGamepadAxisRefresh >= GAMEPAD_AXIS_REFRESH_INTERVAL;
         if( refreshAxes ) lastGamepadAxisRefresh = now;
 
@@ -7186,7 +7200,10 @@ function manageGamepadInput() {
         }
         for (var i=0; gamepads && i<gamepads.length; i++) {
             var gp = gamepads[i];
-            if( !gp || gp.connected === false ) continue;
+            if( !gp || gp.connected === false ) {
+                delete profileTaps[i];
+                continue;
+            }
             nextPoll = isScreencast && currentConnectedVirtualControllers > 0 ? SCREENCAST_GAMEPAD_INPUT_INTERVAL : GAMEPAD_INPUT_INTERVAL;
             var isMenu = !disableMenuControls && focused && gp.buttons;
             if(!gamepadButtonsDown[i] || !focused) {
@@ -7321,13 +7338,13 @@ function manageGamepadInput() {
                 else {
                     if( menuDirection == "left-trigger" ) menuDirection = null;
                 }
-                // Select will toggle autoload profiles
+                // Double-tap R or L to cycle autoload profiles.
                 if( joyMapping["R"] && joyMapping["R"].filter(el => gamepadButtonsPressed[i][el]).length && 
                     (!(joyMapping["Select"]) || !(joyMapping["Select"].filter(el => gamepadButtonsDown[i][el]).length)) ) {
-                    toggleAutoloadProfile();
+                    handleProfileTap(i, false, now);
                 }
                 else if( joyMapping["L"] && joyMapping["L"].filter(el => gamepadButtonsPressed[i][el]).length ) {
-                    toggleAutoloadProfile( true );
+                    handleProfileTap(i, true, now);
                 }
                 // Move menu
                 if( (joyMapping["Right"] && joyMapping["Right"].filter(el => gamepadButtonsDown[i][el]).length) || (joyMapping["Axis X+"] && joyMapping["Axis X+"].filter(el => gamepadButtonsDown[i][el]).length) ) {

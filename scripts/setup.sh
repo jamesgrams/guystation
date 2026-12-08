@@ -129,8 +129,8 @@ then
 fi
 
 
-# Install dependecies for window management
-sudo apt-get -y install wmctrl
+# Install window management and virtual desktop dependencies
+sudo apt-get -y install wmctrl xvfb xauth x11-xserver-utils openbox libgl1-mesa-dri dbus pulseaudio pulseaudio-utils
 
 # Return to the home directory
 cd ~

@@ -33,6 +33,19 @@ GuyStation is designed to run on Ubuntu (working on version 18.04) and to basica
 
 Note: You can press F11 to get GuyStation out of full screen mode at any time.
 
+### Screen sharing without a monitor
+
+GuyStation can run on a machine with no GPU, monitor, or graphical login. It uses Xvfb for a 1280×720 desktop, Mesa for software rendering, and a private PulseAudio device for game sound. On an existing Ubuntu installation, run these commands from the updated GuyStation repository, locally or over SSH.
+
+```sh
+sudo apt install xvfb xauth x11-xserver-utils openbox wmctrl libgl1-mesa-dri dbus pulseaudio pulseaudio-utils
+sudo npm start -- --headless
+```
+
+Open GuyStation on another device and select the monitor icon to share the menu or a running game. Ordinary `npm start` also selects the virtual desktop when its X11 display has no active output. The virtual microphone carries game sound, so voice-command listening is off in this mode. Game performance depends on the host CPU and the emulator's support for software rendering.
+
+For a dedicated host that boots to a console, you can add `@reboot cd "$HOME/guystation" && sudo -n npm start -- --headless` to the GuyStation user's crontab (`crontab -e`). This uses the same passwordless sudo setup as GuyStation's desktop launcher.
+
 ## Supported Systems
 * DOS
 * Game Boy
@@ -209,7 +222,7 @@ This version of BlastEm changes the default screenshot key to S. Additionally, i
 Some emulators have Backwards compability. From what I understand, VisualBoyAdvance-M supports Game Boy Color and Game Boy Games (like the Game Boy Advance), and PCSX2 supports PS1 games (like the Playstation 2). Dolphin could be thought of as a Wii emulator with backwards compability for the GameCube (like the Wii), however they are two seperate menu options since the Wii requires some extra commands due to the structure it uses for save games. Citra does not support DS games.
 
 ## Controls
-You can use the arrow keys to control the menu, and enter to start a game/toggle a folder's children visibility (holding for 5 seconds or double tapping will launch you into a fullscreen screencast if remote). Escape will return to the menu from a game, and holding escape for 2.5 seconds or double tapping will quit a game (once you're already on the menu). Escape will also snap you to the game you are currently playing if there is one. Adding games and performing similar functions are best done with a mouse (The UI is in a web browser though, so you can access the buttons however you normally would). Spacebar is a shortcut to open remote media. You can also use a game controller to control the menu. The D-Pad and left analog stick will move the menu, A or Start will start a game/toggle a folder's children visibility (holding for 5 seconds or double tapping will launch you into a fullscreen screencast if remote), the left and right triggers will cycle through saves, and the left and right buttons will cycle through autoload profiles. If you are playing media, A or Start will toggle play/paused, Select will toggle fullscreen, and the left and right triggers will cycle through songs in the current folder/playlist. You can configure the Joypad controls using EZ controller configuration.
+You can use the arrow keys to control the menu, and enter to start a game/toggle a folder's children visibility (holding for 5 seconds or double tapping will launch you into a fullscreen screencast if remote). Escape will return to the menu from a game, and holding escape for 2.5 seconds or double tapping will quit a game (once you're already on the menu). Escape will also snap you to the game you are currently playing if there is one. Adding games and performing similar functions are best done with a mouse (The UI is in a web browser though, so you can access the buttons however you normally would). Spacebar is a shortcut to open remote media. You can also use a game controller to control the menu. The D-Pad and left analog stick will move the menu, A or Start will start a game/toggle a folder's children visibility (holding for 5 seconds or double tapping will launch you into a fullscreen screencast if remote), and the left and right triggers cycle through saves. To switch autoload profiles, tap the right shoulder button twice within half a second for the next profile or the left shoulder button twice for the previous one. If you are playing media, A or Start will toggle play/paused, Select will toggle fullscreen, and the left and right triggers will cycle through songs in the current folder/playlist. You can configure the Joypad controls using EZ controller configuration.
 
 If you are using a mouse, clicking a game or system will take you to that system. If the game is already selected, clicking it will launch the game/toggle the folder's children visibility. If the system is already selected and it is clicked, the emulator will open without a game (this allows you to edit preferences). On mobile, swiping can be used to move the menu. Double clicking a game or system will launch a screencast.
 

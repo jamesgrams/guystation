@@ -6,7 +6,7 @@
   "main": "src/index.js",
   "private": true,
   "scripts": {
-    "start": "node src/index.js"
+    "start": "sh scripts/start.sh"
   },
   "dependencies": {
     "@picovoice/porcupine-node": "^1.9.0",

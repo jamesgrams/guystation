@@ -25,6 +25,7 @@ const server = require('http').createServer();
 const io = require('socket.io')(server);
 const axios = require('axios');
 const robot = require("robotjs");
+if( process.env.DISPLAY ) robot.setXDisplayName(process.env.DISPLAY);
 robot.setMouseDelay(0); // The client already paces pointer movement to its display.
 const ioctl = require("ioctl");
 const uinput = require("./lib/uinput");
@@ -220,7 +221,8 @@ const GET_CARD_BY_INDEX_END_COMMAND = "'";
 const SET_CARD_PROFILE_COMMAND = "pacmd set-card-profile ";
 const CARD_PROFILE_OFF = " off";
 const GOOGLE_CHROME_AUDIO_IDENTIFIER = "google-chrome";
-const PACMD_PREFIX = 'export PULSE_RUNTIME_PATH="/run/user/$(id --user $(logname))/pulse/" && sudo -u $(logname) -E '; // need to run as the user
+const headlessSession = process.env.GUYSTATION_HEADLESS === "1";
+const PACMD_PREFIX = headlessSession ? "" : 'export PULSE_RUNTIME_PATH="/run/user/$(id --user $(logname))/pulse/" && sudo -u $(logname) -E ';
 const DOWNLOAD_ROM_PREFIX = "/tmp/download_rom_";
 const DOWNLOAD_PC_PREFIX = "/tmp/download_pc";
 const PC_BACKUP_LOCATION = "/tmp/pc_backup";
@@ -495,7 +497,9 @@ if( sambaIndex != -1 ) {
     sambaUrl = process.argv[sambaIndex+1];
 }
 
-let desktopUser = proc.execSync(GET_USER_COMMAND).toString().trim();
+let desktopUser = headlessSession
+    ? (process.env.SUDO_USER || require("os").userInfo().username)
+    : proc.execSync(GET_USER_COMMAND).toString().trim();
 const PC_WATCH_FOLDERS = [
     "/home/"+desktopUser+"/.wine/drive_c/Program Files",
     "/home/"+desktopUser+"/.wine/drive_c/Program Files (x86)",
@@ -1349,7 +1353,7 @@ app.get("/stream/microphone", async function(request, response) {
 } );
 
 // Create the fake microphone
-if(process.argv.indexOf(CHROMIUM_ARG) == -1) {
+if(!headlessSession && process.argv.indexOf(CHROMIUM_ARG) == -1) {
     createFakeMicrophone();
 }
 
@@ -1366,7 +1370,8 @@ getIp().then( (ipAddr) => { IP = ipAddr; getData( true ).then( () => { launchBro
     }
     socketsServer = server.listen(SOCKETS_PORT); // This is the screencast server
     expressDynamic = app.listen(PORT);
-    detectHotword();
+    // The headless microphone carries game sound.
+    if( !headlessSession ) detectHotword();
 } ) } ) } );
 process.on(SIGTERM, () => {
     try {
@@ -1522,6 +1527,7 @@ async function launchBrowser() {
         ignoreDefaultArgs: ["--disable-extensions"],
         userDataDir: USER_DATA_DIR
     };
+    if( headlessSession ) options.args.push("--disable-gpu");
     // Advertise immediate video playout to interactive WebRTC viewers that support it.
     if( settings.lowLatencyScreencast !== false ) {
         options.args.push("--force-fieldtrials=WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/");
