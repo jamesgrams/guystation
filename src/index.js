@@ -14,6 +14,15 @@ const exec = util.promisify(proc.exec);
 const execFile = util.promisify(proc.execFile);
 const path = require('path');
 const ip = require('ip');
+const headlessSession = process.env.GUYSTATION_HEADLESS === "1";
+const desktopAccount = headlessSession
+    ? require("./lib/headless-account")(process.cwd())
+    : { username: proc.execFileSync("logname", { encoding: "utf8" }).trim() };
+const desktopHome = desktopAccount.homedir || path.join("/home", desktopAccount.username);
+if( headlessSession ) {
+    process.env.GUYSTATION_USER = desktopAccount.username;
+    process.env.HOME = desktopHome;
+}
 const ioHook = require('iohook');
 const rimraf = require('rimraf');
 const rimrafPromise = util.promisify(rimraf);
@@ -124,9 +133,8 @@ const GIT_FETCH_COMMAND = "git -C ~/guystation fetch";
 const GIT_UPDATES_AVAILABLE_COMMAND = 'if [ $(git -C ~/guystation rev-parse HEAD) != $(git -C ~/guystation rev-parse @{u}) ]; then echo "1"; else echo "0"; fi;';
 const GIT_PULL_COMMAND = "git -C ~/guystation pull";
 const KILL_GUYSTATION_COMMAND = "ps -aux | grep '[n]ode ' | awk '{print $2}' | xargs sudo kill -9; ps -aux | grep '[c]hrome' | awk '{print $2}' | xargs sudo kill -9";
-let currentGuystationArgs = process.argv.slice(2);
-const START_GUYSTATION_COMMAND = "sudo npm --prefix=~/guystation start" + (currentGuystationArgs.length ? (" -- " + currentGuystationArgs.join(" ")) : "");;
-const RESTART_GUYSTATION_COMMAND = "sleep 5; "+START_GUYSTATION_COMMAND+" 2>&1 | logger &";
+const START_GUYSTATION_COMMAND = headlessSession ? "npm start" : "sudo npm --prefix=~/guystation start";
+const RESTART_GUYSTATION_COMMAND = 'sleep 5; ' + START_GUYSTATION_COMMAND + ' -- "$@" 2>&1 | logger &';
 const NPM_INSTALL_COMMAND = "sudo npm --prefix=~/guystation install";
 const REBOOT_GUYSTATION_COMMAND = "reboot";
 const ONE_WEEK_MILLISECONDS = 604800000;
@@ -222,7 +230,6 @@ const GET_CARD_BY_INDEX_END_COMMAND = "'";
 const SET_CARD_PROFILE_COMMAND = "pacmd set-card-profile ";
 const CARD_PROFILE_OFF = " off";
 const GOOGLE_CHROME_AUDIO_IDENTIFIER = "google-chrome";
-const headlessSession = process.env.GUYSTATION_HEADLESS === "1";
 const PACMD_PREFIX = headlessSession ? "" : 'export PULSE_RUNTIME_PATH="/run/user/$(id --user $(logname))/pulse/" && sudo -u $(logname) -E ';
 const DOWNLOAD_ROM_PREFIX = "/tmp/download_rom_";
 const DOWNLOAD_PC_PREFIX = "/tmp/download_pc";
@@ -254,8 +261,6 @@ const NES_KEYBOARD = "Keyboard";
 const NES_DEVICE_TYPE_KEY = "SDL.Input.GamePad.0DeviceType";
 const NES_DEVICE_NUM_KEY = "SDL.Input.GamePad.0DeviceNum";
 const DIRECTION_MODIFIER_3DS = ",direction:";
-const GET_USER_COMMAND = "logname";
-const USER_PLACEHOLDER = "james";
 const DEFAULT_PSP_CONTROLLER_ID = "default";
 const PSP_AXIS_PREPEND = "a";
 const EZ_CONTROL_PATH = "profiles.json";
@@ -498,14 +503,11 @@ if( sambaIndex != -1 ) {
     sambaUrl = process.argv[sambaIndex+1];
 }
 
-let desktopUser = headlessSession
-    ? (process.env.SUDO_USER || require("os").userInfo().username)
-    : proc.execSync(GET_USER_COMMAND).toString().trim();
 const PC_WATCH_FOLDERS = [
-    "/home/"+desktopUser+"/.wine/drive_c/Program Files",
-    "/home/"+desktopUser+"/.wine/drive_c/Program Files (x86)",
+    path.join(desktopHome, ".wine/drive_c/Program Files"),
+    path.join(desktopHome, ".wine/drive_c/Program Files (x86)"),
 ];
-const VOICE_KEYWORD_PATHS = ["/home/"+desktopUser+"/guystation/helper/bumblebee.ppn"];
+const VOICE_KEYWORD_PATHS = [path.join(desktopHome, "guystation/helper/bumblebee.ppn")];
 
 let messages = [];
 
@@ -2447,7 +2449,9 @@ async function getData( startup, noPlaying, nonessential ) {
     for( let system of systems ) {
 
         // Read the metadata
-        let systemData = JSON.parse( (await fsExtra.readFile(generateMetaDataLocation(system))).toString().replace(new RegExp(USER_PLACEHOLDER, "g"), desktopUser) );
+        const metadata = await fsExtra.readFile(generateMetaDataLocation(system), "utf8");
+        let systemData = JSON.parse(metadata.replace(/\/home\/james\b|james/g, placeholder =>
+            JSON.stringify(placeholder === "james" ? desktopAccount.username : desktopHome).slice(1, -1)));
         // The key is the name of the system
         systemData.system = system;
 
@@ -2720,6 +2724,14 @@ function generateRomLocation(system, game, rom, parents) {
     return generateGameDir(system, game, parents) + SEPARATOR + rom;
 }
 
+// PC games on a Samba share can store an absolute path from another player's home.
+function launchRomLocation(system, game, rom, parents) {
+    if( rom && rom.startsWith("/home/") && !rom.startsWith(desktopHome + SEPARATOR) ) {
+        return rom.replace(/^\/home\/[^/]+/, () => desktopHome);
+    }
+    return generateRomLocation(system, game, rom, parents);
+}
+
 /**
  * Generate the full path for the metadata of a game.
  * @param {string} system - The system the game is on.
@@ -2855,8 +2867,8 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
         else if( gameDictEntry.status == STATUS_ROM_FAILED ) {
             return Promise.resolve(ERROR_MESSAGES.romFailedDownload);
         }
-        if( !( await fsExtra.exists(generateRomLocation( system, game, gameDictEntry.rom, parents )) ) && !isBrowserOrClone(system) && !gameDictEntry.isPlaylist ) {
-            if( !gameDictEntry.installer || !(await fsExtra.exists(generateRomLocation( system, game, gameDictEntry.installer, parents ))) ) {
+        if( !( await fsExtra.exists(launchRomLocation( system, game, gameDictEntry.rom, parents )) ) && !isBrowserOrClone(system) && !gameDictEntry.isPlaylist ) {
+            if( !gameDictEntry.installer || !(await fsExtra.exists(launchRomLocation( system, game, gameDictEntry.installer, parents ))) ) {
                 return Promise.resolve(ERROR_MESSAGES.noRomFile);
             }
             else {
@@ -2957,9 +2969,7 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
 
         if( !noGame ) {
             let romName = getGameDictEntry(system, game, parents)[useInstaller ? "installer" : "rom"];
-            let romLocation = generateRomLocation( system, game, romName, parents );
-            // for pc samba if the user is different for the home directory
-            romLocation = romLocation.replace(/^\/home\/[^\/]+/,"/home/"+desktopUser);
+            let romLocation = launchRomLocation(system, game, romName, parents);
             arguments.push( systemsDict[system].romOnly ? romName : romLocation );
 
             if( systemsDict[system].saveDirFlag ) {
@@ -5378,7 +5388,7 @@ function restartGuystation() {
     for( let id of clientSocketIds ) {
         disconnectVirtualGamepad( id ); // Disconnect the virtual gamepad.
     }
-    proc.spawn( RESTART_GUYSTATION_COMMAND, { shell: true, detached: true } );
+    proc.spawn("sh", ["-c", RESTART_GUYSTATION_COMMAND, "guystation-restart", ...process.argv.slice(2)], { detached: true });
     proc.execSync( KILL_GUYSTATION_COMMAND );
     return false;
 }

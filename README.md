@@ -46,6 +46,8 @@ Open GuyStation on another device and select the monitor icon to share the menu 
 
 For a dedicated host that boots to a console, you can add `@reboot cd "$HOME/guystation" && sudo -n npm start -- --headless` to the GuyStation user's crontab (`crontab -e`). This uses the same passwordless sudo setup as GuyStation's desktop launcher.
 
+Headless mode uses the invoking user's home for emulator settings. When a root service has no login session, GuyStation checks which user's home contains the installation. For a shared installation, you can select the account explicitly, for example with `sudo GUYSTATION_USER=alex npm start -- --headless`.
+
 ## Supported Systems
 * DOS
 * Game Boy
