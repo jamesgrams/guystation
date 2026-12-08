@@ -184,6 +184,7 @@ const STATUS_FILE = USER_DATA_DIR + SEPARATOR + "Default" + SEPARATOR + "Prefere
 const MAX_MESSAGES_LENGTH = 100;
 // sharing prompt either starts with http://localhost or GuyStation on older chrome
 const SHARING_PROMPT = "is sharing your screen.";
+const HEADLESS_SHARING_PROMPT_TITLE = "^(http://localhost(:[0-9]+)?|localhost(:[0-9]+)?|GuyStation) is sharing your screen[.]$";
 const SHARING_PROMPT_DELAY_TIME = 100;
 const SHARING_PROMPT_MAX_TRIES = 5;
 const SYSTEM_3DS = '3ds';
@@ -5038,11 +5039,30 @@ async function menuPageIsActive() {
 }
 
 /**
- * Determine if the sharing prompt is active.
- * @returns {Promise<boolean>} A promise containing true if the sharing prompt is active.
+ * Hide the host browser's sharing notice after desktop capture starts.
  */
- async function sharingPromptIsActive() {
-    return Promise.resolve( (await execPromise(ACTIVE_WINDOW_COMMAND)).toString().includes(SHARING_PROMPT) );
+async function hideSharingPrompt() {
+    if( headlessSession ) {
+        // Openbox has no compositor. Minimize the notice even if the menu or emulator has focus.
+        try {
+            await execFile("xdotool", ["search", "--sync", "--onlyvisible", "--name", HEADLESS_SHARING_PROMPT_TITLE,
+                "windowminimize", "%@"], { timeout: 2000 });
+        }
+        catch(err) {
+            // Some browser versions never map a notice.
+            if( !err.killed ) console.warn("Could not minimize the sharing notice:", err.message);
+        }
+        return;
+    }
+
+    // Use transparency on the desktop to avoid focus flicker in N64 and 3DS games.
+    for( let i=0; i<SHARING_PROMPT_MAX_TRIES; i++ ) {
+        if( (await execPromise(ACTIVE_WINDOW_COMMAND)).includes(SHARING_PROMPT) ) {
+            await execPromise(SHARING_PROMPT_TRANSPARENT_COMMAND);
+            break;
+        }
+        await menuPage.waitFor(SHARING_PROMPT_DELAY_TIME);
+    }
 }
 
 /**
@@ -6648,17 +6668,7 @@ async function startScreencast( id ) {
  */
 async function screencastFix(alreadyStarted) {
     if( typeof alreadyStarted === 'undefined' ) alreadyStarted = startedClientIds.length;
-    // n64 and 3ds cause screen flickers when the screen is being shraed button is hidden
-    if( !alreadyStarted ) {
-        for( let i=0; i<SHARING_PROMPT_MAX_TRIES; i++ ) {
-            if( await sharingPromptIsActive() ) {
-                // Transparent for all in case we switch games
-                await execPromise(SHARING_PROMPT_TRANSPARENT_COMMAND);
-                break;
-            }
-            await menuPage.waitFor(SHARING_PROMPT_DELAY_TIME);
-        }
-    }
+    if( !alreadyStarted ) await hideSharingPrompt();
 
     // we can return to the game now
     if( currentEmulator && !alreadyStarted && needToRefocusGame ) {

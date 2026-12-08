@@ -7952,7 +7952,7 @@ function setScreencastMute( id, mute ) {
 function renegotiate() {
     var oldLocalStream = localStream;
     oldLocalStream.getVideoTracks().forEach(track => track.stop())
-    getDisplayMedia().then(function(stream) {
+    return getDisplayMedia().then(function(stream) {
         stream.getTracks()[0].contentHint = CONTENT_HINT;
         var av = new MediaStream();
         av.addTrack(stream.getTracks()[0]);
