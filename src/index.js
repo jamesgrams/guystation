@@ -1574,6 +1574,7 @@ async function launchBrowser() {
             page.on("load", () => addGamepadControls(page).catch(console.error));
             return;
         }
+        if( target.opener() === menuPage.target() ) await applyBrowseWindowMode(page).catch(console.error);
         async function onBrowseLoad() {
             if( page === pipPage || page === menuPage || page.isClosed() || page.url() === BLANK_PAGE ) return;
             const install = await page.evaluate(() => {
@@ -2201,6 +2202,21 @@ async function goBack() {
     return Promise.resolve(false);
 }
 
+async function applyBrowseWindowMode(page) {
+    const fullscreen = !(await readSettings()).windowed;
+    const session = await page.target().createCDPSession();
+    try {
+        const {windowId, bounds} = await session.send("Browser.getWindowForTarget");
+        const isFullscreen = bounds.windowState === "fullscreen";
+        if( isFullscreen !== fullscreen ) {
+            await session.send("Browser.setWindowBounds", {windowId, bounds: {windowState: fullscreen ? "fullscreen" : "normal"}});
+        }
+    }
+    finally {
+        await session.detach();
+    }
+}
+
 /**
  * Launch a browse tab.
  * @param {string} url - The url to launch the browse tab to.
@@ -2208,11 +2224,13 @@ async function goBack() {
  * @returns {Promise<boolean>} A promise containing false when completed.
  */
 async function launchBrowseTab( url, script ) {
-    browsePage = await browser.newPage();
+    const page = await browser.newPage();
+    browsePage = page;
+    if( dedicatedMenuWindow ) await applyBrowseWindowMode(page).catch(console.error);
     try {
-        await browsePage.goto(url ? url : HOMEPAGE);
+        await page.goto(url ? url : HOMEPAGE);
         if( script ) {
-            await runScript( browsePage, script );
+            await runScript( page, script );
         }
     }
     catch(err) {};
