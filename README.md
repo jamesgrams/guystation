@@ -191,14 +191,11 @@ The version of Dolphin used changes the default screenshot key to Ctrl+S, and th
 
 ### PCSX-Reloaded (PlayStation 1)
 
-Quick and Full Build setup both build PCSX-Reloaded from the [GuyStation fork](https://github.com/jamesgrams/PCSX-Reloaded). To add PS1 support to an existing station, run `sh scripts/install-ps1.sh` from the GuyStation folder as your usual user, then restart GuyStation. The script uses `sudo apt-get` to install the build tools, Ubuntu's emulator plugins and data files, Python 3 for disc preparation, `mame-tools` for CHD images, and `wmctrl` and `xdotool` for fullscreen and focus.
+GuyStation setup installs PCSX-Reloaded and its dependencies. On an older station, run `sh scripts/install-ps1.sh` from your GuyStation folder, then restart GuyStation.
 
-Select **PlayStation 1** when adding a game. The built-in BIOS can boot many games. If a game needs an original BIOS, place your own dump in `~/.pcsxr/bios/`, then select it in the emulator settings by opening the PS1 system icon.
+Many games work with the built-in BIOS. If yours needs an original BIOS, put your BIOS dump in `~/.pcsxr/bios/` and click the PS1 icon to select it in the emulator settings.
 
-- **Single disc.** Add an ISO, BIN, IMG, PBP or CHD image. For BIN/CUE games, upload a ZIP containing the CUE and every track it names, including audio tracks. Keep their relative paths. Standalone homebrew in PS-X EXE format is also supported.
-- **Multiple discs.** Put the discs and a single M3U playlist in one ZIP. List the disc images or CUE sheets in play order, one relative path per line. When the game asks for the next disc, press F9 to open the tray, then F10 to insert the next disc and close it. The last disc wraps to the first.
-- **Saves and screenshots.** Each GuyStation save slot has two memory cards, its own save states and a screenshot gallery. F1 saves a state, F2 selects the next state slot, F3 loads that state and F8 takes a screenshot. EZ Config supports both controller ports. Set the shared screenshot key on player one.
-- **Fullscreen and exit.** Games open fullscreen on the primary monitor. Press Escape to pause and return to GuyStation. Select the game again to resume, or choose Quit Game to end the session. Alt+F4 closes the focused game window. The PS1 system icon opens the emulator settings in a regular window.
+For BIN/CUE games, zip the CUE sheet with all its tracks. For multi-disc games, put all discs and an M3U playlist in one ZIP. Press F9 then F10 when the game asks for the next disc.
 
 ### PCSX2 (PS2)
 The version of PCSX2 changes the default screenshot key to Ctrl+S. It also changes the default suspend/resume key from Escape to Ctrl+R. In addition, you will have to run PCSX2 once to get it set up first (you can do that by running `/home/*/pcsx2/bin/PCSX2` in the command line). The main configuration you will have to make is providing PS2 BIOS. You can look more into how this can be acheived online.
