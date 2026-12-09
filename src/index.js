@@ -3014,6 +3014,8 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
         if( system === SYSTEM_DOS ) {
             arguments.unshift("-fullscreen");
             env.DOSBOX_SDL_OUTPUT = "opengl";
+            // Let DOSBox switch between the desktop pointer and the DOS game's cursor.
+            env.DOSBOX_SDL_AUTOLOCK = "false";
             // X11 can have a connected display without a designated primary monitor.
             const {stdout} = await execFile("xrandr", ["--current"]);
             const mode = stdout.match(/ connected primary (\d+x\d+)[+-]/) || stdout.match(/ connected (\d+x\d+)[+-]/);

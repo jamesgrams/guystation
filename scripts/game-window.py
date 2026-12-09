@@ -65,6 +65,13 @@ def main():
     target = focused if focused and focused.dialog else main_window
     if not target.focused and (not active_only or int(output("xdotool", "getactivewindow")) == active):
         subprocess.check_call(["wmctrl", "-ia", target.id])
+    if "--dosbox" in sys.argv:
+        # Native fullscreen captures relative motion on startup and whenever DOSBox regains focus.
+        # Release it once per activation so DOS mouse drivers can receive absolute positions.
+        marker = "_GUYSTATION_DOS_MOUSE_INITIALIZED"
+        if not target.focused or not output("xprop", "-id", target.id, marker).endswith("= 1"):
+            subprocess.check_call(["xdotool", "key", "--window", target.id, "ctrl+F10"])
+            subprocess.check_call(["xprop", "-id", target.id, "-f", marker, "32c", "-set", marker, "1"])
     return 0
 
 
