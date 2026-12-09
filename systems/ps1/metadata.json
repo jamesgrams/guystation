@@ -1,0 +1,36 @@
+{
+  "command": "/usr/local/lib/guystation/pcsxr",
+  "activateCommand": "sh scripts/focus-ps1.sh",
+  "frontendActivateCommand": "wmctrl -F -a PCSXR",
+  "config": {
+    "files": ["/home/james/.pcsxr/plugins/dfinput.cfg"],
+    "controllers": ["PAD1", "PAD2"],
+    "controls": {
+      "A": {"keys": ["PAD1", "Circle"]},
+      "B": {"keys": ["PAD1", "Cross"]},
+      "X": {"keys": ["PAD1", "Triangle"]},
+      "Y": {"keys": ["PAD1", "Square"]},
+      "L": {"keys": ["PAD1", "L1"]},
+      "R": {"keys": ["PAD1", "R1"]},
+      "L2": {"keys": ["PAD1", "L2"]},
+      "R2": {"keys": ["PAD1", "R2"]},
+      "L3": {"keys": ["PAD1", "L3"]},
+      "R3": {"keys": ["PAD1", "R3"]},
+      "Select": {"keys": ["PAD1", "Select"]},
+      "Start": {"keys": ["PAD1", "Start"]},
+      "Up": {"keys": ["PAD1", "Up"]},
+      "Down": {"keys": ["PAD1", "Down"]},
+      "Left": {"keys": ["PAD1", "Left"]},
+      "Right": {"keys": ["PAD1", "Right"]},
+      "Axis X-": {"keys": ["PAD1", "LeftAnalogXM"]},
+      "Axis X+": {"keys": ["PAD1", "LeftAnalogXP"]},
+      "Axis Y-": {"keys": ["PAD1", "LeftAnalogYM"]},
+      "Axis Y+": {"keys": ["PAD1", "LeftAnalogYP"]},
+      "Axis X2-": {"keys": ["PAD1", "RightAnalogXM"]},
+      "Axis X2+": {"keys": ["PAD1", "RightAnalogXP"]},
+      "Axis Y2-": {"keys": ["PAD1", "RightAnalogYM"]},
+      "Axis Y2+": {"keys": ["PAD1", "RightAnalogYP"]},
+      "Screenshot": {"keys": ["EMU", "EMU_SCREENSHOT"]}
+    }
+  }
+}

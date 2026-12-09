@@ -395,6 +395,11 @@ h1 {
     opacity: 0.5;
 }
 
+.modal button.uploading {
+    opacity: 1;
+    background-image: linear-gradient(to right, #9bd6ae var(--upload-progress, 0%), white var(--upload-progress, 0%));
+}
+
 .modal h2, .dying-modal h2 {
     text-align: center;
     margin: 10px;

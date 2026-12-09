@@ -1,0 +1,86 @@
+Format: http://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: PCSX-Reloaded
+Upstream-Contact: Wei Mingzhi <weimingzhi@gmail.com>
+Source: http://pcsxr.codeplex.com/
+
+Files: *
+Copyright: 2008-2010, Wei Mingzhi
+           2005-2007, Ryan Schultz
+           2005-2007, Andrew Burton
+           2007, Stephen Chao
+           2007, Stefan Sikora
+           1999-2003, Pcsx Team
+           1998, Vision Thing
+License: GPL-2+
+
+Files: debian/*
+Copyright: 2009, Wei Mingzhi <weimingzhi@gmail.com>
+           2011-2012, Andrey Rahmatullin <wrar@wrar.name>
+           2016, James Cowgill <jcowgill@debian.org>
+License: GPL-2+
+
+Files: libpcsxcore/psemu_plugin_defs.h libpcsxcore/sjisfont.h
+Copyright: Public domain
+License: public-domain
+ The file 'PSEmu_Plugin_Defs.h' is released to the public domain, contrary
+ to its headers. This is an excerpt from a forum, by Pete Bernert (who wrote
+ many of the plugins and was a PCSX contributor):
+ .
+ "The "PSEmu Plugin Def.h" header file is very old (1998) and (as you
+ have noticed) contains just a few basic defines. When PSemu Pro died in
+ early 1999, and new psx emus showed up, the Vision Thing crew allowed
+ free usage/enhancements of the interface. Sure, nobody ever updated the
+ header file to state something new, but Duddie gave his agreement, as
+ well as Kazz with his XA audio defines (used in the spu plugin
+ interface). So, there is nothing to worry about using the headers."
+
+Files: win32/zlib/*
+Copyright: 1995-2002, Jean-loup Gailly and Mark Adler
+License: Zlib
+
+Files: win32/intl/*
+Copyright: 1995, 1996, 1997, 1998 Free Software Foundation, Inc
+License: GPL-2+
+
+License: GPL-2+
+ This program is free software; you can redistribute it
+ and/or modify it under the terms of the GNU General Public
+ License as published by the Free Software Foundation; either
+ version 2 of the License, or (at your option) any later
+ version.
+ .
+ This program is distributed in the hope that it will be
+ useful, but WITHOUT ANY WARRANTY; without even the implied
+ warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
+ PURPOSE.  See the GNU General Public License for more
+ details.
+ .
+ You should have received a copy of the GNU General Public
+ License along with this package; if not, write to the Free
+ Software Foundation, Inc., 51 Franklin St, Fifth Floor,
+ Boston, MA  02110-1301 USA
+ .
+ On Debian systems, the full text of the GNU General Public
+ License version 2 can be found in the file
+ `/usr/share/common-licenses/GPL-2'.
+
+License: Zlib
+ This software is provided 'as-is', without any express or implied
+ warranty. In no event will the authors be held liable for any damages
+ arising from the use of this software.
+ .
+ Permission is granted to anyone to use this software for any purpose,
+ including commercial applications, and to alter it and redistribute it
+ freely, subject to the following restrictions:
+ .
+ 1. The origin of this software must not be misrepresented; you must not
+ claim that you wrote the original software. If you use this software
+ in a product, an acknowledgment in the product documentation would be
+ appreciated but is not required.
+ .
+ 2. Altered source versions must be plainly marked as such, and must not be
+ misrepresented as being the original software.
+ .
+ 3. This notice may not be removed or altered from any source
+ distribution.
+

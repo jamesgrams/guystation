@@ -189,7 +189,18 @@ The version of Dolphin used changes the default screenshot key to Ctrl+S, and th
 * Every time you start a Wii game, press the red sync button on your Wiimote to connect.
  * I have found that sometimes it takes several tries to work (It may be a conflict with the `controller_connect.sh` script). Dolphin will disconnect the Bluetooth controller you are using for GuyStation (paired with Bluetooth Manager) when you start it, but you can connect it again easily by pressing a button (provided `controller_connect.sh` is running). I use this controller to go back to GuyStation home if necessary as the Wiimote is completely taken over by Dolphin. The reason I find this is best is because the buttons on the Wiimote don't have much support compared to typical gamepads on Ubuntu (For example, the D-Pad doesn't work). I have also found the Wiimote often successfully connects to Dolphin (with a press of the sync button) right after connecting the seperate controller (the one paired with Bluetooth Manager that connects through `controller_connect.sh` - also just needs a button press).
 
-### PXSX2 (PS2)
+### PCSX-Reloaded (PlayStation 1)
+
+Quick and Full Build setup both build PCSX-Reloaded from the [GuyStation fork](https://github.com/jamesgrams/PCSX-Reloaded). To add PS1 support to an existing station, run `sh scripts/install-ps1.sh` from the GuyStation folder as your usual user, then restart GuyStation. The script uses `sudo apt-get` to install the build tools, Ubuntu's emulator plugins and data files, Python 3 for disc preparation, `mame-tools` for CHD images, and `wmctrl` and `xdotool` for fullscreen and focus.
+
+Select **PlayStation 1** when adding a game. The built-in BIOS can boot many games. If a game needs an original BIOS, place your own dump in `~/.pcsxr/bios/`, then select it in the emulator settings by opening the PS1 system icon.
+
+- **Single disc.** Add an ISO, BIN, IMG, PBP or CHD image. For BIN/CUE games, upload a ZIP containing the CUE and every track it names, including audio tracks. Keep their relative paths. Standalone homebrew in PS-X EXE format is also supported.
+- **Multiple discs.** Put the discs and a single M3U playlist in one ZIP. List the disc images or CUE sheets in play order, one relative path per line. When the game asks for the next disc, press F9 to open the tray, then F10 to insert the next disc and close it. The last disc wraps to the first.
+- **Saves and screenshots.** Each GuyStation save slot has two memory cards, its own save states and a screenshot gallery. F1 saves a state, F2 selects the next state slot, F3 loads that state and F8 takes a screenshot. EZ Config supports both controller ports. Set the shared screenshot key on player one.
+- **Fullscreen and exit.** Games open fullscreen on the primary monitor. Press Escape to pause and return to GuyStation. Select the game again to resume, or choose Quit Game to end the session. Alt+F4 closes the focused game window. The PS1 system icon opens the emulator settings in a regular window.
+
+### PCSX2 (PS2)
 The version of PCSX2 changes the default screenshot key to Ctrl+S. It also changes the default suspend/resume key from Escape to Ctrl+R. In addition, you will have to run PCSX2 once to get it set up first (you can do that by running `/home/*/pcsx2/bin/PCSX2` in the command line). The main configuration you will have to make is providing PS2 BIOS. You can look more into how this can be acheived online.
 The configuration options for PCSX2 are extensive. You might want to play around with them to try to get as little lag as possible.
 
@@ -211,7 +222,7 @@ Additionally, if you change the screenshot key, it will always include the Ctrl 
 This version of BlastEm changes the default screenshot key to S. Additionally, it removes the default mapping of escape to quitting the emulator.
 
 ## Backwards Compatibility
-Some emulators have Backwards compability. From what I understand, VisualBoyAdvance-M supports Game Boy Color and Game Boy Games (like the Game Boy Advance), and PCSX2 supports PS1 games (like the Playstation 2). Dolphin could be thought of as a Wii emulator with backwards compability for the GameCube (like the Wii), however they are two seperate menu options since the Wii requires some extra commands due to the structure it uses for save games. Citra does not support DS games.
+Some emulators have Backwards compability. From what I understand, VisualBoyAdvance-M supports Game Boy Color and Game Boy Games (like the Game Boy Advance). Use the PlayStation 1 menu for PCSX-Reloaded and the PlayStation 2 menu for PCSX2. Dolphin could be thought of as a Wii emulator with backwards compability for the GameCube (like the Wii), however they are two seperate menu options since the Wii requires some extra commands due to the structure it uses for save games. Citra does not support DS games.
 
 ## Controls
 You can use the arrow keys to control the menu, and enter to start a game/toggle a folder's children visibility (holding for 5 seconds or double tapping will open a screencast in your preferred view if remote). Escape will return to the menu from a game, and holding escape for 2.5 seconds or double tapping will quit a game (once you're already on the menu). Escape will also snap you to the game you are currently playing if there is one. Adding games and performing similar functions are best done with a mouse (The UI is in a web browser though, so you can access the buttons however you normally would). Spacebar is a shortcut to open remote media. You can also use a game controller to control the menu. The D-Pad and left analog stick will move the menu, A or Start will start a game/toggle a folder's children visibility (holding for 5 seconds or double tapping will open a screencast in your preferred view if remote), and the left and right triggers cycle through saves. To switch autoload profiles, tap the right shoulder button twice within half a second for the next profile or the left shoulder button twice for the previous one. If you are playing media, A or Start will toggle play/paused, Select will toggle fullscreen, and the left and right triggers will cycle through songs in the current folder/playlist. You can configure the Joypad controls using EZ controller configuration.
@@ -328,6 +339,7 @@ Multiple monitor support may be limited. GuyStation will aim to use the primary 
 * Game Boy Advance and DS Lite icons: [David Pérez](https://thenounproject.com/david730/)
 * Nintendo 64 icon: [Guilherme Simoes](https://thenounproject.com/uberux/)
 * Gamecube icon: [Aaron Benjamin](https://thenounproject.com/aaron.benjamin/)
+* PS1 controller icon adapted from Kenney’s CC0 [Input Prompts](https://kenney.nl/assets/input-prompts).
 * PS2 icon: [Icon-Library.net](https://icon-library.net/icon/playstation-controller-icon-5.html)
 * 3DS icon: [Sweet Design, Man](https://www.iconfinder.com/sweetdesignman)
 * WiiMote icon: [Jon Koop](https://www.iconfinder.com/Koop_Designs)
@@ -344,6 +356,7 @@ Multiple monitor support may be limited. GuyStation will aim to use the primary 
 * DS emulator: [DeSmuMe](http://desmume.org/)
 * Nintendo 64 emulator: [Mupen64Plus](https://mupen64plus.org/)
 * Gamecube/Wii emulator: [Dolphin](https://dolphin-emu.org/)
+* PlayStation 1 emulator from [PCSX-Reloaded](https://github.com/pcsxr/PCSX-Reloaded), licensed under [GPL 2 or later](systems/ps1/COPYING).
 * PS2 emulator: [PCSX2](https://pcsx2.net/)
 * 3DS emulator: [Citra](https://citra-emu.org/)
 * PSP emulator: [PPSSPP](https://www.ppsspp.org/)

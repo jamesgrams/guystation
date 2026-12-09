@@ -84,6 +84,9 @@ DEP_BLASTEM="libglew-dev"
 DEP_64="$DEP_GENERAL $DEP_FCEUX $DEP_DESMUME $DEP_VBAM $DEP_MUPEN $DEP_DOLPHIN $DEP_CITRA $DEP_PPSSPP $DEP_SNES9X $DEP_BLASTEM"
 sudo apt-get -y install $DEP_64
 
+# Install the standalone PlayStation frontend for both installation types.
+sh "$HOME/guystation/scripts/install-ps1.sh" || exit 1
+
 # Install FCEUX
 if [ $TYPE == "complete" ]
 then

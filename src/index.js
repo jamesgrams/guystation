@@ -11,6 +11,7 @@ const fs = require('fs');
 const fsExtra = require('fs-extra');
 const findLaunchRom = require("./lib/launch-rom");
 const selectSaveLink = require("./lib/save-link");
+const setPcsxrControls = require("./lib/pcsxr-controls");
 const util = require('util');
 const exec = util.promisify(proc.exec);
 const execFile = util.promisify(proc.execFile);
@@ -149,7 +150,8 @@ const PLATFORM_LOOKUP = {
     "nds": [20],
     "n64": [4],
     "wii": [5],
-    "ps2": [7, 8], // ps1 & ps2
+    "ps1": [7],
+    "ps2": [7, 8], // preserve searches for existing PS1 games in the PS2 library
     "nes": [18],
     "snes": [19],
     "nds": [20],
@@ -207,6 +209,7 @@ const SYSTEM_NDS = "nds";
 const SYSTEM_SNES = "snes";
 const SYSTEM_NES = "nes";
 const SYSTEM_NGC = "ngc";
+const SYSTEM_PS1 = "ps1";
 const SYSTEM_PS2 = "ps2";
 const SYSTEM_PSP = "psp";
 const SYSTEM_WII = "wii";
@@ -2907,6 +2910,11 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
     }
     else if( !systemsDict[system] ) return ERROR_MESSAGES.noSystem;
 
+    if( system === SYSTEM_PS1 ) {
+        try { await fsExtra.access(systemsDict[system].command, fs.constants.X_OK); }
+        catch(err) { return "Install PlayStation support on this station with sh scripts/install-ps1.sh"; }
+    }
+
     // Call on the first child if this is a playlist
     if( !noGame && gameDictEntry.isPlaylist ) {
         let tempParents = parents.slice(0);
@@ -2929,6 +2937,18 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
     let fullScreenTries = MAX_ACTIVATE_TRIES;
     let activateTries = MAX_ACTIVATE_TRIES;
     if( !isBeingPlayed(system, game, parents) || restart || !currentEmulator ) {
+        let ps1LaunchDir, ps1Discs;
+        if( system === SYSTEM_PS1 && !noGame ) {
+            try {
+                ps1LaunchDir = await fsExtra.mkdtemp(path.join(require("os").tmpdir(), "guystation-ps1-"));
+                const {stdout} = await execFile("python3", [path.join(__dirname, "../scripts/ps1-media.py"), launchRom.location, ps1LaunchDir]);
+                ps1Discs = JSON.parse(stdout);
+            }
+            catch(err) {
+                if( ps1LaunchDir ) await fsExtra.remove(ps1LaunchDir);
+                return (err.stderr || "Could not prepare the PS1 disc image").trim();
+            }
+        }
         await quitGame();
         properEmulatorResolution = null;
 
@@ -3027,6 +3047,14 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
         }
 
         let env = process.env;
+        if( system === SYSTEM_PS1 ) {
+            env = { ...env, HOME: desktopHome };
+            if( ps1Discs ) {
+                arguments = /\.exe$/i.test(ps1Discs[0]) ? [ps1Discs[0]] : ["-cdfile", ps1Discs[0]];
+                env.GUYSTATION_PS1_SAVE = generateSaveDir(system, game, CURRENT_SAVE_DIR, parents);
+                if( ps1Discs.length > 1 ) env.GUYSTATION_PS1_DISCS = ps1Discs.join("\n");
+            }
+        }
         if( system === SYSTEM_NES && path.basename(command) === "fceux" ) {
             const library = "libguystation-fceux.so";
             env = { ...env,
@@ -3035,7 +3063,7 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
             };
         }
         currentEmulator = proc.spawn( command, arguments, {detached: true, stdio: 'ignore', env} );
-        await updateMute();
+        if( ps1LaunchDir ) currentEmulator.once("close", () => fsExtra.remove(ps1LaunchDir).catch(console.error));
         currentEmulator.on('exit', blankCurrentGame);
 
         currentGame = game;
@@ -3044,6 +3072,7 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
         currentGameStart = Date.now();
         startUpdatePlaytime();
         updateTwitchStream();
+        await updateMute();
 
         // PC, check for installation.
         if( system === SYSTEM_PC && gameDictEntry && !gameDictEntry.installer ) {
@@ -3248,6 +3277,8 @@ async function blankCurrentGame() {
     await disableQuitMotionDetectGameOnIdle();
     updateTwitchStream();
     await ensureProperResolution(); // need this here in case we quit the game without calling quitGame
+    // A native window can close without a /quit request to refresh the menu.
+    if( !currentEmulator ) await getData();
     return Promise.resolve(false);
 }
 
@@ -4155,7 +4186,8 @@ async function downloadRomBackground( url, system, game, parents, callback, wait
         try {
             let tmpFolderPath = tmpFilePath + TMP_FOLDER_EXTENSION;
 
-            if( !shouldNotExtract(url) ) {
+            // PS1 archives contain companion tracks and are opened together on the player.
+            if( system !== SYSTEM_PS1 && !shouldNotExtract(url) ) {
                 let obj = null;
                 if( system === SYSTEM_PC || system === SYSTEM_DOS ) {
                     obj = await unpackGetLargestFile( tmpFilePath, tmpFolderPath, false, true, generateGameDir(system, game, parents) );
@@ -4871,11 +4903,11 @@ async function ensureProperResolution() {
  * This is only for programs.
  * @returns {Promise} - A promise containing false.
  */
-async function pauseGame() {
-    if(currentEmulator && !isBrowserOrClone(currentSystem) && currentSystem != MEDIA) {
+async function pauseGame(emulator) {
+    if(emulator && emulator === currentEmulator && !isBrowserOrClone(currentSystem) && currentSystem != MEDIA) {
         await ensureProperResolution(); // Instantly get the right resolution
         await execPromise( SLEEP_HALF_COMMAND ); // give time to go back to the menu
-        await execPromise( PAUSE_COMMAND + currentEmulator.pid );
+        if( emulator === currentEmulator ) await execPromise( PAUSE_COMMAND + emulator.pid );
     }
     return Promise.resolve(false);
 }
@@ -4886,9 +4918,10 @@ async function pauseGame() {
  * @returns {Promise} - A promise containing false.
  */
 async function resumeGame() {
-    if(currentEmulator && !isBrowserOrClone(currentSystem) && currentSystem != MEDIA) {
+    const emulator = currentEmulator;
+    if(emulator && !isBrowserOrClone(currentSystem) && currentSystem != MEDIA) {
         await execPromise( SLEEP_HALF_COMMAND ); // give time to load to avoid button press issues
-        await execPromise( RESUME_COMMAND + currentEmulator.pid );
+        if( emulator === currentEmulator ) await execPromise( RESUME_COMMAND + emulator.pid );
     }
     return Promise.resolve(false);
 }
@@ -5069,6 +5102,7 @@ async function hideSharingPrompt() {
  * @returns {Promise<(boolean|string)>} An error message if there was an error, or an object indicating if we paused if not.
  */
 async function goHome() {
+    const emulator = currentEmulator;
     if( !menuPage || menuPage.isClosed() ) {
         return Promise.resolve(ERROR_MESSAGES.menuPageClosed);
     }
@@ -5087,7 +5121,8 @@ async function goHome() {
         // these functions will check if they are applicable
         // so don't worry about returning their error messages, because some will inevitably have them
         if( needsPause ) {
-            await pauseGame();
+            await pauseGame(emulator);
+            if( emulator !== currentEmulator ) return { didPause: false };
             if( currentEmulator && isBrowserOrClone(currentSystem) && browsePage && !browsePage.isClosed() ) await browsePage.evaluate( () => document.exitFullscreen() );
         }
         pauseRemoteMedia();
@@ -5538,6 +5573,12 @@ async function setControls( systems, values, controller=0, nunchuk=false, noExte
         const documents = configFiles.map(text => system === SYSTEM_SG ? readBlastemConfig(text) : readEzNativeIni(text, rootOnly, separator));
         const configs = documents.map(document => document.values);
         let controls = systemsDict[system].config.controls;
+        if( system === SYSTEM_PS1 ) {
+            setPcsxrControls(configs[0], controls, values, Number(controller));
+            const result = documents[0].stringify();
+            if( result !== configFiles[0] ) await fsExtra.writeFile(systemsDict[system].config.files[0], result);
+            continue;
+        }
         // control formats will map the common user expect values of "key", "button", and "axis" to whatever they are listed as in the ini file (e.g. "Keyboard")
         let controlFormat = systemsDict[system].config.controlFormat;
         let citraProfilePrefix;
@@ -6217,8 +6258,11 @@ ioHook.on("keydown", async function(event) {
             // If the menu page is open, but not focused and we're not playing a game or video
             // that's OK, the user may be using the computer for something else
             // A glitch may have left them not focused, but usually not
-            if( currentEmulator || fullscreenPip ) await goHome();
-            hookLocked = false
+            try {
+                if( currentEmulator || fullscreenPip ) await goHome();
+            }
+            catch(err) { console.error(err); }
+            finally { hookLocked = false; }
         }
     }
 });

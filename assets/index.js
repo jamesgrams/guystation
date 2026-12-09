@@ -250,6 +250,7 @@ var EZ_SYSTEMS = [
     "nds",
     "nes",
     "ngc",
+    "ps1",
     "ps2",
     "psp",
     "sg",
@@ -5736,7 +5737,8 @@ function displayUpdateGame() {
             var playlistItems = extractItemsfromPlaylistContainer();
             var romCandidateSelect = document.querySelector(".modal #update-game-form #rom-candidate-select");
 
-            updateGame( oldSystemSelect.options[oldSystemSelect.selectedIndex].value, oldGameSelect.options[oldGameSelect.selectedIndex].value, oldParents, systemSelect.options[systemSelect.selectedIndex].value, gameInput.value, romFileInput.files[0] ? romFileInput.files[0] : romDownloadInput.value, parents, isFolder, isPlaylist, playlistItems, romCandidateSelect[romCandidateSelect.selectedIndex] ? romCandidateSelect[romCandidateSelect.selectedIndex].value : "" );
+            var file = romFileInput.files[0];
+            updateGame( oldSystemSelect.options[oldSystemSelect.selectedIndex].value, oldGameSelect.options[oldGameSelect.selectedIndex].value, oldParents, systemSelect.options[systemSelect.selectedIndex].value, gameInput.value, file || romDownloadInput.value, parents, isFolder, isPlaylist, playlistItems, romCandidateSelect[romCandidateSelect.selectedIndex] ? romCandidateSelect[romCandidateSelect.selectedIndex].value : "", file && event.currentTarget );
         }
     } ) );
     launchModal( form );
@@ -5808,7 +5810,8 @@ function displayAddGame() {
             var parents = extractParentsFromFolderMenu();
             var playlistItems = extractItemsfromPlaylistContainer();
 
-            addGame( systemSelect.options[systemSelect.selectedIndex].value, gameInput.value, romFileInput.files[0] ? romFileInput.files[0] : romDownloadInput.value, parents, typeSelect.options[typeSelect.selectedIndex].value == "Folder", typeSelect.options[typeSelect.selectedIndex].value == "Playlist", playlistItems );
+            var file = romFileInput.files[0];
+            addGame( systemSelect.options[systemSelect.selectedIndex].value, gameInput.value, file || romDownloadInput.value, parents, typeSelect.options[typeSelect.selectedIndex].value == "Folder", typeSelect.options[typeSelect.selectedIndex].value == "Playlist", playlistItems, file && event.currentTarget );
         }
     }, [ gameInput.firstElementChild.nextElementSibling ] ) );
     launchModal( form );
@@ -6958,11 +6961,12 @@ function goHome() {
  * @param {boolean} [isFolder] - True if the "game" is a folder.
  * @param {boolean} [isPlaylist] - True if the "game" is a playlist.
  * @param {Array<Array<string>>} playlistItems - The items in the playlist.
+ * @param {HTMLButtonElement} [uploadButton] - The button that shows progress for a local file upload.
  */
-function addGame( system, game, file, parents, isFolder, isPlaylist, playlistItems ) {
+function addGame( system, game, file, parents, isFolder, isPlaylist, playlistItems, uploadButton ) {
     makeRequest( "POST", "/game", { "system": system, "game": game, "file": file ? file : "", "parents": JSON.stringify(parents), "isFolder": isFolder ? isFolder : "", "isPlaylist": isPlaylist ? isPlaylist : "", "playlistItems": JSON.stringify(playlistItems) }, 
     function( responseText ) { standardSuccess(responseText, "Game successfully added") },
-    function( responseText ) { standardFailure( responseText ) }, true, true );
+    function( responseText ) { standardFailure( responseText ) }, true, true, false, uploadButton );
 }
 
 /**
@@ -6978,11 +6982,12 @@ function addGame( system, game, file, parents, isFolder, isPlaylist, playlistIte
  * @param {boolean} [isPlaylist] - True if the "game" is a playlist.
  * @param {Array<Array<string>>} playlistItems - The items in the playlist.
  * @param {string} [romCandidate] - The ROM candidate for PC games.
+ * @param {HTMLButtonElement} [uploadButton] - The button that shows progress for a local file upload.
  */
-function updateGame( oldSystem, oldGame, oldParents, system, game, file, parents, isFolder, isPlaylist, playlistItems, romCandidate ) {
+function updateGame( oldSystem, oldGame, oldParents, system, game, file, parents, isFolder, isPlaylist, playlistItems, romCandidate, uploadButton ) {
     makeRequest( "PUT", "/game", { "oldSystem": oldSystem, "oldGame": oldGame, "oldParents": JSON.stringify(oldParents), "system": system, "game": game, "file": file ? file : "", "parents": JSON.stringify(parents), "isFolder": isFolder ? isFolder : "", "isPlaylist": isPlaylist ? isPlaylist : "", "playlistItems": JSON.stringify(playlistItems), "romCandidate": romCandidate ? romCandidate : "" }, 
     function( responseText ) { standardSuccess(responseText, "Game successfully updated", oldSystem, system ? system : oldSystem, oldGame, game ? game: oldGame, oldParents, parents) },
-    function( responseText ) { standardFailure( responseText ) }, true, true );
+    function( responseText ) { standardFailure( responseText ) }, true, true, false, uploadButton );
 }
 
 /**
@@ -7132,7 +7137,7 @@ function endRequest() {
  * @param {boolean} useFormData - True if we should use form data instead of json.
  * @param {boolean} sambaMode - True if we should make the request to the GuyStation that this GuyStation has mounted the system directoy of (can't update symlinks on a samba mount).
  * @param {boolean} noWebsockets - True if we should not allow websockets to be used.
- * @param {HTMLElement} button - A button to display status on.
+ * @param {HTMLButtonElement} [button] - The button that shows request progress.
  */
 function makeRequest(type, url, parameters, callback, errorCallback, useFormData, sambaMode, noWebsockets, button) {
     parameters.systemsDictHash = systemsDictHash;
@@ -7168,6 +7173,24 @@ function makeRequest(type, url, parameters, callback, errorCallback, useFormData
     url = window.location.protocol + "//" + hostname + ":8080" + url;
    
     var xhttp = new XMLHttpRequest();
+    var originalLabel;
+    if( button ) {
+        if( useFormData ) {
+            originalLabel = button.textContent;
+            button.textContent = "Uploading…";
+        }
+        button.classList.add("uploading");
+        xhttp.upload.onprogress = function(event) {
+            if( !event.lengthComputable || !event.total ) return;
+            var percent = Math.floor(event.loaded * 100 / event.total) + "%";
+            if( useFormData ) button.textContent = "Uploading " + percent;
+            button.style.setProperty("--upload-progress", percent);
+        };
+        xhttp.upload.onload = function() {
+            if( useFormData ) button.textContent = "Processing…";
+            button.style.setProperty("--upload-progress", "100%");
+        };
+    }
     xhttp.open(type, url, true);
     if( window.location.protocol === "https:" ) xhttp.withCredentials = true;
 
@@ -7179,6 +7202,11 @@ function makeRequest(type, url, parameters, callback, errorCallback, useFormData
 
     xhttp.onreadystatechange = function() {
         if( this.readyState == 4 ) {
+            if( button ) {
+                if( useFormData ) button.textContent = originalLabel;
+                button.style.removeProperty("--upload-progress");
+                button.classList.remove("uploading");
+            }
             if( this.status == 200 ) {
                 if( callback ) { callback(this.responseText); }
             }
@@ -7198,14 +7226,6 @@ function makeRequest(type, url, parameters, callback, errorCallback, useFormData
         else {
             sendParameters = JSON.stringify(parameters);
         }
-        xhttp.upload.onprogress = function(event) {
-            if( !button ) button = document.querySelector(".modal button");
-            if( button ) {
-                var percent = event.loaded/event.total * 100;
-                button.style.opacity = 1;
-                button.style.background = "linear-gradient(90deg, white "+percent+"%, rgba(255,255,255,0.5) "+percent+"%)";
-            }
-        };
         xhttp.send( sendParameters );
     }
     else {

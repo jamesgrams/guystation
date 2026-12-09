@@ -8,6 +8,7 @@ const bindings = {
     nds: gdk.codes,
     nes: sdl,
     ngc: x11.levelZeroNames,
+    ps1: x11.levelZeroCodes,
     ps2: x11.levelZeroCodes,
     psp: require("./ppssppmap").keys,
     sg: require("./blastemmap"),
