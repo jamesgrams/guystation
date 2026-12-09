@@ -867,6 +867,14 @@ window.addEventListener("blur", function() {
     }
 });
 
+function openExternalMenuLinkInTab(event) {
+    var link = event.target.closest && event.target.closest("a[href], area[href]");
+    if( link && /^https?:$/.test(link.protocol) && link.origin !== location.origin && !link.hasAttribute("download") ) {
+        link.target = "_blank";
+        link.relList.add("noopener");
+    }
+}
+
 /**
  * Load.
  */
@@ -876,6 +884,7 @@ function load() {
     var urlParams = new URLSearchParams(window.location.search);
     if( urlParams.has("is_server") ) {
         isServer = true;
+        if( urlParams.has("app_window") ) document.addEventListener("click", openExternalMenuLinkInTab, true);
     }
     if( urlParams.has("smb") ) {
         sambaUrl = urlParams.get("smb");
@@ -2012,6 +2021,12 @@ function toggleButtons() {
     if( !isServer ) {
         screencastButton.onclick = function(e) { e.stopPropagation(); if( !document.querySelector("#remote-screencast-form") ) displayPreferredScreencast(); };
         screencastButton.classList.remove("inactive");
+        var quickScreencast = document.getElementById("quick-screencast");
+        quickScreencast.onclick = screencastButton.onclick;
+        quickScreencast.onkeydown = quickScreencast.onkeyup = function(e) {
+            if( !disableMenuControls && (e.key === "Enter" || e.key === " ") ) e.stopPropagation();
+        };
+        quickScreencast.hidden = false;
     }
     else {
         screencastButton.onclick = null;
@@ -2514,7 +2529,7 @@ function openRemoteMediaBrowser( system ) {
         gsExtensionRunScript( data.siteUrl, data.script );
     }
     else {
-        window.open(data.siteUrl, "_blank");
+        window.open(data.siteUrl, "_blank", isServer && new URLSearchParams(window.location.search).has("app_window") ? "noopener" : "");
     }
 }
 
@@ -5328,6 +5343,8 @@ function displayPowerOptions() {
         warning.classList.add("clear", "break");
         form.appendChild( warning );
         form.appendChild(label);
+        var dedicated = createInput(json.dedicatedMenuWindow === true, "dedicated-menu-window", "Dedicated menu window", "checkbox");
+        form.appendChild(dedicated);
         var lowLatency = createInput(json.lowLatencyScreencast !== false, "low-latency-screencast", "Low-latency streaming", "checkbox");
         form.appendChild(lowLatency);
 
@@ -5364,6 +5381,7 @@ function displayPowerOptions() {
             makeRequest("PUT", "/settings", {
                 settings: {
                     windowed: input.checked,
+                    dedicatedMenuWindow: dedicated.querySelector("input").checked,
                     lowLatencyScreencast: lowLatency.querySelector("input").checked,
                     motionDetectGame: motionDetectGame
                 }
@@ -5522,7 +5540,7 @@ function displayPictureInPicture() {
             }
         );
     } );
-    playButton.setAttribute("id","pause-pip");
+    playButton.setAttribute("id","play-pip");
     pipControls.appendChild( playButton );
 
     form.appendChild(pipControls);

@@ -233,8 +233,25 @@ h1 {
     transform: translateX(-50%);
     top: 0;
     z-index: 996;
-    min-width: 300px;
+    width: max-content;
+    max-width: calc(100% - 20px);
+    display: flex;
+    align-items: center;
     text-align: center;
+}
+
+#search {
+    min-width: 0;
+}
+
+#quick-screencast {
+    background: transparent;
+    border: 0;
+    color: inherit;
+    font-size: inherit;
+    padding: 8px;
+    margin-left: 4px;
+    cursor: pointer;
 }
 
 #sort {

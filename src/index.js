@@ -132,7 +132,6 @@ const STREAMING_HEARTBEAT_TIME = 10000; // after 10 seconds of no response from 
 const GIT_FETCH_COMMAND = "git -C ~/guystation fetch";
 const GIT_UPDATES_AVAILABLE_COMMAND = 'if [ $(git -C ~/guystation rev-parse HEAD) != $(git -C ~/guystation rev-parse @{u}) ]; then echo "1"; else echo "0"; fi;';
 const GIT_PULL_COMMAND = "git -C ~/guystation pull";
-const KILL_GUYSTATION_COMMAND = "ps -aux | grep '[n]ode ' | awk '{print $2}' | xargs sudo kill -9; ps -aux | grep '[c]hrome' | awk '{print $2}' | xargs sudo kill -9";
 const START_GUYSTATION_COMMAND = headlessSession ? "npm start" : "sudo npm --prefix=~/guystation start";
 const RESTART_GUYSTATION_COMMAND = 'sleep 5; ' + START_GUYSTATION_COMMAND + ' -- "$@" 2>&1 | logger &';
 const NPM_INSTALL_COMMAND = "sudo npm --prefix=~/guystation install";
@@ -280,7 +279,7 @@ const SNES_MANUAL_CONTROLLER = "Joypad 0";
 const SCREENSHOT_CONTROL = "Screenshot";
 const WATCH_FOLDERS_INTERVAL = 3000;
 const VIDEO_SELECTOR_TIMEOUT = 8000;
-const LIST_SINK_INPUTS_COMMAND = "pacmd list-sink-inputs | grep 'index:\\|application.name'";
+const LIST_SINK_INPUTS_COMMAND = "pacmd list-sink-inputs";
 const SET_MUTE_COMMAND = "pacmd set-sink-input-mute ";
 const MUTE_TRUE = " true";
 const MUTE_FALSE = " false";
@@ -294,7 +293,7 @@ const MUTE_MODES = {
 }
 const PIP_LOAD_TIME = 100;
 const TRY_PIP_INTERVAL = 100;
-const MAX_PIP_TRIES = 200;
+const PIP_READY_TIMEOUT = 20000;
 const ENSURE_MUTE_TIMEOUT_TIME = 6000;
 const LEFT = "left";
 const RIGHT = "right";
@@ -462,9 +461,13 @@ let profilesDict = {};
 
 let browser = null;
 let menuPage = null;
+let dedicatedMenuWindow = false;
+let stoppingGuystation = false;
+let hotwordRecording = null;
 let pipPage = null;
+let pipWindowParent = 0;
 let muteMode = null;
-let previousMuteMode = null;
+let previousMuteMode = MUTE_MODES.none;
 let browsePage = null;
 let properResolution = null;
 let clearMediaPlayingInterval = null;
@@ -474,7 +477,6 @@ let properEmulatorResolution = null;
 let fullscreenCheckTimer = null;
 let pcChangeLoop = null;
 let pcChangeClear = null;
-let tryPipInterval = null;
 let ensureMuteTimeout = null;
 let fullscreenPip = false;
 let needToRefocusPip = false;
@@ -1374,28 +1376,24 @@ getIp().then( (ipAddr) => { IP = ipAddr; getData( true ).then( () => { launchBro
     // The headless microphone carries game sound.
     if( !headlessSession ) detectHotword();
 } ) } ) } );
-process.on(SIGTERM, () => {
+process.on(SIGTERM, stopGuystation);
+
+async function stopGuystation() {
+    if( stoppingGuystation ) return;
+    stoppingGuystation = true;
+    if( hotwordRecording ) hotwordRecording.stop();
+    if( expressDynamic ) expressDynamic.close();
+    if( expressStatic ) expressStatic.close();
+    if( socketsServer ) socketsServer.close();
     try {
-        ioHook.unload();
+        if( browser && browser.isConnected() ) await browser.close();
     }
-    catch(err) {console.log(err);}
-    try {
-        browser.close();
+    finally {
+        // The native input hook can hang Node's exit handlers after Chrome has closed.
+        process.removeListener(SIGTERM, stopGuystation);
+        process.kill(process.pid, SIGTERM);
     }
-    catch(err) {console.log(err);}
-    try {
-        expressDynamic.close();
-    }
-    catch(err) {console.log(err);}
-    try {
-        expressStatic.close();
-    }
-    catch(err) {console.log(err);}
-    try {
-        socketsServer.close();
-    }
-    catch(err) {console.log(err);}
-});
+}
 
 /**************** Express & Puppeteer Functions ****************/
 
@@ -1514,8 +1512,13 @@ async function launchBrowser() {
     // when there are multiple, the label is "Screen 1" for the primary monitor
     let numMonitors = parseInt(await execPromise(GET_NUM_MONITORS_COMMAND));
     let settings = await readSettings();
+    dedicatedMenuWindow = settings.dedicatedMenuWindow === true;
+    const menuUrl = new URL("http://" + LOCALHOST + ":" + STATIC_PORT + "/?" + IS_SERVER_PARAM);
+    if( sambaOn ) menuUrl.searchParams.set("smb", sambaUrl);
+    if( dedicatedMenuWindow ) menuUrl.searchParams.set("app_window", "1");
     let options = {
         headless: false,
+        handleSIGTERM: false,
         defaultViewport: null,
         args: [
             '--enable-remote-extensions',
@@ -1528,6 +1531,12 @@ async function launchBrowser() {
         ignoreDefaultArgs: ["--disable-extensions"],
         userDataDir: USER_DATA_DIR
     };
+    if( dedicatedMenuWindow ) {
+        options.args.push("--app=" + menuUrl.href);
+        // Restore Puppeteer's controller bindings on history navigation in the app's browser.
+        options.args.push("--disable-back-forward-cache");
+        options.ignoreDefaultArgs.push("about:blank");
+    }
     if( headlessSession ) options.args.push("--disable-gpu");
     // Advertise immediate video playout to interactive WebRTC viewers that support it.
     if( settings.lowLatencyScreencast !== false ) {
@@ -1539,73 +1548,74 @@ async function launchBrowser() {
     }
     browser = await puppeteer.launch(options);
     let context = await browser.defaultBrowserContext();
-    context.overridePermissions("http://" + LOCALHOST, ['microphone','camera']);
-    let pages = await browser.pages();
-    menuPage = await pages[0];
-    await exposeFunctions();
-    menuPage.on('close', () => {
-        proc.execSync(KILL_GUYSTATION_COMMAND);
-    });
-    pipPage = await browser.newPage();
-    await menuPage.bringToFront();
-    
-    // for pages besides menu and pip, add controller controls
-    browser.on( 'targetcreated', async (target) => {
-        // inject the javascript to allow for the gamepad to be used as a controller.
-        let page = await target.page();
-        if( page ) {
-            page.on('load', () => {
-                addGamepadControls(page);
-            });
-        }
-        if(target.opener() == pipPage.target()) {
-            (await target.page()).close();
-        }
-    } );
-
-    let sambaString = "";
-    if( sambaOn ) {
-        sambaString = "&smb=" + sambaUrl;
+    await context.overridePermissions(menuUrl.origin, ['microphone','camera']);
+    if( dedicatedMenuWindow ) {
+        const target = await browser.waitForTarget(t => t.type() === "page" && t.url() === menuUrl.href);
+        menuPage = await target.page();
+        await menuPage.waitForFunction(() => document.readyState === "complete");
     }
+    else {
+        [menuPage] = await browser.pages();
+        await createPipPage();
+    }
+    await exposeFunctions();
+    menuPage.once("close", stopGuystation);
+    browser.once("disconnected", stopGuystation);
+    await menuPage.bringToFront();
 
-    await menuPage.goto("http://" + LOCALHOST + ":" + STATIC_PORT + "?" + IS_SERVER_PARAM + sambaString);
+    browser.on("targetcreated", async target => {
+        const page = await target.page();
+        if( !page ) return;
+        if( pipPage && target.opener() === pipPage.target() ) {
+            await closePage(page);
+            return;
+        }
+        if( !dedicatedMenuWindow ) {
+            page.on("load", () => addGamepadControls(page).catch(console.error));
+            return;
+        }
+        async function onBrowseLoad() {
+            if( page === pipPage || page === menuPage || page.isClosed() || page.url() === BLANK_PAGE ) return;
+            const install = await page.evaluate(() => {
+                if( document.readyState !== "complete" || document.guystationControlsStarted ) return false;
+                document.guystationControlsStarted = true;
+                return true;
+            });
+            if( !install ) return;
+            if( await isActivePage(page) ) browsePage = page;
+            await addGamepadControls(page);
+        }
+        page.on("load", () => onBrowseLoad().catch(console.error));
+        // A link can finish loading before Puppeteer attaches to its new tab.
+        await onBrowseLoad().catch(console.error);
+    });
+
+    if( !dedicatedMenuWindow ) await menuPage.goto(menuUrl.href);
     ks.sendKey('tab');
     if( settings.motionDetectGame ) {
         await setMotionDetectLaunchGame( settings.motionDetectGame.system, settings.motionDetectGame.game, settings.motionDetectGame.parents );
     }
 
-    browser.on("targetdestroyed", async function(target) {
-        if( target.type() !== "other" && target.type() !== 'page' ) return Promise.resolve();
-        // If there are no more browse tabs, the browser has been quit
-        let pages = await browser.pages();
-        if( pages.length <= 2 ) { // only the menu page is open
-            browsePage = null; // There is no browse page
-            if( isBrowserOrClone(currentSystem) ) {
-                await blankCurrentGame();
-                await menuPage.bringToFront();
+    browser.on("targetdestroyed", async target => {
+        if( stoppingGuystation || (target.type() !== "page" && target.type() !== "other") ) return;
+        if( dedicatedMenuWindow && (!browsePage || target !== browsePage.target()) ) return;
+        const closedTab = browsePage;
+        const tabs = await browseTabs();
+        let next = tabs[0];
+        for( const tab of tabs ) {
+            if( await isActivePage(tab) ) {
+                next = tab;
+                break;
             }
         }
-        else {
-            let currentPage;
-            let currentPageIndex = 0;
-            // Get the currently visible (active) page
-            for(let page of pages) {
-                if( await isActivePage(page) ) {
-                    currentPage = page;
-                    break;
-                }
-                currentPageIndex ++;
-            }
-            // If the current page is the menu page, we need to switch it
-            while( currentPage.mainFrame()._id === menuPage.mainFrame()._id || currentPage.mainFrame()._id === pipPage.mainFrame()._id ) {
-                // there is necessarily at least one other browse tab, since the open pages > 2
-                currentPageIndex++;
-                if( currentPageIndex >= pages.length ) {
-                    currentPageIndex = 0;
-                }
-                currentPage = pages[currentPageIndex];
-            }
-            await switchBrowseTab( currentPage.mainFrame()._id );
+        if( browsePage !== closedTab || stoppingGuystation ) return;
+        browsePage = next && !next.isClosed() ? next : tabs.find(tab => !tab.isClosed()) || null;
+        if( !browsePage && isBrowserOrClone(currentSystem) ) {
+            await blankCurrentGame();
+            await menuPage.bringToFront();
+        }
+        else if( browsePage && !dedicatedMenuWindow ) {
+            await browsePage.bringToFront();
         }
     });
 
@@ -1734,11 +1744,7 @@ async function reloadMenuPage() {
         setTimeout( reloadMenuPage, RELOAD_MENU_PAGE_MORE_TIME_NEEDED );
     }
     else {
-        let oldMenuPage = menuPage;
-        menuPage = await browser.newPage();
-        menuPage.goto(oldMenuPage.url());
-        oldMenuPage.close(); // we don't need to use closePage since we are not using await
-        menuPage.bringToFront();
+        await menuPage.reload();
         setTimeout( reloadMenuPage, RELOAD_MENU_PAGE_INTERVAL );
     }
 }
@@ -1853,37 +1859,11 @@ async function addGamepadControls( page ) {
 
         // switch tabs
         await page.exposeFunction( "guystationSwitchTab", async (forward) => {
-            let pages = await browser.pages();
-            let currentPage;
-            let currentPageIndex = 0;
-            // Get the currently visible (active) page
-            for(let page of pages) {
-                if( await isActivePage(page) ) {
-                    currentPage = page;
-                    break;
-                }
-                currentPageIndex ++;
-            }
-            currentPageIndex += forward ? 1 : -1;
-            currentPage = pages[currentPageIndex];
-            // If the current page is the menu page, we need to switch it
-            while( currentPageIndex < 0 || currentPageIndex >= pages.length || currentPage.mainFrame()._id === menuPage.mainFrame()._id || currentPage.mainFrame()._id === pipPage.mainFrame()._id ) {
-                // there is necessarily at least one other browse tab, since the open pages > 2
-                if( forward ) {
-                    currentPageIndex++;
-                    if( currentPageIndex >= pages.length ) {
-                        currentPageIndex = 0;
-                    }
-                }
-                else {
-                    currentPageIndex--;
-                    if( currentPageIndex < 0 ) {
-                        currentPageIndex = pages.length - 1;
-                    }
-                }
-                currentPage = pages[currentPageIndex];
-            }
-            await switchBrowseTab( currentPage.mainFrame()._id );
+            const tabs = await browseTabs();
+            const index = tabs.indexOf(page);
+            if( index < 0 ) return;
+            const next = tabs[(index + (forward ? 1 : -1) + tabs.length) % tabs.length];
+            await switchBrowseTab(next.mainFrame()._id);
         } );
 
         // get joy mapping
@@ -2259,13 +2239,12 @@ async function runScript( page, script ) {
     return Promise.resolve(false);
 }
 
-/**
- * Check if a page is active.
- * @param {Page} page - The puppeteer page to check is active.
- * @returns {Promise<boolean>} A promise containing true if the page is visible or false if it is not.
- */
-async function isActivePage(page) {
-    return Promise.resolve(await page.evaluate(() => {return document.visibilityState == 'visible'} ));
+async function browseTabs() {
+    return (await browser.pages()).filter(page => page !== menuPage && page !== pipPage && !page.isClosed());
+}
+
+function isActivePage(page) {
+    return page.evaluate(appWindow => appWindow ? document.hasFocus() : document.visibilityState === "visible", dedicatedMenuWindow).catch(() => false);
 }
 
 /**
@@ -2278,19 +2257,13 @@ async function getBrowseTabs() {
     }
 
     let response = [];
-    let pages = await browser.pages();
-    for( let page of pages ) {
-        if( page.mainFrame()._id !== menuPage.mainFrame()._id && page.mainFrame()._id !== pipPage.mainFrame()._id ) {
-            try {
-                let title = await page.title();
-                let data = { title: title, id: page.mainFrame()._id };
-                if( await isActivePage(page) ) {
-                    data.active = true;
-                }
-                response.push( data );
-            }
-            catch(err) {}
+    for( const page of await browseTabs() ) {
+        try {
+            let data = { title: await page.title(), id: page.mainFrame()._id };
+            if( await isActivePage(page) ) data.active = true;
+            response.push(data);
         }
+        catch(err) {}
     }
 
     return Promise.resolve(response);
@@ -2322,9 +2295,8 @@ async function closeBrowseTab(id) {
         return Promise.resolve( ERROR_MESSAGES.browsePageClosed );
     }
 
-    let pages = await browser.pages();
-    for( let page of pages ) {
-        if( page.mainFrame()._id === id && page.mainFrame()._id !== menuPage.mainFrame()._id && page.mainFrame()._id !== pipPage.mainFrame()._id ) {
+    for( const page of await browseTabs() ) {
+        if( page.mainFrame()._id === id ) {
             try {
                 await closePage( page );
             }
@@ -2345,15 +2317,11 @@ async function closeBrowseTabs() {
         return Promise.resolve( ERROR_MESSAGES.browsePageClosed );
     }
 
-    // Close all the non-menu pages
-    let pages = await browser.pages();
-    for( let page of pages ) {
-        if( page.mainFrame()._id !== menuPage.mainFrame()._id && page.mainFrame()._id !== pipPage.mainFrame()._id ) {
-            try {
-                await closePage( page );
-            }
-            catch(err) {/*ok*/}
+    for( const page of await browseTabs() ) {
+        try {
+            await closePage(page);
         }
+        catch(err) {/*ok*/}
     }
     await menuPage.bringToFront();
 
@@ -2370,9 +2338,8 @@ async function switchBrowseTab(id) {
         return Promise.resolve( ERROR_MESSAGES.browsePageClosed );
     }
 
-    let pages = await browser.pages();
-    for( let page of pages ) {
-        if( page.mainFrame()._id === id && page.mainFrame()._id !== menuPage.mainFrame()._id && page.mainFrame()._id !== pipPage.mainFrame()._id ) {
+    for( const page of await browseTabs() ) {
+        if( page.mainFrame()._id === id ) {
             await page.bringToFront();
             browsePage = page;
             return Promise.resolve(false);
@@ -3041,6 +3008,17 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
         }
 
         let env = process.env;
+        if( system === SYSTEM_DOS || (system === SYSTEM_PC && !noGame) ) {
+            env = { ...env, GUYSTATION_GAME_WINDOW: process.pid + "-" + Date.now() };
+        }
+        if( system === SYSTEM_DOS ) {
+            arguments.unshift("-fullscreen");
+            env.DOSBOX_SDL_OUTPUT = "opengl";
+            // X11 can have a connected display without a designated primary monitor.
+            const {stdout} = await execFile("xrandr", ["--current"]);
+            const mode = stdout.match(/ connected primary (\d+x\d+)[+-]/) || stdout.match(/ connected (\d+x\d+)[+-]/);
+            if( mode ) env.DOSBOX_SDL_FULLRESOLUTION = mode[1];
+        }
         if( system === SYSTEM_PS1 ) {
             env = { ...env, HOME: desktopHome };
             if( ps1Discs ) {
@@ -3057,6 +3035,14 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
             };
         }
         currentEmulator = proc.spawn( command, arguments, {detached: true, stdio: 'ignore', env} );
+        if( env.GUYSTATION_GAME_WINDOW ) currentEmulator.windowEnv = env;
+        if( system === SYSTEM_PC && !noGame ) {
+            // An installer or launcher may open the actual game in a second Wine process.
+            const changes = proc.spawn("xprop", ["-spy", "-root", "_NET_ACTIVE_WINDOW", "_NET_CLIENT_LIST"], {stdio: ["ignore", "pipe", "ignore"]});
+            changes.on("error", console.error);
+            changes.stdout.on("data", () => execFile("python3", ["scripts/game-window.py", "--active"], {env}).catch(console.error));
+            currentEmulator.once("exit", () => changes.kill());
+        }
         if( ps1LaunchDir ) currentEmulator.once("close", () => fsExtra.remove(ps1LaunchDir).catch(console.error));
         currentEmulator.on('exit', blankCurrentGame);
 
@@ -3105,12 +3091,14 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
     }
 
     if( systemsDict[system].activateCommand ) {
+        const emulator = currentEmulator;
         let command = systemsDict[system].activateCommand;
         if( noGame && systemsDict[system].frontendActivateCommand ) command = systemsDict[system].frontendActivateCommand;
         
         for( let i=0; i<activateTries; i++ ) {
+            if( !emulator || currentEmulator !== emulator ) return false;
             try {
-                await execPromise( command );
+                await exec(command, {env: emulator.windowEnv || process.env});
                 await updateMute();
                 break;
             }
@@ -3131,7 +3119,7 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
     else if( isBrowserOrClone(system) ) {
         if ( browsePage && !browsePage.isClosed() ) {
             await updateMute();
-            browsePage.bringToFront();
+            await browsePage.bringToFront();
             if( currentGameStart === null ) {
                 currentGameStart = Date.now();
                 startUpdatePlaytime();
@@ -3185,7 +3173,7 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
     }
 
     await ensurePipNotFullscreen();
-
+    await syncPipWindow();
     return Promise.resolve(false);
 }
 
@@ -3243,6 +3231,7 @@ async function quitGame() {
         await disableQuitMotionDetectGameOnIdle();
 
         await menuPage.bringToFront(); // for pip
+        await syncPipWindow();
         return Promise.resolve(false);
     }
     else {
@@ -3273,6 +3262,7 @@ async function blankCurrentGame() {
     await ensureProperResolution(); // need this here in case we quit the game without calling quitGame
     // A native window can close without a /quit request to refresh the menu.
     if( !currentEmulator ) await getData();
+    if( pipWindowParent && await menuPageIsActive() ) await syncPipWindow();
     return Promise.resolve(false);
 }
 
@@ -5061,7 +5051,8 @@ async function clearCheckRemoteMedia() {
  * @returns {Promise<boolean>} A promise containing true if the menu page is active.
  */
 async function menuPageIsActive() {
-    return Promise.resolve( (await execPromise(ACTIVE_WINDOW_COMMAND)).toString().startsWith(PAGE_TITLE) );
+    if( dedicatedMenuWindow ) return isActivePage(menuPage);
+    return (await execPromise(ACTIVE_WINDOW_COMMAND)).toString().startsWith(PAGE_TITLE);
 }
 
 /**
@@ -5109,7 +5100,7 @@ async function goHome() {
     if( await menuPageIsActive() ) {
         needsPause = false;
     }
-    await execPromise(FOCUS_CHROMIUM_COMMAND);
+    if( !dedicatedMenuWindow ) await execPromise(FOCUS_CHROMIUM_COMMAND);
     try {
         await menuPage.bringToFront();
         // these functions will check if they are applicable
@@ -5126,6 +5117,7 @@ async function goHome() {
     stopUpdatePlaytime();
     currentGameStart = null;
     await blankOnboardInstance();
+    await syncPipWindow();
 
     return Promise.resolve( { "didPause": needsPause } );
 }
@@ -5407,7 +5399,7 @@ function restartGuystation() {
         disconnectVirtualGamepad( id ); // Disconnect the virtual gamepad.
     }
     proc.spawn("sh", ["-c", RESTART_GUYSTATION_COMMAND, "guystation-restart", ...process.argv.slice(2)], { detached: true });
-    proc.execSync( KILL_GUYSTATION_COMMAND );
+    setImmediate(stopGuystation);
     return false;
 }
 
@@ -7313,8 +7305,6 @@ async function updateMute( noEnsure ) {
 
     try {
         let muteAlternative = null;
-        let sinkInputs = (await execPromise(PACMD_PREFIX + LIST_SINK_INPUTS_COMMAND)).toString();
-        sinkInputs = sinkInputs.split("index:").map( el => el.split("\n").map( el2 => el2.trim() ) ).filter( el => el.length > 1 && el[0] && el[1] );
 
         // when we hit the browser, and we are only going to mute either the game or the browser
         // well the game is in the browser, so we need to do something different rather than
@@ -7326,24 +7316,23 @@ async function updateMute( noEnsure ) {
             muteAlternative = true;
         }
 
-        for( let sinkInput of sinkInputs ) {
-            let index = sinkInput[0];
-            let name = sinkInput[1];
+        // Muted videos may not have an audio stream in PulseAudio yet.
+        if( muteAlternative ) await handleWithinBrowserMute(muteAlternative);
+        const output = (await execPromise(PACMD_PREFIX + LIST_SINK_INPUTS_COMMAND)).toString();
+        for( const entry of output.split(/^\s*\*?\s*index:\s*/m).slice(1) ) {
+            const index = entry.match(/^\d+/);
+            const name = entry.match(/application\.name = "[^"\n]*"/);
+            if( !index || !name ) continue;
             let setTo = MUTE_FALSE;
             if(
                 ( muteMode === MUTE_MODES.all ) ||
-                ( muteMode === MUTE_MODES.game && !name.match(CHROME_NAME) ) ||
-                ( muteMode === MUTE_MODES.browser && name.match(CHROME_NAME) )
+                ( muteMode === MUTE_MODES.game && !CHROME_NAME.test(name[0]) ) ||
+                ( muteMode === MUTE_MODES.browser && CHROME_NAME.test(name[0]) )
             ) {
                 if( !muteAlternative ) setTo = MUTE_TRUE;
             }
             
-            await execPromise(PACMD_PREFIX + SET_MUTE_COMMAND + index + setTo);
-        }
-
-        // muteMode could be browser, game, or none
-        if( muteAlternative ) {
-            handleWithinBrowserMute( muteAlternative );
+            await execPromise(PACMD_PREFIX + SET_MUTE_COMMAND + index[0] + setTo);
         }
 
         return Promise.resolve(false);
@@ -7361,34 +7350,15 @@ async function updateMute( noEnsure ) {
  * This isn't ideal since we don't keep track of what the user has muted manually.
  */
 async function handleWithinBrowserMute( muteAlternative ) {
-    let pages = await browser.pages();
-    for( let page of pages ) {
-
-        if( isBrowserOrClone(muteAlternative) || muteAlternative === MEDIA ) {
-            if( muteMode === MUTE_MODES.game ) {
-                // we want to mute the game, which is everything except the PIP page (menuPage for media, other pages for browser)
-                if( page.mainFrame()._id === pipPage.mainFrame()._id ) {
-                    setPageMute( page, false );
-                }
-                else {
-                    setPageMute( page, true );
-                }
-            }
-            else {
-                // we want to mute the video - i.e. the pipPage
-                if( page.mainFrame()._id === pipPage.mainFrame()._id ) {
-                    setPageMute( page, true );
-                }
-                else {
-                    setPageMute( page, false ); 
-                }
-            }
+    const separateVideo = isBrowserOrClone(muteAlternative) || muteAlternative === MEDIA;
+    for( const page of await browser.pages() ) {
+        const mutePage = separateVideo && (muteMode === MUTE_MODES.game ? page !== pipPage : page === pipPage);
+        try {
+            await setPageMute(page, mutePage);
         }
-        // none muted > be certain we've unmuted from when we were on game/pip video muted.
-        else {
-            setPageMute( page, false );
+        catch(err) {
+            if( !page.isClosed() ) throw err;
         }
-
     }
 }
 
@@ -7405,6 +7375,29 @@ async function setPageMute( page, shouldMute ) {
     }, shouldMute );
 }
 
+async function createPipPage() {
+    const page = await browser.newPage();
+    pipPage = page;
+    page.once("close", () => {
+        if( pipPage === page ) {
+            pipPage = null;
+            fullscreenPip = false;
+            pipWindowParent = 0;
+        }
+    });
+}
+
+async function syncPipWindow() {
+    if( !dedicatedMenuWindow || !pipPage || pipPage.isClosed() ) return;
+    try {
+        const {stdout} = await execFile("python3", ["scripts/pip-window.py", String(browser.process().pid), String(pipWindowParent)]);
+        pipWindowParent = Number(stdout.trim()) || 0;
+    }
+    catch(err) {
+        // Chrome or the active game may have closed during the focus change.
+    }
+}
+
 /**
  * Start PIP mode.
  * @param {string} url - The url containing the video we want to PIP.
@@ -7413,12 +7406,13 @@ async function setPageMute( page, shouldMute ) {
  * @returns {Promise} - A promise containing false or an error message if there is one.
  */
 async function startPip( url, pipMuteMode, script ) {
-    if( !pipPage || pipPage.isClosed() ) {
-        return Promise.resolve( ERROR_MESSAGES.pipPageClosed );
-    }
-    
+    const wasOnMenu = await menuPageIsActive();
+    const pipRefocusGame = !fullscreenPip && currentEmulator &&
+        (!wasOnMenu || await menuPage.evaluate(() => isRemoteMediaActive()));
+    let started = false;
     try {
-        await pipPage.goto( url ) ;
+        if( !pipPage || pipPage.isClosed() ) await createPipPage();
+        await pipPage.goto(url);
         if( script ) {
             await runScript( pipPage, script );
         }
@@ -7446,10 +7440,6 @@ async function startPip( url, pipMuteMode, script ) {
             // ok
         }
         try {
-            let pipRefocusGame = false;
-            if( !fullscreenPip && currentEmulator && ( !( await menuPageIsActive() ) || (await menuPage.evaluate(() => isRemoteMediaActive())) ) ) { 
-                pipRefocusGame = true;
-            }
             await pipPage.waitForSelector("video", { timeout: VIDEO_SELECTOR_TIMEOUT });
             await pipPage.evaluate( () => {
                 window.open = function() {};
@@ -7457,47 +7447,26 @@ async function startPip( url, pipMuteMode, script ) {
             }); // disable popups
             await pipPage.bringToFront();
             await pipPage.waitFor(PIP_LOAD_TIME);
-            clearInterval(tryPipInterval);
-            let pipTries = 0;
-            let tryPip = async (success, failure) => {
-                if( pipTries >= MAX_PIP_TRIES ) {
-                    throw new Error();
-                }
-                pipTries++;
+            await pipPage.waitForFunction(() => {
+                const video = document.querySelector("video");
+                if( !video ) return false;
+                if( video.paused && !video.readyState ) video.click();
+                return video.readyState > 0;
+            }, { polling: TRY_PIP_INTERVAL, timeout: PIP_READY_TIMEOUT });
+            await pipPage.evaluate(async timeout => {
+                const video = document.querySelector("video");
+                await video.requestPictureInPicture();
+                let timer;
                 try {
-                    await pipPage.evaluate( () => {
-                        var video = document.querySelector("video");
-                        if( video ) { // it should be there from from waitForSelector, but just in case it is removed, we don't want an infinite loop.
-                            if( video.paused && !video.readyState ) {
-                                video.click();
-                                throw new Error();
-                            }
-                            else if( !video.readyState ) {
-                                throw new Error(); // not ready for pip yet
-                            }
-                            else {
-                                video.requestPictureInPicture();
-                                video.play();
-                            }
-                        }
-                    } );
+                    await Promise.race([
+                        video.play(),
+                        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Playback timed out")), timeout); })
+                    ]);
                 }
-                catch(err) {
-                    if( failure ) failure();
-                    return;
+                finally {
+                    clearTimeout(timer);
                 }
-                if( success ) success();
-            };
-            let tryPipPromise = new Promise( (resolve, reject) => {
-                tryPip( resolve, () => {
-                    tryPipInterval = setInterval( async () => {
-                        tryPip( () => { clearInterval(tryPipInterval); resolve(); }, () => {
-                            if( pipTries >= MAX_PIP_TRIES ) resolve();
-                        } );
-                    }, TRY_PIP_INTERVAL );
-                } );
-            } );
-            await tryPipPromise;
+            }, PIP_READY_TIMEOUT);
             await goHome(); // this will set fullscreenpip to false if needed
             if( pipRefocusGame && currentEmulator ) {
                 await launchGame( currentSystem, currentGame, false, currentParentsString.split(SEPARATOR).filter(el => el != ''), true );
@@ -7508,9 +7477,19 @@ async function startPip( url, pipMuteMode, script ) {
         }
         let mm = await setMuteMode( pipMuteMode );
         if( mm ) return mm;
+        started = true;
     }
     catch(err) {
         return Promise.resolve(ERROR_MESSAGES.invalidUrl);
+    }
+    finally {
+        if( !started && pipPage && !pipPage.isClosed() ) {
+            if( dedicatedMenuWindow ) await closePage(pipPage);
+            else await pipPage.goto(BLANK_PAGE);
+            fullscreenPip = false;
+            if( wasOnMenu ) await menuPage.bringToFront();
+            else if( pipRefocusGame && currentEmulator ) await launchGame(currentSystem, currentGame, false, currentParentsString.split(SEPARATOR).filter(Boolean), true);
+        }
     }
     return Promise.resolve(false);
 }
@@ -7520,10 +7499,7 @@ async function startPip( url, pipMuteMode, script ) {
  * @returns {Promise} A promise containing an error message if there is one or false if there is not.
  */
 async function stopPip() {
-    clearInterval( tryPipInterval );
-    if( !pipPage || pipPage.isClosed() ) {
-        return Promise.resolve( ERROR_MESSAGES.pipPageClosed );
-    }
+    if( !pipPage || pipPage.isClosed() ) return setMuteMode(previousMuteMode);
 
     try {
         if( fullscreenPip ) {
@@ -7540,7 +7516,8 @@ async function stopPip() {
     catch(err) {
         // ok
     }
-    await pipPage.goto(BLANK_PAGE);
+    if( dedicatedMenuWindow ) await closePage(pipPage);
+    else await pipPage.goto(BLANK_PAGE);
     
     await setMuteMode( previousMuteMode );
 
@@ -7553,7 +7530,6 @@ async function stopPip() {
  */
 async function toggleFullscreenPip() {
 
-    clearInterval( tryPipInterval );
     if( !pipPage || pipPage.isClosed() ) {
         return Promise.resolve( ERROR_MESSAGES.pipPageClosed );
     }
@@ -7578,16 +7554,15 @@ async function toggleFullscreenPip() {
 
     if( !currentlyInFullscreen ) {
         await pipPage.bringToFront(); // make sure pip page is displayed ONLY if we are going into fullscreen mode
-        await pipPage.evaluate( () => {
-            document.querySelector("video").requestFullscreen();
-        } );
+        await pipPage.evaluate(() => document.querySelector("video").requestFullscreen());
         fullscreenPip = true;
     }
     else {
         // might not be necessary due to ensurePipNotFullscreen in goHome()
-        await pipPage.evaluate( () => {
-            document.querySelector("video").requestPictureInPicture();
-        } );
+        await pipPage.evaluate(async () => {
+            const video = document.querySelector("video");
+            if( document.pictureInPictureElement !== video ) await video.requestPictureInPicture();
+        });
         fullscreenPip = false;
     }
 
@@ -7605,16 +7580,11 @@ async function ensurePipNotFullscreen() {
         return Promise.resolve( ERROR_MESSAGES.pipPageClosed );
     }
     try {
-        await pipPage.evaluate( () => {
-            // we can't check for fullscreen element, because escape by going home might have exited fs already
-            if( document.querySelector("video") ) {
-                try {
-                    document.exitFullscreen();
-                }
-                catch(err) {}
-                document.querySelector("video").requestPictureInPicture();
-            }
-        } );
+        await pipPage.evaluate(async () => {
+            const video = document.querySelector("video");
+            if( document.fullscreenElement ) await document.exitFullscreen();
+            if( video && document.pictureInPictureElement !== video ) await video.requestPictureInPicture();
+        });
         fullscreenPip = false;
     }
     catch(err) {
@@ -7690,7 +7660,7 @@ async function listenMic() {
     const frameLength = handle.frameLength;
     const sampleRate = handle.sampleRate;
 
-    let recording = recorder.record({
+    hotwordRecording = recorder.record({
         sampleRate: sampleRate,
         channels: 1,
         audioType: "raw",
@@ -7700,7 +7670,7 @@ async function listenMic() {
 
     let frameAccumulator = [];
 
-    recording.stream().on("data", (data) => {
+    hotwordRecording.stream().on("data", (data) => {
         // Two bytes per Int16 from the data buffer
         let newFrames16 = new Array(data.length / 2);
         for (let i = 0; i < data.length; i += 2) {

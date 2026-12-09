@@ -3,5 +3,5 @@
     "extraFlags": ["-c", "MOUNT c \"GAME_DIRECTORY_PLACEHOLDER\"", "-c", "C:", "-c"],
     "romOnly": true,
     "argsFirst": true,
-    "activateCommand": "wmctrl -a 'DOSBox'"
+    "activateCommand": "python3 scripts/game-window.py --dosbox"
 }
