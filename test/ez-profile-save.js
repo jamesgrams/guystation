@@ -3,6 +3,7 @@ const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
 const ini = require("ini");
+const ezConfigFiles = require("../src/lib/ez-config-files");
 
 const systems = ["3ds", "gba", "n64", "nds", "nes", "ngc", "ps1", "ps2", "psp", "sg", "snes", "wii"];
 const systemsDict = {};
@@ -23,12 +24,7 @@ const server = vm.createContext({
         writeFile: (name, data) => files.set(name, data)
     },
     systemsDict, path, ini, MENU: "menu", OBJECT_TYPE: "object", isBrowserOrClone: () => false,
-    translateEzKey: require("../src/lib/ez-keys"), releaseVbamShortcut: require("../src/lib/vbam-shortcuts"),
-    setMupenDirection: require("../src/lib/mupen-axis"), ...require("../src/lib/mupen-devices"),
-    readEzNativeIni: require("../src/lib/ez-native-ini"), orderOnepadConfig: require("../src/lib/onepad-config"),
-    setPcsxrControls: require("../src/lib/pcsxr-controls"),
-    setDesmumeControls: require("../src/lib/desmume-controls"),
-    readBlastemConfig: require("../src/lib/blastem-config"), updateCitraStick: require("../src/lib/citra-stick")
+    ...require("../src/lib/ez-bindings"), ...ezConfigFiles
 });
 const constants = source.slice(source.indexOf("const CONFIG_JOINER ="), source.indexOf("const WATCH_FOLDERS_INTERVAL ="));
 vm.runInContext(constants, server);
@@ -128,7 +124,7 @@ async function run() {
     assert(files.get(config("3ds")).includes('profiles\\2\\button_a="code:65,engine:keyboard"'));
 
     await apply("3ds", { A: [], Screenshot: [], "Axis Y-": [], "Axis Y+": [], "Axis X-": [], "Axis X+": [] });
-    const cleared = require("../src/lib/ez-native-ini")(files.get(config("3ds")), false, "=").values;
+    const cleared = ezConfigFiles.readEzNativeIni(files.get(config("3ds")), false, "=").values;
     assert.strictEqual(cleared.Controls["profiles\\2\\button_a"], "[empty]");
     assert.strictEqual(cleared.Controls["profiles\\2\\circle_pad"], "[empty]");
     assert.strictEqual(cleared.UI["Shortcuts\\Main%20Window\\Capture%20Screenshot\\KeySeq"], "");

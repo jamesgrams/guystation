@@ -4,7 +4,7 @@ const path = require("path");
 const vm = require("vm");
 const os = require("os");
 const fsExtra = require("fs-extra");
-const selectSaveLink = require("../src/lib/save-link");
+const { selectSaveLink } = require("../src/lib/game-files");
 
 const source = fs.readFileSync(path.join(__dirname, "../src/index.js"), "utf8");
 const games = { Example: { rom: "replacement.sfc" } };

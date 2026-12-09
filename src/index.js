@@ -9,9 +9,7 @@ const puppeteer = require('puppeteer');
 const proc = require( 'child_process' );
 const fs = require('fs');
 const fsExtra = require('fs-extra');
-const findLaunchRom = require("./lib/launch-rom");
-const selectSaveLink = require("./lib/save-link");
-const setPcsxrControls = require("./lib/pcsxr-controls");
+const { findLaunchRom, selectSaveLink } = require("./lib/game-files");
 const util = require('util');
 const exec = util.promisify(proc.exec);
 const execFile = util.promisify(proc.execFile);
@@ -48,21 +46,17 @@ const youtubedl = require('ytdl-core');
 const urlLib = require('url');
 const isBinaryFile = require("isbinaryfile").isBinaryFile;
 const validUrl = require("valid-url");
-const translateEzKey = require("./lib/ez-keys");
-const readBlastemConfig = require("./lib/blastem-config");
-const setMupenDirection = require("./lib/mupen-axis");
-const { mupenPorts, updateMupenDevices } = require("./lib/mupen-devices");
-const updateCitraStick = require("./lib/citra-stick");
-const setDesmumeControls = require("./lib/desmume-controls");
-const readEzNativeIni = require("./lib/ez-native-ini");
-const orderOnepadConfig = require("./lib/onepad-config");
+const {
+    translateEzKey, updateCitraStick, setDesmumeControls, setMupenDirection,
+    mupenPorts, updateMupenDevices, setPcsxrControls, releaseVbamShortcut
+} = require("./lib/ez-bindings");
+const { readEzNativeIni, readBlastemConfig, orderOnepadConfig } = require("./lib/ez-config-files");
 const x11InputNames = require("./lib/x11map").inputNames;
 const volumeKeys = require("./lib/x11map").volumeKeys;
 const XKB_MODIFIERS = {
     16: "LFSH", 1001: "RTSH", 17: "LCTL", 1002: "RCTL",
     18: "LALT", 1003: "RALT", 91: "LWIN", 92: "RWIN"
 };
-const releaseVbamShortcut = require("./lib/vbam-shortcuts");
 const { stringify } = require('querystring');
 const ppssppGamepadCode = require("./lib/ppssppmap").gamepadCode;
 const generatePpssppControllersMap = require("./lib/ppssppmap").generateControllerMap;

@@ -1,5 +1,5 @@
 const assert = require("assert");
-const releaseShortcut = require("../src/lib/vbam-shortcuts");
+const { releaseVbamShortcut: releaseShortcut } = require("../src/lib/ez-bindings");
 const vbamMap = require("../src/lib/vbammap");
 
 // Applying the same profile twice preserves manually disabled shortcuts.

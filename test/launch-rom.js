@@ -2,7 +2,7 @@ const assert = require("assert");
 const fs = require("fs-extra");
 const os = require("os");
 const path = require("path");
-const findLaunchRom = require("../src/lib/launch-rom");
+const { findLaunchRom } = require("../src/lib/game-files");
 
 async function test() {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "guystation-launch-"));

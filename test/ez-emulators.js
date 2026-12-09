@@ -1,8 +1,6 @@
 const assert = require("assert");
-const key = require("../src/lib/ez-keys");
-const mupenAxis = require("../src/lib/mupen-axis");
-const citraStick = require("../src/lib/citra-stick");
-const blastemConfig = require("../src/lib/blastem-config");
+const { translateEzKey: key, setMupenDirection: mupenAxis, updateCitraStick: citraStick } = require("../src/lib/ez-bindings");
+const { readBlastemConfig: blastemConfig } = require("../src/lib/ez-config-files");
 const { gamepadCode } = require("../src/lib/ppssppmap");
 
 // These are the names and codes read by each bundled emulator for Right Shift.
