@@ -10,7 +10,7 @@ let qtMap = {
     189: 0x2d, // minus
     190: 0x2e, //period
     191: 0x2f, // slash
-    192: 0x7e, // backtick/tilde
+    192: 0x60, // backtick
     48: 0x30, // 0-9
     49: 0x31,
     50: 0x32,
@@ -54,7 +54,7 @@ let qtMap = {
     90: 0x5a,
     8: 0x01000003, // backspace
     9: 0x01000001, // tab
-    13: 0x01000005, // enter
+    13: 0x01000004, // main keyboard Return
     19: 0x01000008, // pause
     145: 0x01000026, // scroll lock
     27: 0x01000000, // escape    
@@ -77,6 +77,14 @@ let qtMap = {
     103: 0x37,
     104: 0x38,
     105: 0x39,
+    44: 0x01000009,
+    144: 0x01000025,
+    106: 0x2a,
+    107: 0x2b,
+    109: 0x2d,
+    110: 0x2e,
+    111: 0x2f,
+    1000: 0x01000005,
     112: 0x01000030, // f 1-12
     113: 0x01000031,
     114: 0x01000032,
@@ -89,15 +97,15 @@ let qtMap = {
     121: 0x01000039,
     122: 0x0100003a,
     123: 0x0100003b,
-    16: 0x01000020, // shift = left shift
-    // "shift_r": 0x01000020,
-    17: 0x01000021, // control = left control
-    //"control_r": 0x01000021,
+    16: 0x01000020, // Left Shift
+    1001: 0x01000020, // Right Shift
+    17: 0x01000021, // Left Control
+    1002: 0x01000021, // Right Control
+    18: 0x01000023, // Left Alt
+    1003: 0x01000023, // Right Alt
+    91: 0x01000022, // Left Meta
+    92: 0x01000022, // Right Meta
     20: 0x01000024, // caps lock
-    91: 0x01000022, // meta (cmd/windows) = left meta
-    //"meta_r": 0x01000022,
-    18: 0x01000023, // alt = left alt
-    //"alt_r": 0x01000023,
     46: 0x01000007 // delete
 };
 module.exports = qtMap;

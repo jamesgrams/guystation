@@ -33,21 +33,6 @@ GuyStation is designed to run on Ubuntu (working on version 18.04) and to basica
 
 Note: You can press F11 to get GuyStation out of full screen mode at any time.
 
-### Screen sharing without a monitor
-
-GuyStation can run on a machine with no GPU, monitor, or graphical login. It uses Xvfb for a 1280×720 desktop, Mesa for software rendering, and a private PulseAudio device for game sound. On an existing Ubuntu installation, run these commands from the updated GuyStation repository, locally or over SSH.
-
-```sh
-sudo apt install xvfb xauth x11-xserver-utils openbox wmctrl libgl1-mesa-dri dbus pulseaudio pulseaudio-utils
-sudo npm start -- --headless
-```
-
-Open GuyStation on another device and select the monitor icon to share the menu or a running game. Ordinary `npm start` also selects the virtual desktop when its X11 display has no active output. The virtual microphone carries game sound, so voice-command listening is off in this mode. Game performance depends on the host CPU and the emulator's support for software rendering.
-
-For a dedicated host that boots to a console, you can add `@reboot cd "$HOME/guystation" && sudo -n npm start -- --headless` to the GuyStation user's crontab (`crontab -e`). This uses the same passwordless sudo setup as GuyStation's desktop launcher.
-
-Headless mode uses the invoking user's home for emulator settings. When a root service has no login session, GuyStation checks which user's home contains the installation. For a shared installation, you can select the account explicitly, for example with `sudo GUYSTATION_USER=alex npm start -- --headless`.
-
 ## Supported Systems
 * DOS
 * Game Boy
@@ -92,12 +77,13 @@ Headless mode uses the invoking user's home for emulator settings. When a root s
     * You can also specify a YouTube url as the ROM url to download a YouTube video.
 * Screenshots - you can view the screenshots for a game (or folder) by opening the menu and clicking the CD icon under "More".
 * Streaming - you can stream the screen to any web capable device.
-    * Simply open Guystation in a web browser by going to the Guystation IP address on another device and click the monitor icon in the menu on the device you want to stream to. By default, you will be launched into a full screen stream (press escape to quit).
+    * Open GuyStation's IP address on the device you want to stream to and click the monitor icon. On desktop, GuyStation requests fullscreen the first time and remembers whether you last used fullscreen or **Fit to window**. Fit to window keeps the video's proportions and dims the local menu around it. Press Escape to leave desktop fullscreen or click **X** to leave Fit to window. If the browser declines fullscreen, you can choose either view from the preview.
     * Keyboard input, gamepad input, and mouse clicks will be forwarded to GuyStation when streaming (with the exception of Escape, since that is used to exit Fullscreen).
         * You can choose the number of virtual controllers to connect and set the mapping between your controller and the virtual controller under the "Virtual Controller Configuration" section visible after clicking the gamepad icon in the menu. You can choose different virtual mappings for each controller port using the "Controller" dropdown menu.
             * "auto" will connect 1 controller on mobile, and the number of physical controllers connected on desktop.
                 * Note: A browser will not register connected controllers until one button is pressed on the page.
     * On a mobile device, streaming in fullscreen mode will allow you to add virtual keyboard and gamepad buttons to the page. These buttons' values will by fowarded when touched. Please note, the gamepad buttons (e.g. A, B, X, etc.), which are at the bottom of the list of keys that a button can be assigned, are listed in order of their button number. So, if your emulator is set to map "button 0" to a control, that would be "A" for the virtual controller, since "A" is the first button in the list.
+        * The keyboard choices include Home, End, Page Up, Page Down, Insert, Delete, Print Screen (`PrtSc`), and the numeric keypad. Use `NumLk` to switch the host keypad between digits and navigation.
         * When you start streaming, a virtual controller will be added to GuyStation. Please keep in mind that some emulators (I believe only Desmume at this point) need to have a controller plugged in before starting up, so you might need to start streaming before opening the game. Also keep this in mind as it may conflict with your physical controllers, if they are not already connected before starting to stream.
     * Additionally, GuyStation comes with an EZ config profile for this virtual controller. Autoloading this profile on clients where you will use the virtual controller will simplify controller mappings. If you map button 2 on your controller to button 0 on the GuyStation virtual controller, pressing button 0 will result in an A press, as indicated in the virtual controller configuration. Otherwise, it might not.
     * GuyStation allows you set "Remote Mode" by clicking "Toggle Options" and checking "Remote Mode." This will automatically launch a screencast when a game is launched, and close a screencast when a game is quit (provided the game was launched by the current client).
@@ -127,6 +113,7 @@ Headless mode uses the invoking user's home for emulator settings. When a root s
     * You can send messages between users of GuyStation through the messaging interface. This feature is available by opening the menu and clicking the envelope icon under "More".
 * Voice Control
     * You can control GuyStation with your voice by saying "Bumblebee" and then a command.
+    * When the microphone finishes listening, GuyStation reads back what it heard through the host speakers. The installer includes Speech Dispatcher and its eSpeak NG voice. On an older installation, you can add them with `sudo apt install speech-dispatcher speech-dispatcher-espeak-ng`.
     * Commands include "play/watch/listen <game>", "stop/quit", "go home", "fullscreen", or "search <term>".
         * "You can also say "play/watch/listen <game> fullscreen" to start a video in fullscreen without having to use two commands.
     * The microphone used will be the one on the GuyStation machine, not your device.
@@ -174,9 +161,11 @@ Note: there is also limited support for setting up controls for each emulator al
 
 You can use EZ Controller Configuration to set up all the emulator's main controls and screenshot key (must be a keyboard key). Beyond that, you may need to change the resolution of Mupen64Plus and set the controller ports you want enabled to have "Plugged" be checked, you will need to provide a bios for PCSX2 and perhaps play with its settings to work well on your machine, and you will need to set the Auto-save SRAM setting to a low number on SNES9x. You may also need to start Citra, BlastEm, and Dolphin once, before EZ config will work. EZ config will update the config file, but you will likely want to launch these emulators without and EZ config, so they can set all their default values. This is essential for screenshots to save as pngs in BlastEm in particular. Taking a look at the known issues section will help too!
 
-Note: EZ controller configuration will save the button mapping and nunchuk/classic controller option (not which controller port) to the server when a profile is saved. The autoload will set the controls for the controller port specified in the "Player" dropdown menu. Additionally, the autoload function will check for any updates to the button mapping on the server prior to setting the controls. EZ config will also set the controller number to use properly (e.g. if a keyboard is player one and a controller player 2, player 2 will use Joypad 1, but if both players are using controllers, player 2 will use Joypad 2). Keyboard vs. Controller is detected with the value for A button on N64 and per control on others (Last control set will determine the keyboard/controller). Finally, EZ config will delete controls for any unspecified key. That is how you can "remove" the mapping in the emulators. The emulators will then handle a missing control map as they see fit.
+Note: EZ controller configuration will save the button mapping and nunchuk/classic controller option (not which controller port) to the server when a profile is saved. The autoload will set the controls for the controller port specified in the "Player" dropdown menu. Additionally, the autoload function will check for any updates to the button mapping on the server prior to setting the controls. EZ config will also set the controller number to use properly (e.g. if a keyboard is player one and a controller player 2, player 2 will use Joypad 1, but if both players are using controllers, player 2 will use Joypad 2). For N64, any joystick binding on a port selects gamepad input. Editing that port’s bindings preserves its device number while it still uses a gamepad. For the other emulators that select one input device per port, the last control set determines the device. Leave a control blank in the EZ Config form to clear its mapping. Citra and DeSmuME save an explicit unbound value. Other emulators can restore a built-in default when a mapping is removed.
 
 ### VBA-M (Game Boy Advance)
+EZ Config supports F1–F12, Pause, and Scroll Lock as game buttons. When you apply EZ Config, GuyStation removes conflicting VBA-M keyboard shortcuts for the keys you assign. For example, mapping `2` to A disables the `2` window-size shortcut. Reapply an existing profile to fix its bindings. You can restore a removed shortcut in VBA-M's shortcut editor.
+
 This emulator doesn't change the default screenshot key to be Ctrl+S like most others, mainly because you can set the screenshot key to a joystick button and because you can't set multiple simulataneous keys for a button (it would just have to be S). Feel free to set it accordingly when you set up your controller.
 Personally, I use the same controller button that I have mappend to Ctrl+S in Antimicro, so the same button takes screenshots in all emulators.
 
@@ -188,10 +177,10 @@ You may need to change the Video Plugin for Mupen64Plus. It defaults to `mupen64
 * I also had to edit the controller configuration. Mupen64Plus is good at autodetecting controllers, but I had to change the Analog Peak, since the analog stick was too sensitive. If you do this, be sure to set the "mode" for the controller to 0, so your settings do not get overwritten.
 * You will also want to make sure controllers that you want to recognize as plugged in, are set to plugged in (Settings > Plugins > Input Configure > Check Plugged). This can be done in m64py or the config file.
 * This version of Mupen64Plus changes the quit key to F15 rather than Escape (since Escape takes you home) and sets the screenshot key to Ctrl+S by default. Changing the screenshot key to "S" in any settings will actually change it to Ctrl+S.
-* Guystation will install M64Py, a frontend for Mupen64Plus, but will not use it due to it having problems with Fullscreen. You can still use it to esily configure settings, however. It can be opened by running `m64py` in the command line.
+* GuyStation uses M64Py to edit N64 settings and launches games with Mupen64Plus. The installer and the N64 settings launcher turn off **Enable Video Extension** in M64Py so resizing the editor keeps your game resolution intact. To change the game resolution, use M64Py’s video settings. On an older installation, open the N64 system from the GuyStation menu once before using `m64py` from the command line.
 * The best resolution that I have found is 720x576 with aspect set to 2 (stretch). This runs in fullscreen, full-speed, with proper sound. The aspect ratio is an important factor. If it is too high (for me, 1920x1080), games can be very slow, and some games stuggled with sound through HDMI with an aspect ratio of 640x480 in my experience.
     * Regardless, make sure your monitor/tv supports the resolution!
-* When streaming Nintendo 64 games, it is best to start streaming while playing the game if you change the aspect ratio. GuyStation takes into account the current aspect ratio when the stream is started and will stream with those dimensions.
+* You can start screen sharing from the menu or during an N64 game. The stream follows the game and menu resolutions as you switch between them.
 
 ### Dolphin (Gamecube/Wii)
 The version of Dolphin used changes the default screenshot key to Ctrl+S, and the quit key to Delete+F12. This version also labels all game controllers loaded with evdev as `Gamepad`. This allows you to use the same controller configuration for multiple gamepads. I have found the easiest way to connect Wiimotes is to do the following:
@@ -215,6 +204,7 @@ No keys are mapped by default, so it is recommended that you map "Take Screensho
 
 ### FCEUX (NES)
 This version of FCEUX changes the default screenshot key to Ctrl+S.
+With fullscreen resolution set to automatic, GuyStation uses the primary monitor for NES games. It checks the monitor layout each time FCEUX starts.
 Additionally, if you change the screenshot key, it will always include the Ctrl modifier.
 
 ### Sega Genesis (BlastEm)
@@ -224,9 +214,13 @@ This version of BlastEm changes the default screenshot key to S. Additionally, i
 Some emulators have Backwards compability. From what I understand, VisualBoyAdvance-M supports Game Boy Color and Game Boy Games (like the Game Boy Advance), and PCSX2 supports PS1 games (like the Playstation 2). Dolphin could be thought of as a Wii emulator with backwards compability for the GameCube (like the Wii), however they are two seperate menu options since the Wii requires some extra commands due to the structure it uses for save games. Citra does not support DS games.
 
 ## Controls
-You can use the arrow keys to control the menu, and enter to start a game/toggle a folder's children visibility (holding for 5 seconds or double tapping will launch you into a fullscreen screencast if remote). Escape will return to the menu from a game, and holding escape for 2.5 seconds or double tapping will quit a game (once you're already on the menu). Escape will also snap you to the game you are currently playing if there is one. Adding games and performing similar functions are best done with a mouse (The UI is in a web browser though, so you can access the buttons however you normally would). Spacebar is a shortcut to open remote media. You can also use a game controller to control the menu. The D-Pad and left analog stick will move the menu, A or Start will start a game/toggle a folder's children visibility (holding for 5 seconds or double tapping will launch you into a fullscreen screencast if remote), and the left and right triggers cycle through saves. To switch autoload profiles, tap the right shoulder button twice within half a second for the next profile or the left shoulder button twice for the previous one. If you are playing media, A or Start will toggle play/paused, Select will toggle fullscreen, and the left and right triggers will cycle through songs in the current folder/playlist. You can configure the Joypad controls using EZ controller configuration.
+You can use the arrow keys to control the menu, and enter to start a game/toggle a folder's children visibility (holding for 5 seconds or double tapping will open a screencast in your preferred view if remote). Escape will return to the menu from a game, and holding escape for 2.5 seconds or double tapping will quit a game (once you're already on the menu). Escape will also snap you to the game you are currently playing if there is one. Adding games and performing similar functions are best done with a mouse (The UI is in a web browser though, so you can access the buttons however you normally would). Spacebar is a shortcut to open remote media. You can also use a game controller to control the menu. The D-Pad and left analog stick will move the menu, A or Start will start a game/toggle a folder's children visibility (holding for 5 seconds or double tapping will open a screencast in your preferred view if remote), and the left and right triggers cycle through saves. To switch autoload profiles, tap the right shoulder button twice within half a second for the next profile or the left shoulder button twice for the previous one. If you are playing media, A or Start will toggle play/paused, Select will toggle fullscreen, and the left and right triggers will cycle through songs in the current folder/playlist. You can configure the Joypad controls using EZ controller configuration.
 
 If you are using a mouse, clicking a game or system will take you to that system. If the game is already selected, clicking it will launch the game/toggle the folder's children visibility. If the system is already selected and it is clicked, the emulator will open without a game (this allows you to edit preferences). On mobile, swiping can be used to move the menu. Double clicking a game or system will launch a screencast.
+
+On a remote device, double-clicking or double-tapping a game opens the screencast once the host confirms the launch. It uses the last screen-sharing view you chose in that browser.
+
+During a screencast, you can add **Vol -**, **Vol +**, and **Mute** to the touch controls to adjust the GuyStation host's volume. A physical keyboard's volume keys also work when the browser receives them. On a headless host, each volume press changes the shared audio level by five percentage points.
 
 You will want to use Antimicro to map home (or some other button) to the escape key. I also map the right analog stick press to Ctrl+S in Antrimicro to use for screenshots (See above for what emulators you need to update the settings in). Beyond that, you can see my helper scripts mentioned above. I have some button combinations mapping to key combinations which are shortcuts for remounting Google Drive and disconnecting the controller. You should manually configure the emulators to have the control scheme you want for your controllers.
 
@@ -251,6 +245,23 @@ On the client, install (`sudo apt-get`) samba and cifs-utils. Then, update `/etc
 There are a few important things to note with this. You won't be able to change saves on the client machine. This is simply because you can't update symlinks on a mounted drive. Additionally, you can't use colons or pipes in your game or save names. Samba doesn't like files that have these names, so it is best to avoid them. However, you can tell GuyStation to send save change requests that wouldn't work typically to the GuyStation that you are mounting by starting the client GuyStation with the command `node src/index.js --smb <server GuyStation ip>`. You'll want to update `~/.local/share/applications/guystation.desktop` and `~/.config/autostart/guystation.desktop` if you do this (you may want to un-symlink them).
 Note: Since PC games are installed outside of the systems directory, you'll have to install them on all computers in your cluster. GuyStation will detect you need to reinstall the program and run the installer. However, you need to make sure it installs to the same place as your other computers (including the users home directory name). Unfonrtunately, saves will not be shared here either simply by sharing the systems directory.
 Additionally, since 3DS and Wii have some extra files needed that are created by the emulator when a game is first booted up, GuyStation will watch for this on a Samba mount, and restart the game after ensuring your save has not been written over. When these new files are created, games often write over previous save files.
+
+When you launch a shared game, the client checks the server for an updated ROM filename. If the file takes a moment to appear on the mount, GuyStation retries for up to two seconds. Emulator commands and EZ Config use the player account on the client. If the catalog service is unavailable, the client can read the mounted files and leaves the server’s save links in place.
+
+## Screen sharing without a monitor
+
+GuyStation can run on a machine with no GPU, monitor, or graphical login. It uses Xvfb for a 1280×720 desktop, Mesa for software rendering, and a private PulseAudio device for game sound. On an existing Ubuntu installation, run these commands from the updated GuyStation repository, locally or over SSH.
+
+```sh
+sudo apt install xvfb xauth x11-xserver-utils openbox wmctrl libgl1-mesa-dri dbus pulseaudio pulseaudio-utils
+sudo npm start -- --headless
+```
+
+Open GuyStation on another device and select the monitor icon to share the menu or a running game. Ordinary `npm start` also selects the virtual desktop when its X11 display has no active output. The virtual microphone carries game sound, so voice-command listening is off in this mode. Game performance depends on the host CPU and the emulator's support for software rendering.
+
+For a dedicated host that boots to a console, you can add `@reboot cd "$HOME/guystation" && sudo -n npm start -- --headless` to the GuyStation user's crontab (`crontab -e`). This uses the same passwordless sudo setup as GuyStation's desktop launcher.
+
+Headless mode uses the invoking user's home for emulator settings. When a root service has no login session, GuyStation checks which user's home contains the installation. For a shared installation, you can select the account explicitly, for example with `sudo GUYSTATION_USER=alex npm start -- --headless`.
 
 ## Public Internet Guide
 Since GuyStation runs as a website, it can be connected to from anywhere, should you decide to forward the necessary ports (80, 8080, 3000) on your router. However, you will likely want to add login credentials to access your GuyStation. In addition, many of the APIs GuyStation uses, including the WebRTC API, require the use of HTTPs when run over the public internet. As such, here is some information to help you get the set up.
@@ -298,29 +309,19 @@ Multiple monitor support may be limited. GuyStation will aim to use the primary 
 ## Known Issues
 * Citra and Mupen64 flicker when hiding the screenshare message. As such, the message is not hidden when these emulators are in use and screenshare is started. It is made transparent, and click event are ignored on it.
 * A program restart is required if you change the screen resolution or add, change primary, or remove monitors.
-* Mobile Virtual Controller Keycode options don't extend beyond main keyboard area, F keys, and arrow keys.
 * The resolution is incorrect for a PIP video for N64.
-* m64py changes the Mupen64Plus dimensions when you use it.
-* NES fullscreen spans multiple monitors when they are connected.
-* Controlling the menu seems to break for one of the controllers when connecting multiple virtual controllers via multiple screencasts.
-* Screencast sound cuts out when entering or exiting a Nintendo 64 game.
 * Updating GuyStation may give new and updated files root ownership, which may not be correct.
 * PC game extra files aren't deleted on update to a new rom.
-* There is a Samba delay sometimes, so you might not be able to launch a game immediately after updating ("No ROM found for game"). Especially since updating uses the main server to process the request.
 * Updating a game files doesn't update save names, so the saves likely won't be read. This is by design, because if you upload a different game, you don't want it reading old files. It does create an inconvenience in some circumstances, however.
-* Speech input isn't played back.
-* Remote volume controls should be implemented as keys.
-* Double tap doesn't wait until the request is ready and double click does not work.
 * EZ Config Issues
-    * PS2 can only have keyboard controls set with EZ configuration.
+    * The bundled PCSX2 OnePAD plugin supports EZ Config keyboard bindings for players one and two.
     * NGC EZ configuration will set the device to the Dolphin internal name for a virtual keyboard when a control is set to a keyboard key (with the exception of the screenshot control) as Dolphin requires a device name with controls. It will set the device to gamepad when a control is set to a gamepad button/axis a gamepad. The custom version of Dolphin will recognize devices as game controllers if the evdev device name matches one of a set of keywords (gamepad, joystick, controller, joypad). Other devices are recognized as keyboards. This system isn't perfect.
-    * EZ Controller Configuration only allows the left version of buttons (control, alt, shift, etc.)
+    * EZ Config distinguishes left and right Shift, Ctrl, Alt, and Meta (Windows/Command). Citra, VBA-M, and the bundled PPSSPP Qt frontend use the same binding for either side of Shift, Ctrl, and Alt. Citra also treats both Meta keys alike.
     * PSP maps button names to PSP controls rather than numbers. Names can be different per controller, which can be nice. However, you have to have the mapping (number to name) for the controller listed for it to work properly. PPSSPP itself can do a little better at guessing button names, I believe with the help of the generic controller mapping of the controller plugged in, but we can't get this with the HTML5 Gamepad API. The best we can do is apply a default which likely won't be accurate. Add a controller mapping to `~/ppsspp/assets/gamecontrollerdb.txt` if your controller is not recognized.
-    * EZ Config missing print screen and keys around the numpad (+, -, etc.).
-    * In addition to the keys that aren't supported on all emulators through EZ Controller Configuration, EZ Controller Configuration does not allow Shift, Ctrl, Alt, and Meta for Citra, Pause, Scroll Lock, Caps Lock, Shift, Ctrl, Alt, and Meta for PCSX2 Hotkeys, and the F keys, Numpad keys, Pause, Scroll Lock, Caps Lock, and Meta for VBAM.
-    * Some emulators don't respond well to axes for the D-Pad. EZ Config defaults to detecting D-Pad axes (rather than buttons, if available). Users may have to enter in button numbers manually into EZ config for D-Pads as they won't be picked up from the controller.
+    * BlastEm and the bundled PPSSPP Qt frontend cannot bind Print Screen, Num Lock, or Meta. BlastEm supports F1–F12. PPSSPP Qt reserves or ignores F1–F12, Pause, and Scroll Lock for gameplay bindings. With Num Lock on, it treats keypad digits as the corresponding number-row keys. It also skips keypad multiply and plus.
+    * Citra screenshot hotkeys cannot use Shift, Ctrl, Alt, or Meta on their own. PCSX2 hotkeys cannot use those keys or Pause, Scroll Lock, or Caps Lock. VBA-M cannot use Caps Lock or Meta as momentary game buttons through EZ Config.
+    * Some emulators have limited support for D-pad axes. EZ Config uses the button when a controller reports a direction as both a button and an axis. Controllers that report only an axis keep the axis binding.
     * The same button/key/axis cannot be mapped to multiple buttons on the Sega Genesis.
-    * VBAM may not accept controls if they are also mapped to key shortcuts (https://github.com/visualboyadvance-m/visualboyadvance-m/issues/547) - specifically number keys. These key shortcuts can be removed.
 
 
 ## Credits and Special Thanks

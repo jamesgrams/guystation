@@ -9,6 +9,7 @@ var GAMEPAD_INPUT_INTERVAL = 10;
 var SCREENCAST_GAMEPAD_INPUT_INTERVAL = 4;
 var REDRAW_INTERVAL = 10000;
 var FOCUS_NEXT_INTERVAL = 500;
+var DPAD_BUTTON_WAIT = 60; // Some pads report the axis a few polls before the matching button.
 var BLOCK_MENU_MOVE_INTERVAL = 250;
 var GAMEPAD_AXIS_REFRESH_INTERVAL = 1000;
 var BROWSER_ADDRESS_HEARTBEAT_TIME = 500;
@@ -44,7 +45,6 @@ var SORT_RECENT = "mostRecentPlaytime";
 var KEY_BUTTON_EXTRA = 20; // the extra size in pixels of a key button to a regular button
 var MIN_STREAM_SEARCH_LENGTH = 3;
 var DOUBLE_TAP_TIME = 500;
-var REMOVE_TRY_AGAIN_VIDEO_TIMEOUT = 7000;
 var WATCH_TIME_INTERVAL = 10000;
 var MIN_VIDEO_DURATION_FOR_TIMESTAMP = 480;
 var SECONDS_ENDED = 300;
@@ -68,11 +68,12 @@ var KEYCODES = {
     '<': 60,
     '?': 193,
     'L⌘': 91,
-    'R⌘': 93,
+    'R⌘': 92,
     '^': 160,
     'A': 65,
     '+': 107,
     '⎇': 18, // Alt
+    'R Alt': 1003,
     "'": 222,
     'B': 66,
     '\\': 220,
@@ -84,6 +85,7 @@ var KEYCODES = {
     ']': 221,
     ',': 188,
     '✲': 17, // Control
+    'R Ctrl': 1002,
     'D': 68,
     '-': 189,
     '⬇': 40, // Down Arrow
@@ -136,7 +138,7 @@ var KEYCODES = {
     'S': 83,
     ';': 186,
     '⇧': 16, // Shift
-    '\'': 220,
+    'R Shift': 1001,
     '␣': 32, // Space
     'T': 84,
     '↹': 9, // Tab
@@ -147,7 +149,36 @@ var KEYCODES = {
     'X': 88,
     'Y': 89,
     'Z': 90,
-    '~': 171
+    '~': 171,
+    'Home': 36,
+    'End': 35,
+    'PgUp': 33,
+    'PgDn': 34,
+    'Ins': 45,
+    'Del': 46,
+    'PrtSc': 44,
+    'Pause': 19,
+    'ScrLk': 145,
+    'Vol -': 1004,
+    'Vol +': 1005,
+    'Mute': 1006,
+    'NumLk': 144,
+    'Num 0': 96,
+    'Num 1': 97,
+    'Num 2': 98,
+    'Num 3': 99,
+    'Num 4': 100,
+    'Num 5': 101,
+    'Num 6': 102,
+    'Num 7': 103,
+    'Num 8': 104,
+    'Num 9': 105,
+    'Num *': 106,
+    'Num +': 107,
+    'Num -': 109,
+    'Num .': 110,
+    'Num /': 111,
+    'Num ↵': 1000 // GuyStation code for keypad Enter. Browsers give both Enter keys keyCode 13.
 }
 // These buttons may not be in the same places on your controller
 // Their names are taken straight from Linux: https://github.com/torvalds/linux/blob/master/include/uapi/linux/input-event-codes.h
@@ -273,7 +304,7 @@ var KEYCODE_MAP = {
     82: "R",
     83: "S",
     84: "T",
-    85: "Y",
+    85: "U",
     86: "V",
     87: "W",
     88: "X",
@@ -294,6 +325,8 @@ var KEYCODE_MAP = {
     34: "Page Down", // page down
     35: "End", // end
     45: "Insert", // insert
+    44: "Print Screen",
+    144: "Num Lock",
     96: "KP 0", // numpad 0-9
     97: "KP 1",
     98: "KP 2",
@@ -304,6 +337,12 @@ var KEYCODE_MAP = {
     103: "KP 7",
     104: "KP 8",
     105: "KP 9",
+    106: "KP *",
+    107: "KP +",
+    109: "KP -",
+    110: "KP .",
+    111: "KP /",
+    1000: "KP Enter",
     112: "F1", // f 1-12
     113: "F2",
     114: "F3",
@@ -317,14 +356,14 @@ var KEYCODE_MAP = {
     122: "F11",
     123: "F12",
     16: "Shift L", // shift = left shift
-    // "shift_r": "Shift_R",
+    1001: "Shift R",
     17: "Control L", // control = left control
-    //"control_r": "Control_R",
+    1002: "Control R",
     20: "Caps Lock", // caps lock
     91: "Meta L", // meta (cmd/windows) = left meta
-    //"meta_r": "Meta_R",
+    92: "Meta R",
     18: "Alt L", // alt = left alt
-    //"alt_r": "Alt_R",
+    1003: "Alt R",
     46: "Delete" // delete
 };
 // Firefox uses non-standard keys
@@ -332,6 +371,22 @@ var FIREFOX_TO_STANDARD_KEYCODE_MAP = {
     59: 186, // ;
     61: 187, // =
     173: 189 // -
+};
+var PHYSICAL_KEYCODES = {
+    Numpad0: 96, Numpad1: 97, Numpad2: 98, Numpad3: 99, Numpad4: 100,
+    Numpad5: 101, Numpad6: 102, Numpad7: 103, Numpad8: 104, Numpad9: 105,
+    NumpadMultiply: 106, NumpadAdd: 107, NumpadSubtract: 109,
+    NumpadDecimal: 110, NumpadDivide: 111, NumpadEnter: 1000,
+    ShiftLeft: 16, ShiftRight: 1001, ControlLeft: 17, ControlRight: 1002,
+    AltLeft: 18, AltRight: 1003, MetaLeft: 91, MetaRight: 92, OSLeft: 91, OSRight: 92
+};
+var MODIFIER_BY_KEYCODE = {
+    16: "Shift", 17: "Control", 18: "Alt", 91: "Meta", 92: "Meta", 93: "Meta", 224: "Meta", 225: "Alt"
+};
+var SCREENCAST_VOLUME_KEYS = {
+    AudioVolumeDown: KEYCODES["Vol -"], VolumeDown: KEYCODES["Vol -"],
+    AudioVolumeUp: KEYCODES["Vol +"], VolumeUp: KEYCODES["Vol +"],
+    AudioVolumeMute: KEYCODES.Mute, VolumeMute: KEYCODES.Mute
 };
 // default mobile key mapping
 // 375 x 667 is what the buttons are set up with
@@ -369,6 +424,7 @@ var enableModalControls;
 var makingRequest = false;
 var bubbleScreenshotsSet;
 var focusInterval = null;
+var pendingDpadAxis = null;
 var closeModalCallback;
 var currentAddress;
 var browserAddressHeartbeat;
@@ -378,8 +434,9 @@ var sendString = "";
 var activePageId = null;
 var nonGameSystems = [];
 var nonSaveSystems = ["browser", "media","pc", "dos"];
-var menuDirection = null;
-var menuMoveSpeedMultiplier = 1;
+var keyboardMenuRepeat = {};
+var gamepadMenuRepeats = [];
+var gamepadPollTimeout;
 var currentSearch = "";
 var searchTimeout;
 var marqueeTimeoutTitle;
@@ -415,8 +472,8 @@ var didGetStream = false;
 var captureInterval = null;
 var motionDetectGameLaunched = false;
 var motionDetectGameStillCounter = 0;
-var removeTryAgainVideoTimeout = null;
 var screencastAutostarted = false;
+var pendingScreencastOpen = null;
 var watchTimeInterval = null;
 
 // at the root level keyed by controller number, then 
@@ -436,9 +493,9 @@ var escapeDown = null;
 var slDown = null;
 // Hold enter for 5 seconds to start streaming in fullscreen
 var enterDown = null;
-// Hold start for 5 seconds to start streaming in fullscreen
-var startDown = {};
-var startDownTimes = {};
+// Track the launch associated with a held controller button.
+var heldMenuLaunches = [];
+var menuLaunchTaps = new Map();
 var profileTaps = [];
 
 // These buttons need to be pressed again to trigger the action again
@@ -470,7 +527,6 @@ var buttonsUp = {
     }
 };
 var keysTime = {};
-var screencastAfterLaunch = false;
 // This is an object with keys for each gamepad, and each gamepad having keys for each button
 // which can be a number or a number+/- for an axis
 var gamepadButtonsDown = {};
@@ -791,6 +847,24 @@ function startTime() {
 }
 
 window.addEventListener('load', load );
+window.addEventListener("gamepadconnected", function() {
+    if( gamepadPollTimeout === undefined ) return;
+    // Browsers can expose a pad for the first time while its activation button is down.
+    clearTimeout(gamepadPollTimeout);
+    manageGamepadInput();
+});
+window.addEventListener("blur", function() {
+    pendingDpadAxis = null;
+    keyboardMenuRepeat = {};
+    gamepadMenuRepeats.length = 0;
+    menuLaunchTaps.clear();
+    heldMenuLaunches.length = 0;
+    if( enterDown !== null ) {
+        clearTimeout(enterDown);
+        enterDown = null;
+        buttonsUp.keyboard["13"] = true;
+    }
+});
 
 /**
  * Load.
@@ -845,7 +919,7 @@ function load() {
         endRequest();
         resetBubbleScreenshots();
         startTime();
-        setTimeout(manageGamepadInput, GAMEPAD_INTERVAL);
+        gamepadPollTimeout = setTimeout(manageGamepadInput, GAMEPAD_INTERVAL);
         addDog();
         document.body.onclick = closeMenu;
         document.querySelector("#functions").onclick = function(e) {
@@ -1050,8 +1124,10 @@ function closeMenu() {
 function enableControls() {
     document.onkeydown = function(event) {
         if( !disableMenuControls ) {
+            if( event.keyCode >= 37 && event.keyCode <= 40 &&
+                !shouldRepeatMenuMove(keyboardMenuRepeat, event.keyCode, performance.now()) ) return;
             var doubleTap = false;
-            if( buttonsUp.keyboard[event.keyCode] ) {
+            if( event.keyCode === 27 && buttonsUp.keyboard[event.keyCode] ) {
                 var nowDate = Date.now();
                 if( keysTime[event.keyCode] && (nowDate - keysTime[event.keyCode] <= DOUBLE_TAP_TIME) ) {
                     doubleTap = true;
@@ -1063,39 +1139,26 @@ function enableControls() {
                 // Left
                 case 37:
                     moveMenu(1);
-                    menuChangeDelay("left-keyboard");
                     break;
                 // Up
                 case 38:
                     moveSubMenu(-1);
-                    menuChangeDelay("up-keyboard");
                     break;
                 // Right
                 case 39:
                     moveMenu(-1);
-                    menuChangeDelay("right-keyboard");
                     break;
                 // Down
                 case 40:
                     moveSubMenu(1);
-                    menuChangeDelay("down-keyboard");
                     break;
                 // Enter
                 case 13:
                     if( buttonsUp.keyboard["13"] ) {
-                        document.querySelector("#launch-game").click();
-                    }
-                    buttonsUp.keyboard["13"] = false;
-
-                    if( !isServer ) {
-                        if( doubleTap ) {
-                            screencastAfterLaunch = true;
-                        }
-                        // enterDown and all the other "downs" are timeouts
-                        if( !enterDown ) {
-                            enterDown = setTimeout(function() {
-                                if( !document.querySelector("#remote-screencast-form") ) displayScreencast(true);
-                            }, SCREENCAST_TIME);
+                        var tap = activateMenuItem("keyboard", document.querySelector(".system.selected .game.selected"), true);
+                        buttonsUp.keyboard["13"] = false;
+                        if( tap ) {
+                            enterDown = setTimeout(function() { requestMenuScreencast(tap); }, SCREENCAST_TIME);
                         }
                     }
                     break;
@@ -1135,10 +1198,13 @@ function enableControls() {
                 // only go on enter
                 if( event.keyCode == 13 ) document.querySelector(".modal #go-button").click();
             }
-            else if( buttonsUp.keyboard[event.keyCode.toString()] || buttonsUp.keyboard[event.keyCode.toString()] === undefined ) {
-                sendRTCMessage( { "path": "/screencast/buttons", "body": { "down": true, "buttons": [event.keyCode], "counter": screencastCounter, "timestamp": Date.now() } } );
-                screencastCounter++;
-                buttonsUp.keyboard[event.keyCode.toString()] = false;
+            else {
+                var key = screencastKeyCode(event);
+                if( buttonsUp.keyboard[key] !== false ) {
+                    sendRTCMessage( { "path": "/screencast/buttons", "body": { "down": true, "buttons": [key], "counter": screencastCounter, "timestamp": Date.now() } } );
+                    screencastCounter++;
+                    buttonsUp.keyboard[key] = false;
+                }
             }
         }
         // Prevent Ctrl + S
@@ -1160,7 +1226,7 @@ function enableControls() {
                     fullscreenVideo( document.querySelector("#remote-screencast-form video") );
                 }
                 else {
-                    displayScreencast(true);
+                    displayPreferredScreencast();
                 }
             }
             if( event.key === "SoftLeft" && buttonsUp["SoftLeft"] ) {
@@ -1183,29 +1249,17 @@ function enableControls() {
         }
     }
     document.onkeyup = function(event) {
+        if( keyboardMenuRepeat.direction === event.keyCode ) keyboardMenuRepeat.direction = null;
+        if( event.keyCode === 13 && enterDown !== null ) {
+            clearTimeout(enterDown);
+            enterDown = null;
+            buttonsUp.keyboard["13"] = true;
+        }
         if( !disableMenuControls ) {
             switch (event.keyCode) {
-                // Left
-                case 37:
-                    if( menuDirection == "left-keyboard") menuDirection = null;
-                    break;
-                // Up
-                case 38:
-                    if( menuDirection == "up-keyboard") menuDirection = null;
-                    break;
-                // Right
-                case 39:
-                    if( menuDirection == "right-keyboard") menuDirection = null;
-                    break;
-                // Down
-                case 40:
-                    if( menuDirection == "down-keyboard") menuDirection = null;
-                    break;
                 // Enter
                 case 13:
                     buttonsUp.keyboard["13"] = true;
-                    clearTimeout(enterDown);
-                    enterDown = null;
                     break;
                 // Escape
                 case 27:
@@ -1226,10 +1280,15 @@ function enableControls() {
         // for the video
         if( enableModalControls && document.querySelector(".modal #remote-screencast-form video, .modal #browser-controls-form video, .black-background video") ) {
             // Allow enter for the browser address bar
-            if( !(document.querySelector(".modal #address-bar") && document.querySelector(".modal #address-bar") === document.activeElement && !navigating) && !buttonsUp.keyboard[event.keyCode.toString()] ) {
-                sendRTCMessage( { "path": "/screencast/buttons", "body": { "down": false, "buttons": [event.keyCode], "counter": screencastCounter, "timestamp": Date.now() } } );
-                screencastCounter++;
-                buttonsUp.keyboard[event.keyCode.toString()] = true;
+            if( !(document.querySelector(".modal #address-bar") && document.querySelector(".modal #address-bar") === document.activeElement && !navigating) ) {
+                var key = screencastKeyCode(event);
+                if( key === 44 && buttonsUp.keyboard[key] !== false ) {
+                    sendRTCMessage({ path: "/screencast/buttons", body: { down: true, buttons: [key], counter: screencastCounter++, timestamp: Date.now() } });
+                }
+                if( key === 44 || !buttonsUp.keyboard[key] ) {
+                    sendRTCMessage({ path: "/screencast/buttons", body: { down: false, buttons: [key], counter: screencastCounter++, timestamp: Date.now() } });
+                    buttonsUp.keyboard[key] = true;
+                }
             }
         }
         if( isKaiOs() ) {
@@ -1350,9 +1409,7 @@ function draw( startSystem ) {
         moveMenu(-mySpaces);
         return -mySpaces;
     };
-    var lastClickedElement = null;
     var clickToMoveSubmenu = function(element) {
-        lastClickedElement = element;
         // Add the onclick element
         var parentGamesList = element.closest(".games");
         if( parentGamesList.parentElement.classList.contains("selected") && !element.classList.contains("above") ) {
@@ -1366,33 +1423,21 @@ function draw( startSystem ) {
         return -1;
     }
     var clickToMoveOrLaunch = function(e) {
-        lastClickedElement = this;
         if( !disableMenuControls ) {
             var spacesMoved = clickToMove(this);
-            if( this.parentNode.getAttribute("data-system") != "media" ) {
-                if( !spacesMoved) launchGame( document.querySelector(".system.selected").getAttribute("data-system"), null, [] );
-            }
+            activateMenuItem("pointer", this, !spacesMoved, e.detail);
             e.stopPropagation();
-        }
-    }
-    var displayScreencastIfNotShown = function() {
-        if( !disableMenuControls && !this.classList.contains("above") && lastClickedElement == this && 
-            !isServer && !document.querySelector("#remote-screencast-form") ) {
-            lastClickedElement = null;
-            screencastAfterLaunch = true;
         }
     }
 
     systemsElementNew.appendChild( systemElements[startIndex] );
     systemsElementNew.querySelector("img").onclick = clickToMoveOrLaunch;
-    systemsElementNew.querySelector("img").ondblclick = displayScreencastIfNotShown;
 
     for( var i=1; i<expandCountRight+1; i++ ) {
         var nextIndex = getIndex( startIndex, systemElements, i );
         var nextElement = systemElements[nextIndex].cloneNode(true);
         nextElement.style.transform = "translateX( calc( -50% + "+(i*SPACING)+"px ) )translateY(-50%)";
         nextElement.querySelector("img").onclick = clickToMoveOrLaunch;
-        nextElement.querySelector("img").ondblclick = displayScreencastIfNotShown;
         systemsElementNew.appendChild(nextElement);
     }
     for( var i=1; i<expandCountLeft+1; i++ ) {
@@ -1400,7 +1445,6 @@ function draw( startSystem ) {
         var prevElement = systemElements[prevIndex].cloneNode(true);
         prevElement.style.transform = "translateX( calc( -50% - "+(i*SPACING)+"px ) )translateY(-50%)";
         prevElement.querySelector("img").onclick = clickToMoveOrLaunch;
-        prevElement.querySelector("img").ondblclick = displayScreencastIfNotShown;
         systemsElementNew.appendChild(prevElement);
     }
 
@@ -1409,11 +1453,12 @@ function draw( startSystem ) {
         element.onclick = function(e) {
             if( !disableMenuControls && !this.classList.contains("above") ) {
                 var spacesMoved = clickToMoveSubmenu(element); 
-                if(!spacesMoved) document.querySelector("#launch-game").click();
+                if( element.closest(".system").classList.contains("selected") ) {
+                    activateMenuItem("pointer", element, !spacesMoved, e.detail);
+                }
                 e.stopPropagation();
             }
         }
-        element.ondblclick = displayScreencastIfNotShown;
     } );
 
     // Add the selected class
@@ -1440,7 +1485,7 @@ function draw( startSystem ) {
         var scForm = document.querySelector(".modal #remote-screencast-form");
         var playing = document.querySelector(".system.playing, .game.playing");
         if( scForm && !playing ) closeModal();
-        //else if( allowStart && !scForm && playing ) displayScreencast(true);
+        //else if( allowStart && !scForm && playing ) displayPreferredScreencast();
     }
 }
 
@@ -1964,7 +2009,7 @@ function toggleButtons() {
 
     var screencastButton = document.getElementById("screencast");
     if( !isServer ) {
-        screencastButton.onclick = function(e) { e.stopPropagation(); if( !document.querySelector("#remote-screencast-form") ) displayScreencast(true); };
+        screencastButton.onclick = function(e) { e.stopPropagation(); if( !document.querySelector("#remote-screencast-form") ) displayPreferredScreencast(); };
         screencastButton.classList.remove("inactive");
     }
     else {
@@ -3360,6 +3405,7 @@ function displayBrowserControls() {
     var video = createInteractiveScreencast();
     
     makeRequest( "GET", "/screencast/connect", { id: socket.id, numControllers: 0 }, function() {
+        if( !form.closest(".modal") ) return;
         // start letting the server know we exist after it is now looking for us i.e. won't accept another connection
         // (serverSocketId is set)
         resetCancelStreamingInterval = setInterval( function() {
@@ -3475,6 +3521,7 @@ function displayBrowserControls() {
 function displayJoypadConfig() {
     var form = document.createElement("div");
     form.setAttribute("id", "joypad-config-form");
+    form.addEventListener("focusout", function() { pendingDpadAxis = null; });
     form.appendChild( createFormTitle("Joypad Configuration") );
     form.appendChild( createWarning("Click a field, then press a button on the controller.") );
 
@@ -3488,12 +3535,15 @@ function displayJoypadConfig() {
         label.setAttribute("data-ez-button", i);
         var input = label.querySelector("input");
 
-        input.onkeydown = (function(index) { 
+        input.onkeydown = input.onkeyup = (function(index) {
             return function(e) {
-                appendEzInput( this, e.which, "key" );
+                var key = controllerKeyCode(e);
+                // Some browsers only deliver Print Screen on release.
+                var captureEvent = key === 44 ? "keyup" : "keydown";
+                if( e.type !== captureEvent ) return;
+                appendEzBinding(this, "key(" + key + ")");
                 e.preventDefault();
                 e.stopPropagation();
-                updateEzControlSimpleView( this );
                 focusNextInput( document.querySelector("#ez-input-" + (index+1)) );
             } 
         })(i);
@@ -3564,9 +3614,7 @@ function displayJoypadConfig() {
                 }
                 else {
                     var controlsObj = {};
-                    var valueKeys = Object.keys(values);
-                    for( var i=0; i<valueKeys.length; i++ ) {
-                        var key = valueKeys[i];
+                    for( var key of Object.keys(values) ) {
                         for( var j=0; j<values[key].length; j++ ) {
                             var value = values[key][j];
                             if( value && (value.type === "axis" || value.type === "button") ) {
@@ -3590,7 +3638,7 @@ function displayJoypadConfig() {
         // figure out if we are using the nunchuk
         var nunchukSelectMenu = nunchukSelect.querySelector("select");
         var nunchuk = nunchukSelectMenu.selectedIndex > 0 ? true : false;
-        var noExtension = nunchukSelect.selectedIndex > 1 ? true : false;
+        var noExtension = nunchukSelectMenu.selectedIndex > 1;
 
         var sendObject = { "systems": systems, "values": values, "controller": controller, "nunchuk": nunchuk, "noExtension": noExtension };
         makeRequest("POST", "/controls", sendObject, function() {
@@ -3781,7 +3829,7 @@ function autoloadEzProfiles( callback ) {
             });
         }
         else if( callback ) callback();
-    } );
+    }, callback);
 }
 
 /**
@@ -3858,7 +3906,7 @@ function handleProfileTap(controller, reverse, now) {
 }
 
 /**
- * Toggle Autoload profile for player 1.
+ * Cycle the autoload profile for the players selected in EZ Config.
  * This will select the next profile or delete the profile if at the end of the list.
  */
 function toggleAutoloadProfile( reverse ) {
@@ -3867,19 +3915,18 @@ function toggleAutoloadProfile( reverse ) {
         if( !currentProfiles ) currentProfiles = {};
 
         var profileKeys = Object.keys(profilesDict);
-        var currentProfileIndex = reverse ? profileKeys.length : -1; 
-        if( currentProfiles[0] ) {
-            currentProfileIndex = profileKeys.indexOf(currentProfiles[0].name);
-        }
-        currentProfileIndex += (reverse ? -1 : 1);
-        if( !reverse && currentProfileIndex >= profileKeys.length ) {
-            currentProfileIndex = -1;
-        }
-
-        var profileIndexes = [0];
-        if( window.localStorage.guystationAutoloadEzProfilesPrevious && Object.keys(window.localStorage.guystationAutoloadEzProfilesPrevious).length ) {
+        var profileIndexes = Object.keys(currentProfiles);
+        if( !profileIndexes.length && window.localStorage.guystationAutoloadEzProfilesPrevious ) {
             profileIndexes = Object.keys(JSON.parse(window.localStorage.guystationAutoloadEzProfilesPrevious));
         }
+        if( !profileIndexes.length ) profileIndexes = ["0"];
+
+        var selected = currentProfiles[profileIndexes[0]];
+        var currentProfileIndex = selected ? profileKeys.indexOf(selected.name) : -1;
+        if( reverse && currentProfileIndex === -1 ) currentProfileIndex = profileKeys.length;
+        currentProfileIndex += reverse ? -1 : 1;
+        if( currentProfileIndex >= profileKeys.length ) currentProfileIndex = -1;
+
         // Just for display
         var profileIndexesPlusOne = [];
         for( var i=0; i<profileIndexes.length; i++ ) {
@@ -3895,7 +3942,7 @@ function toggleAutoloadProfile( reverse ) {
         }
         else {
             for( var i=0; i<profileIndexes.length; i++ ) {
-                delete currentProfiles[i];
+                delete currentProfiles[profileIndexes[i]];
             }
             createToast( "Removed profile autoload for player" + setEnding );
         }
@@ -3971,7 +4018,7 @@ function updateEzControlSimpleView( inputElement ) {
                 pushVal += KEYCODE_MAP[key] ? KEYCODE_MAP[key] : key;
             }
             else {
-                pushVal += key;
+                pushVal += match[2]; // Keep the sign of an axis binding.
             }
             simpleText.push(pushVal);
         }
@@ -3987,71 +4034,48 @@ function isFirefox() {
     return navigator.userAgent.toLowerCase().indexOf("firefox") != -1;
 }
 
-/**
- * Append a value to an EZ Input element
- * @param {HTMLElement} inputElement - The input element.
- * @param {string} value - The value to add.
- * @param {string} type - The type of element.
- * @param {string} [controller] - Info about the controller used to set the button.
- */
-function appendEzInput(inputElement, value, type, controller) {
-    if( type != "key" &&
-        EZ_EMULATOR_CONFIG_BUTTONS[parseInt(inputElement.getAttribute("id").match(/-(\d+)/)[1])] == "Screenshot" ) {
-        return; // only set keys for screenshot
+// Keep the physical key when the browser gives both sides or the keypad the same legacy code.
+function controllerKeyCode(event) {
+    if( event.code === "PrintScreen" || event.key === "PrintScreen" ) return 44;
+    if( PHYSICAL_KEYCODES[event.code] ) return PHYSICAL_KEYCODES[event.code];
+    var key = event.keyCode || event.which;
+    if( event.location === 3 && key === 13 ) return 1000;
+    if( (event.location === 1 || event.location === 2) && MODIFIER_BY_KEYCODE[key] ) {
+        return PHYSICAL_KEYCODES[MODIFIER_BY_KEYCODE[key] + (event.location === 2 ? "Right" : "Left")];
     }
+    return FIREFOX_TO_STANDARD_KEYCODE_MAP[key] && isFirefox() ? FIREFOX_TO_STANDARD_KEYCODE_MAP[key] : key;
+}
 
-    // standardize keycode inputs
-    if( type == "key" && isFirefox() && FIREFOX_TO_STANDARD_KEYCODE_MAP[value] ) {
-        value = FIREFOX_TO_STANDARD_KEYCODE_MAP[value];
-    }
-
-    var newValue = "";
-    newValue += type + "(" + value + ")";
-
-    // append the real value that we will use
-    if( controller ) {
-        var match = controller.match( /Vendor:\s([^\s]+)\sProduct:\s([^\)]+)/ );
-        // -vendor-product
-        if( match ) {
-            newValue = demapController( newValue, match[1], match[2] );
-        }
-    }
-
-    // no repeats
-    if( !inputElement.value.includes(newValue) ) {
-        if(inputElement.value) inputElement.value += ",";
-
-        inputElement.value += newValue;
-    }
+function screencastKeyCode(event) {
+    var volumeKey = SCREENCAST_VOLUME_KEYS[event.key] || SCREENCAST_VOLUME_KEYS[event.code];
+    if( !volumeKey ) return controllerKeyCode(event);
+    event.preventDefault();
+    return volumeKey;
 }
 
 /**
- * Demap controller to get the proper inputs.
- * Chrome attempts to map some controllers to a standardized mapping. This breaks EZ input, as the button and axis
- * numbers are off from their real numbers which is what the emulators expect. This function will get their true values.
- * @param {string} buttonOrAxis - The button or axis in a form such as "button(2)" or "axis(3-)".
- * @param {string} vendor - The 4 character vendor hex code.
- * @param {string} product - The 4 character product hex code.
- * @returns {string} The controller string to be used in the form <buttonOrAxis>-<vendor>-<product>
+ * Add the binding to the profile field and update its readable label.
  */
-function demapController( buttonOrAxis, vendor, product ) {
-    var chromeButtonOrAxis = buttonOrAxis;
-    if( demapperTypes && demapperControllers ) { // external script
-        var type = demapperControllers[vendor + "-" + product];
-        // we have a custom mapper
-        if( type ) {
-            var buttonMap = demapperTypes[type];
-            // we should have a button map but do a sanity check here
-            if( buttonMap ) {
-                // we should have a map for this specific button - this is important as not all mappings map every button
-                // some just forward what's already there - we need to leave those
-                if( buttonMap[buttonOrAxis] ) {
-                    buttonOrAxis = buttonMap[buttonOrAxis];
-                }
-            }
-        }
+function appendEzBinding(inputElement, binding) {
+    pendingDpadAxis = null;
+    if( !inputElement.value.split(",").includes(binding) ) {
+        if(inputElement.value) inputElement.value += ",";
+        inputElement.value += binding;
     }
-    return buttonOrAxis + "-" + vendor + "-" + product + "-" + chromeButtonOrAxis;
+    updateEzControlSimpleView(inputElement);
+}
+
+/**
+ * Keep the native emulator binding and the browser input together in the saved profile.
+ */
+function ezGamepadBinding(key, pad) {
+    var type = /^\d+$/.test(key) ? "button" : "axis";
+    var binding = type + "(" + key + ")";
+    var device = /Vendor:\s*(\w+)\s+Product:\s*(\w+)/i.exec(pad.id);
+    if( !device ) return binding;
+    var id = device[1].toLowerCase() + "-" + device[2].toLowerCase();
+    var mapping = pad.mapping === "standard" && demapperTypes[demapperControllers[id]];
+    return (mapping && mapping[binding] || binding) + "-" + id + "-" + binding;
 }
 
 /**
@@ -4084,17 +4108,19 @@ function remapController( buttonOrAxis, vendor, product ) {
 /**
  * Load all EZ Profiles.
  * @param {function} callback - The callback to run once the profiles are fetched.
+ * @param {function} [onFailure] - Continue a launch using the current controls if profiles are unavailable.
  */
-function loadEzProfiles( callback ) {
+function loadEzProfiles( callback, onFailure ) {
     makeRequest( "GET", "/profiles", {}, function(responseText) {
         try {
             profilesDict = JSON.parse(responseText).profiles;
-            callback();
         }
         catch(err) {
-            // silent fail
+            if( onFailure ) onFailure();
+            return;
         }
-    } );
+        callback();
+    }, onFailure);
 }
 
 /**
@@ -4122,7 +4148,7 @@ function loadEzProfile() {
         if( profile ) {
             for( var i=0; i<EZ_EMULATOR_CONFIG_BUTTONS.length; i++ ) {
                 var curInput = document.querySelector("#ez-input-" + i);
-                curInput.value = profile[EZ_EMULATOR_CONFIG_BUTTONS[i]];
+                curInput.value = profile[EZ_EMULATOR_CONFIG_BUTTONS[i]] || "";
                 updateEzControlSimpleView( curInput );
             }
             var inputElement = document.querySelector("#joypad-config-form #ez-profile-input");
@@ -4151,9 +4177,9 @@ function saveEzProfile() {
         var nunchukSelectMenu = document.querySelector("#nunchuk-select-menu");
         profile.nunchuk = nunchukSelectMenu.selectedIndex > 0 ? true : false;
         profile.noExtension = nunchukSelectMenu.selectedIndex > 1 ? true : false;
-        profilesDict[name] = profile;
-        updateEzProfileList();
         makeRequest( "POST", "/profile", { "name": name, "profile": profile }, function() {
+            profilesDict[name] = profile;
+            updateEzProfileList();
             createToast( "Profile saved" );
         }, function() {
             createToast( "Could not save profile" );
@@ -4170,9 +4196,9 @@ function deleteEzProfile() {
     if( name ) {
         var profile = profilesDict[name];
         if( profile ) {
-            delete profilesDict[name];
-            updateEzProfileList();
             makeRequest( "DELETE", "/profile", { "name": name }, function() {
+                delete profilesDict[name];
+                updateEzProfileList();
                 createToast( "Profile deleted" );
             }, function() {
                 createToast( "Could not delete profile" );
@@ -4181,19 +4207,51 @@ function deleteEzProfile() {
     }
 }
 
+function usesDesktopScreencastView() {
+    return !isKaiOs() && !isTouch();
+}
+
+async function displayPreferredScreencast(callback, onConnectFailure) {
+    if( isServer ) return;
+    if( !socket || !socket.connected ) {
+        createToast("Waiting for a connection to GuyStation", "failure");
+        if( onConnectFailure ) onConnectFailure();
+        return;
+    }
+    if( !document.querySelector(".modal #remote-screencast-form") ) {
+        if( !pendingScreencastOpen ) {
+            var fit = usesDesktopScreencastView() && window.localStorage.guystationScreencastView === "fit";
+            var disconnected;
+            pendingScreencastOpen = new Promise(function(resolve) {
+                disconnected = () => resolve(false);
+                socket.once("disconnect", disconnected);
+                displayScreencast(!fit, fit, () => resolve(true), disconnected);
+            }).catch(errorHandler).then(function(opened) {
+                socket.off("disconnect", disconnected);
+                pendingScreencastOpen = null;
+                return opened;
+            });
+        }
+        if( !await pendingScreencastOpen ) {
+            if( onConnectFailure ) onConnectFailure();
+            return;
+        }
+    }
+    if( callback ) callback();
+}
+
 /**
  * Display the screencast.
  * @param {boolean} fullscreen - True if we should open the screencast in fullscreen by default.
  * @param {boolean} fitscreen - True if we should open the screencast in fit screen by default.
- * @param {boolean} callback - A callback to run after the screencast is displayed.
+ * @param {Function} [callback] - Runs after the screencast is displayed.
+ * @param {Function} [onConnectFailure] - Runs if the host declines the connection.
  */
-function displayScreencast( fullscreen, fitscreen, callback ) {
+function displayScreencast( fullscreen, fitscreen, callback, onConnectFailure ) {
     if( isServer ) {
         return;
     }
 
-    didGetStream = false;
- 
     var form = document.createElement("div");
     form.appendChild( createFormTitle("Screencast") );
     
@@ -4319,9 +4377,11 @@ function displayScreencast( fullscreen, fitscreen, callback ) {
     form.appendChild(buttonBreak.cloneNode());
 
     var fullscreenButton = createButton("<i class='fas fa-expand'></i>", function() { 
-        window.localStorage.guystationFsNative = false;
+        if( isTouch() ) window.localStorage.guystationFsNative = false;
         fullscreenVideo(video) 
     });
+    fullscreenButton.title = "Fullscreen";
+    fullscreenButton.setAttribute("aria-label", fullscreenButton.title);
     fullscreenButton.classList.add("screen-button");
     form.appendChild(fullscreenButton);
     if( isTouch() ) {
@@ -4329,10 +4389,15 @@ function displayScreencast( fullscreen, fitscreen, callback ) {
             window.localStorage.guystationFsNative = true;
             fullscreenVideo(video) 
         });
+        fullscreenNButton.title = "Browser fullscreen";
+        fullscreenNButton.setAttribute("aria-label", fullscreenNButton.title);
         fullscreenNButton.classList.add("screen-button");
         form.appendChild(fullscreenNButton);
     }
     var fitScreenButton = createButton("<i class='fas fa-desktop'></i>", fitscreenVideo);
+    fitScreenButton.id = "screencast-size-change";
+    fitScreenButton.title = "Fit to window";
+    fitScreenButton.setAttribute("aria-label", fitScreenButton.title);
     fitScreenButton.classList.add("screen-button");
     form.appendChild(fitScreenButton);
     var pipButton = createButton("<i class='fas fa-clone'></i>", function() { video.querySelector("video").requestPictureInPicture(); } );
@@ -4342,7 +4407,6 @@ function displayScreencast( fullscreen, fitscreen, callback ) {
     var savedCount = parseInt(localStorage.guystationConnectController);
     var autoControllers = !Number.isInteger(savedCount);
     var connectController = autoControllers ? defaultVirtualControllerCount() : savedCount;
-    var viewerId = socket.id;
     var updatingControllers = false;
 
     function connectedControllers(responseText, requested) {
@@ -4351,8 +4415,27 @@ function displayScreencast( fullscreen, fitscreen, callback ) {
         if( currentConnectedVirtualControllers < requested ) createToast("The host could not connect all requested gamepads", "failure");
     }
 
-    autoloadEzProfiles( function() {
+    var openingViewerId = socket.id;
+    var previousModal = document.querySelector(".modal");
+    function canOpenViewer() {
+        return !makingRequest && document.querySelector(".modal") === previousModal;
+    }
+    function connectViewer(reconnecting) {
+        var viewerId = socket.id;
+        if( !socket.connected || (!reconnecting && viewerId !== openingViewerId) ) return;
+        if( reconnecting && !form.closest(".modal") ) return;
+        if( !reconnecting && !canOpenViewer() ) {
+            if( onConnectFailure ) onConnectFailure();
+            return;
+        }
+        didGetStream = false;
         makeRequest( "GET", "/screencast/connect", { id: viewerId, numControllers: connectController }, function(responseText) {
+            if( viewerId !== socket.id || (reconnecting && !form.closest(".modal")) ) return;
+            if( !reconnecting && !canOpenViewer() ) {
+                // The host has reserved this viewer while a newer menu action took focus.
+                makeRequest("GET", "/screencast/stop", { id: viewerId, omitSystems: true }, onConnectFailure, onConnectFailure);
+                return;
+            }
             connectedControllers(responseText, connectController);
             autoExpandScreencastPads = autoControllers && !isTouch();
             // start letting the server know we exist after it is now looking for us i.e. won't accept another connection
@@ -4397,13 +4480,26 @@ function displayScreencast( fullscreen, fitscreen, callback ) {
                 } );
             }, RTMP_STATUS_INTERVAL );
 
-            launchModal( form, function() { stopConnectionToPeer(false, "server"); } );
+            if( !reconnecting ) launchModal( form, function() { stopConnectionToPeer(false, "server"); } );
             connectToSignalServer(false, video.querySelector("video"));
-            if( fullscreen ) fullscreenVideo( video );
-            else if(fitscreen) fitscreenVideo();
-            if( callback ) callback();
-        }, function(responseText) { standardFailure(responseText, true) } );
-    } );
+            if( !reconnecting ) {
+                if( fullscreen ) fullscreenVideo( video );
+                else if(fitscreen) fitscreenVideo();
+                if( callback ) callback();
+            }
+        }, function(responseText) {
+            if( viewerId !== socket.id ) return;
+            if( reconnecting ) {
+                if( !form.closest(".modal") ) return;
+                closeModalCallback = null;
+                closeModal(true);
+            }
+            if( reconnecting || canOpenViewer() ) standardFailure(responseText, true);
+            if( !reconnecting && onConnectFailure ) onConnectFailure();
+        } );
+    }
+    form.reconnect = function() { connectViewer(true); };
+    autoloadEzProfiles(function() { connectViewer(false); });
 }
 
 /**
@@ -4451,29 +4547,16 @@ function forceRedraw( element ) {
  * Fitscreen the modal element during a screencast.
  */
 function fitscreenVideo() {
-    var modal = document.querySelector(".modal");
-    if( modal && document.querySelector("#remote-screencast-form") ) {
-        var button = document.querySelector("#remote-screencast-form button:nth-last-child(2)");
-        var video = modal.querySelector("video");
-        if( !modal.classList.contains("fit-screen") ) {
-            var width = window.innerWidth;
-            var height = window.innerHeight;
-            var widthRatio = width/video.scrollWidth;
-            var heightRatio = height/video.scrollHeight;
-            var ratio = Math.min(widthRatio, heightRatio);
-            var newWidth = video.clientWidth * ratio;
-            var newHeight = video.clientHeight * ratio;
-            video.setAttribute("style","width:" + newWidth + "px;height:" + newHeight + "px;");
-            button.setAttribute("id", "screencast-size-change");
-            button.innerText = "X";
-            modal.classList.add("fit-screen");
-        }
-        else {
-            video.removeAttribute("style");
-            button.innerHTML = "<i class='fas fa-desktop'></i>";
-            modal.classList.remove("fit-screen");
-        }
-    }
+    var button = document.querySelector(".modal #screencast-size-change");
+    if( !button ) return;
+    var modal = button.closest(".modal");
+    var fit = modal.classList.toggle("fit-screen");
+    var desktopFit = fit && usesDesktopScreencastView();
+    modal.classList.toggle("dim-menu", desktopFit);
+    if( desktopFit ) window.localStorage.guystationScreencastView = "fit";
+    button.innerHTML = fit ? "X" : "<i class='fas fa-desktop'></i>";
+    button.title = fit ? "Exit fit to window" : "Fit to window";
+    button.setAttribute("aria-label", button.title);
 }
 
 /**
@@ -4493,16 +4576,11 @@ function fullscreenRemoteMedia() {
  * @param {HTMLElement} element - The video element to fullscreen.
  */
 function fullscreenVideo( element ) {
+    if( !element || element.closest(".black-background") ) return;
     let forceNative = Array.from(getClientGamepads()).some(pad => pad && pad.connected !== false) || (window.localStorage.guystationFsNative && window.localStorage.guystationFsNative !== "false");
     if( isTouch() && !forceNative ) {
-        // this should be for iOS safari
-        //element.webkitEnterFullScreen();
-        if( element.querySelector("video").hasAttribute("style") ) {
-            try {
-                document.querySelector(".modal button:last-child").click();
-            }
-            catch(err) {}    
-        }
+        if( element.closest(".modal.fit-screen") ) fitscreenVideo();
+        var modal = element.closest(".modal");
         var oldParent = element.parentNode;
         var nextSibling = element.nextSibling;
         var blackBackground = document.createElement("div");
@@ -4510,10 +4588,24 @@ function fullscreenVideo( element ) {
         document.body.appendChild(blackBackground);
         blackBackground.appendChild( element );
 
-        resizePseudoFullscreen();
-
-        window.addEventListener("resize", resizePseudoFullscreen);
-        window.addEventListener("orientationchange", resizePseudoFullscreen);
+        var layoutSize = window.innerWidth + "x" + window.innerHeight;
+        function releaseTouchControls() {
+            blackBackground.querySelectorAll(".key-button").forEach(button => button.releaseTouches());
+        }
+        function resizeTouchControls() {
+            var size = window.innerWidth + "x" + window.innerHeight;
+            if( size === layoutSize || !blackBackground.querySelector("#edit-button .fa-edit") ) return;
+            releaseTouchControls();
+            blackBackground.querySelectorAll(".key-button").forEach(button => button.remove());
+            loadKeyConfiguration();
+            layoutSize = size;
+        }
+        function visibilityChanged() {
+            if( document.hidden ) releaseTouchControls();
+        }
+        window.addEventListener("resize", resizeTouchControls);
+        window.addEventListener("blur", releaseTouchControls);
+        document.addEventListener("visibilitychange", visibilityChanged);
 
         blackBackground.onclick = function(e) {
 
@@ -4532,17 +4624,17 @@ function fullscreenVideo( element ) {
         blackBackground.ontouchstart = function(e) {
             if(e.target == this && !document.querySelector(".black-background #edit-button .fa-check") ) e.preventDefault();
         }
-        var exitButton = createButton( "X", function() { 
-            if( nextSibling ) {
-                oldParent.insertBefore(element, nextSibling);
-            }
-            else {
-                oldParent.appendChild(element);
-            }
-            blackBackground.parentNode.removeChild(blackBackground);
-            window.removeEventListener("resize", resizePseudoFullscreen);
-            window.removeEventListener("orientationchange", resizePseudoFullscreen);
-        } );
+        function exitTouchFullscreen() {
+            releaseTouchControls();
+            oldParent.insertBefore(element, nextSibling);
+            blackBackground.remove();
+            window.removeEventListener("resize", resizeTouchControls);
+            window.removeEventListener("blur", releaseTouchControls);
+            document.removeEventListener("visibilitychange", visibilityChanged);
+            if( modal ) delete modal.exitTouchFullscreen;
+        }
+        if( modal ) modal.exitTouchFullscreen = exitTouchFullscreen;
+        var exitButton = createButton("X", exitTouchFullscreen);
         exitButton.setAttribute("id", "exit-button");
         blackBackground.appendChild(exitButton);
         
@@ -4574,6 +4666,7 @@ function fullscreenVideo( element ) {
         var editButton = createButton( '<i class="fas fa-edit"></i>', function(e) {
             var icon = this.querySelector("i");
             if( actionButton.classList.contains("hidden") ) {
+                releaseTouchControls();
                 // show the select menus if starting out on keyboard
                 if( document.querySelector(".black-background #action-button .fa-keyboard") ) {
                     document.querySelectorAll(".black-background .key-button .key-display").forEach( function(el) { el.classList.add("hidden"); } );
@@ -4589,7 +4682,8 @@ function fullscreenVideo( element ) {
                 actionButton.classList.add("hidden");
                 icon.classList.remove("fa-check");
                 icon.classList.add("fa-edit");
-                saveKeyConfiguration();
+                saveKeyConfiguration(layoutSize);
+                resizeTouchControls();
             }
             e.stopPropagation();
             e.preventDefault();
@@ -4603,10 +4697,12 @@ function fullscreenVideo( element ) {
         loadKeyConfiguration();
     }
     else {
+        // If user activation expired during connection, keep the preview and its controls available.
         try {
-            tryNativeFullscreen( element );
+            var request = tryNativeFullscreen(element);
+            if( request && request.catch ) request.catch(function() {});
         }
-        catch(err) {}
+        catch(err) { /* Older browsers may reject fullscreen synchronously. */ }
     }
 }
 
@@ -4615,10 +4711,11 @@ function fullscreenVideo( element ) {
 * @param {HTMLElement} element - The element to try to fullscreen.
 */
 function tryNativeFullscreen( element ) {
-    if( element.requestFullscreen ) element.requestFullscreen();
-    else if( element.webkitRequestFullscreen ) element.webkitRequestFullscreen();
-    else if( element.webkitEnterFullScreen ) element.webkitEnterFullScreen();
-    else if( element.querySelector("video") ) tryNativeFullscreen( element.querySelector("video"), true );
+    if( element.requestFullscreen ) return element.requestFullscreen();
+    if( element.webkitRequestFullscreen ) return element.webkitRequestFullscreen();
+    if( element.webkitEnterFullscreen ) return element.webkitEnterFullscreen();
+    if( element.webkitEnterFullScreen ) return element.webkitEnterFullScreen();
+    if( element.querySelector("video") ) return tryNativeFullscreen(element.querySelector("video"));
 }
 
 /**
@@ -4626,6 +4723,7 @@ function tryNativeFullscreen( element ) {
  * @param {HTMLElement} keyDisplay - The element containing the text of the key.
  */
 function determineAnalog(keyDisplay) {
+    keyDisplay.classList.toggle("long-key", keyDisplay.innerText.length >= 4);
     var stick = keyDisplay.querySelector(".analog-stick");
     // hijack the key display for an analog stick
     if( keyDisplay.innerText.match(/\u{1f579}/u) ) {
@@ -4752,7 +4850,7 @@ function createKeyButton( selected, x, y ) {
             lastJoystickValues = [xValueForServer, yValueForServer];
 
             // The right axis are 3 & 4 -- just like when we use AXISCODES to forward the fake controller
-            var axisAdder = selected.includes("L") ? 0 : 3;
+            var axisAdder = keyDisplay.innerText.includes("L") ? 0 : 3;
             sendRTCMessage( {"path": "/screencast/gamepad", "body": { "event": { "type": 0x03, "code": 0x00 + axisAdder, "value": xValueForServer }, "id": socket.id, "controllerNum": 0, "counter": screencastCounter, "timestamp": Date.now() } } );
             screencastCounter++;
             sendRTCMessage( {"path": "/screencast/gamepad", "body": { "event": { "type": 0x03, "code": 0x01 + axisAdder, "value": yValueForServer }, "id": socket.id, "controllerNum": 0, "counter": screencastCounter, "timestamp": Date.now() } } );
@@ -4805,15 +4903,21 @@ function createKeyButton( selected, x, y ) {
         }
         e.preventDefault(); // Keep iOS from scrolling the controls away from their touch targets.
     };
+    function releaseJoystick() {
+        window.removeEventListener("touchmove", moveJoystick);
+        curTouchIdentifier = null;
+        moveJoystick();
+    }
+    keyButton.releaseTouches = function() {
+        window.removeEventListener("touchmove", dragKey);
+        for( var id of touchTargets.keys() ) setTouchTarget(id, null);
+        if( curTouchIdentifier != null ) releaseJoystick();
+    };
     keyButton.ontouchend = keyButton.ontouchcancel = function(e) {
         window.removeEventListener("touchmove", dragKey);
         for( var touch of e.changedTouches ) {
             setTouchTarget(touch.identifier, null);
-            if( touch.identifier === curTouchIdentifier ) {
-                window.removeEventListener("touchmove", moveJoystick);
-                curTouchIdentifier = null;
-                moveJoystick();
-            }
+            if( touch.identifier === curTouchIdentifier ) releaseJoystick();
         }
     };
 
@@ -4842,7 +4946,7 @@ function handleKeyButton(keyButton, down) {
 /**
  * Save the current mobile key configuration to localstorage.
  */
-function saveKeyConfiguration() {
+function saveKeyConfiguration(resolution) {
     
     var keyMappings = window.localStorage.guystationMobileKeyMappings;
     if( !keyMappings ) {
@@ -4851,8 +4955,6 @@ function saveKeyConfiguration() {
     else {
         keyMappings = JSON.parse(keyMappings);
     }
-
-    var resolution = window.innerWidth.toString() + "x" + window.innerHeight.toString();
 
     var keys = [];
     var keyButtons = document.querySelectorAll(".black-background .key-button");
@@ -4884,8 +4986,8 @@ function loadKeyConfiguration() {
     var keyMappings = JSON.parse( window.localStorage.guystationMobileKeyMappings );
 
     if( !keyMappings[resolution] ) {
-        var curWidth = window.innerWidth.toString();
-        var curHeight = window.innerHeight.toString();
+        var curWidth = window.innerWidth;
+        var curHeight = window.innerHeight;
         // try to detect landscape mode.
         var mappingToUse = DEFAULT_KEY_MAPPING_PORTRAIT;
         var trueWidth = TRUE_DEFAULT_KEY_MAPPING_WIDTH;
@@ -4898,14 +5000,11 @@ function loadKeyConfiguration() {
 
         var widthMultiplier = curWidth/trueWidth;
         var heightMultiplier = curHeight/trueHeight;
-        var buttonKeys = Object.keys(mappingToUse);
-        for( var i=0; i<buttonKeys.length; i++ ) {
-            var curButtonObj = mappingToUse[buttonKeys[i]];
-            curButtonObj.x = Math.round(curButtonObj.x * widthMultiplier);
-            curButtonObj.y = Math.round(curButtonObj.y * heightMultiplier);
-        }
-
-        keyMappings[resolution] = mappingToUse;
+        keyMappings[resolution] = mappingToUse.map(button => ({
+            key: button.key,
+            x: Math.round(button.x * widthMultiplier),
+            y: Math.round(button.y * heightMultiplier)
+        }));
         window.localStorage.guystationMobileKeyMappings = JSON.stringify(keyMappings);
     }
 
@@ -4918,54 +5017,11 @@ function loadKeyConfiguration() {
 }
 
 /**
- * Resize the pseudo-fullscreen element created for iOS.
- */
-function resizePseudoFullscreen() {
-
-    var element = document.querySelector(".black-background video");
-    if( element ) {
-
-        var elWidth = element.clientWidth;
-        var elHeight = element.clientHeight;
-        var elRatio = elWidth/elHeight;
-
-        var windowWidth = window.innerWidth;
-        var windowHeight = window.innerHeight;
-
-        element.classList.remove("width-max");
-        element.classList.remove("height-max");
-        if( windowWidth / elRatio > windowHeight ) {
-            element.classList.add("height-max");
-        }
-        else {
-            element.classList.add("width-max");
-        }
-
-        // if we aren't editing, load a new configuration.
-        if( document.querySelector(".black-background #edit-button .fa-edit") ) {
-            // remove the current buttons
-            document.querySelectorAll(".black-background .key-button").forEach( function(el) {
-                el.parentNode.removeChild(el);
-            });
-            loadKeyConfiguration();
-        }
-
-    }
-}
-
-/**
  * Create an interactive screencast.
  * @returns {HTMLElement} A video element that can be interacted with.
  */
 function createInteractiveScreencast() {
-    var video = document.querySelector(".try-again-video");
-    if( video ) {
-        clearTimeout(removeTryAgainVideoTimeout);
-        video.classList.remove("try-again-video")
-    }
-    else {
-        video = document.createElement("video");
-    }
+    var video = document.createElement("video");
     video.setAttribute("autoplay", "true");
     video.setAttribute("playsinline", "true");
 
@@ -4982,9 +5038,17 @@ function createInteractiveScreencast() {
     wrapper.classList.add("screencast-wrapper");
     wrapper.appendChild(video);
     wrapper.appendChild(audio);
-    wrapper.addEventListener("fullscreenchange", function() {
+    function fullscreenChanged(event) {
+        var active = document.fullscreenElement || document.webkitFullscreenElement;
+        if( usesDesktopScreencastView() && wrapper.closest("#remote-screencast-form") &&
+            (active === wrapper || active === video || event.type === "webkitbeginfullscreen") ) {
+            window.localStorage.guystationScreencastView = "fullscreen";
+        }
         forceRedraw(video);
-    });
+    }
+    wrapper.addEventListener("fullscreenchange", fullscreenChanged);
+    wrapper.addEventListener("webkitfullscreenchange", fullscreenChanged);
+    wrapper.addEventListener("webkitbeginfullscreen", fullscreenChanged, true);
     return wrapper;
 }
 
@@ -6677,6 +6741,8 @@ function launchModal( element, closeModalCallbackFunction, force ) {
         var modal = document.createElement("div");
         modal.classList.add("modal");
         modal.appendChild(element);
+        keyboardMenuRepeat.direction = null;
+        gamepadMenuRepeats.length = 0;
         disableMenuControls = true;
         enableModalControls = true;
         document.body.appendChild(modal);
@@ -6686,7 +6752,7 @@ function launchModal( element, closeModalCallbackFunction, force ) {
             document.body.classList.add("modal-open");
         }, 0 );
         modal.onclick = function(e) { e.stopPropagation(); };
-        document.body.onclick = closeModal;
+        document.body.onclick = function() { closeModal(); };
     }
 }
 
@@ -6698,6 +6764,7 @@ function closeModal(force) {
     if( !makingRequest || force ) {
         var modal = document.querySelector(".modal");
         if( modal ) {
+            if( modal.exitTouchFullscreen ) modal.exitTouchFullscreen();
             modal.classList.remove("modal"); // We need to do this as to not get it mixed up with another modal
             modal.classList.add("dying-modal"); // Dummy modal class for css
             modal.classList.remove("modal-shown");
@@ -6766,28 +6833,68 @@ function createToast(message, type, html) {
     }, 0 ); // Set timeout to add the opacity transition
 }
 
+// A successful launch redraws the menu, so match taps by game path across DOM replacements.
+function activateMenuItem(source, element, selected, clickCount) {
+    if( !element || element.hasAttribute("data-status") || element.hasAttribute("data-is-folder") ) {
+        menuLaunchTaps.delete(source);
+        if( selected && element && element.hasAttribute("data-is-folder") ) document.querySelector("#launch-game").click();
+        return;
+    }
+    var system = element.closest(".system").getAttribute("data-system");
+    var game = element.getAttribute("data-game");
+    var parents = parentsStringToArray(element.getAttribute("data-parents") || "");
+    if( !game && system === "media" ) {
+        menuLaunchTaps.delete(source);
+        return;
+    }
+    if( game !== null ) game = decodeURIComponent(game);
+    var target = JSON.stringify([system, game, parents]);
+    var now = performance.now();
+    var tap = menuLaunchTaps.get(source);
+    var doubleTap = !isServer && tap && target === tap.target && (clickCount === 2 || now - tap.time <= DOUBLE_TAP_TIME);
+    if( doubleTap ) {
+        menuLaunchTaps.delete(source);
+    } else {
+        tap = { target: target, time: now };
+        menuLaunchTaps.set(source, tap);
+    }
+    if( selected && !tap.launch ) tap.launch = launchGame(system, game, parents);
+    if( doubleTap ) requestMenuScreencast(tap);
+    return isServer ? null : tap;
+}
+
+function requestMenuScreencast(tap) {
+    if( !tap.launch || tap.requested ) return;
+    tap.requested = true;
+    tap.launch.then(function(launched) {
+        if( launched && !makingRequest && !document.querySelector(".modal") ) displayPreferredScreencast();
+    });
+}
+
 /**
  * Launch a game.
  * @param {string} system - The system to launch the game on.
  * @param {string} game - The game to launch.
  * @param {Array<string>} parents - The parents of the game to launch.
  * @param {Function} [callback] - The optional callback function.
+ * @returns {Promise<boolean>} Whether the requested game launched successfully.
  */
 function launchGame( system, game, parents, callback ) {
-    if( !makingRequest ) {
+    if( makingRequest ) return Promise.resolve(false);
+    return new Promise(function(resolve) {
         function complete() {
             startRequest(); // Most other functions do this prior since they need to do other things
             var doLaunch = function() {
                 makeRequest( "POST", "/launch", { "system": system, "game": game, "parents": parents },
                 function( responseText ) {
+                    standardSuccess(responseText, "Game launched", null, null, null, null, null, null, true);
+                    resolve(true);
                     if( callback ) callback();
-                    if( screencastAfterLaunch ) {
-                        displayScreencast(true);
-                        screencastAfterLaunch = false;
-                    }
-                    standardSuccess(responseText, "Game launched", null, null, null, null, null, null, true)
                 },
-                function( responseText ) { standardFailure( responseText ) } );
+                function(responseText) {
+                    standardFailure(responseText);
+                    resolve(false);
+                });
             };
             // Don't set any controls if we are streaming from another device
             if( peerConnections.length && isServer ) doLaunch();
@@ -6795,12 +6902,12 @@ function launchGame( system, game, parents, callback ) {
                 autoloadEzProfiles( doLaunch );
             }
         }
-        if( window.localStorage.guystationRemoteMode === "true" && !isTouch() ) {
+        if( !isServer && window.localStorage.guystationRemoteMode === "true" && !isTouch() ) {
             screencastAutostarted = true;
-            displayScreencast(true, null, complete);
+            displayPreferredScreencast(complete, function() { resolve(false); });
         }
         else complete();
-    }
+    });
 }
 
 /**
@@ -7172,6 +7279,39 @@ function releaseScreencastPad(slot, index) {
     delete gamepadAxisLastValues[index];
 }
 
+function captureGamepadBinding(form, pad, index, now) {
+    var input = document.activeElement;
+    if( !input || !form.contains(input) ) return;
+    var label = input.parentElement;
+    var ezControl = EZ_EMULATOR_CONFIG_BUTTONS[label.getAttribute("data-ez-button")];
+    var virtualButton = label.getAttribute("data-virtual-button");
+    if( (!ezControl && virtualButton === null) || ezControl === "Screenshot" ) return;
+    if( pendingDpadAxis && pendingDpadAxis.index !== index ) return;
+
+    var pressed = gamepadButtonsPressed[index];
+    var keys = Object.keys(pressed).filter(key => pressed[key]);
+    if( !keys.length && !pendingDpadAxis ) return;
+    if( ezControl ) {
+        var bindings = keys.map(key => ezGamepadBinding(key, pad));
+        var button = bindings.find(binding => binding.startsWith("button("));
+        var binding = button || bindings[0];
+        if( !button && ["Up", "Down", "Left", "Right"].includes(ezControl) ) {
+            if( !pendingDpadAxis ) pendingDpadAxis = {input, index, id: pad.id, binding, time: now};
+            if( now - pendingDpadAxis.time < DPAD_BUTTON_WAIT ) return;
+            binding = pendingDpadAxis.binding;
+        }
+        appendEzBinding(input, binding);
+    } else if( virtualButton.startsWith("a") ) {
+        var axis = keys.find(key => /[+-]$/.test(key));
+        if( !axis ) return;
+        input.value = "a" + axis.slice(0, -1);
+    } else {
+        input.value = keys.find(key => /^\d+$/.test(key)) || keys[0];
+    }
+    var inputs = Array.from(form.querySelectorAll("input:not(#ez-profile-input):not([type='checkbox'])"));
+    focusNextInput(inputs[inputs.indexOf(input) + 1]);
+}
+
 /**
  * Manage gamepad input.
  */
@@ -7184,8 +7324,18 @@ function manageGamepadInput() {
         var isJoypadConfigForm = focused && document.querySelector("#joypad-config-form");
         var isMedia = focused && document.querySelector(".modal #remote-media-form");
         var now = performance.now();
+        if( pendingDpadAxis ) {
+            var pendingPad = gamepads[pendingDpadAxis.index];
+            if( !isJoypadConfigForm || pendingDpadAxis.input !== document.activeElement ||
+                !pendingPad || pendingPad.connected === false || pendingPad.id !== pendingDpadAxis.id ) {
+                pendingDpadAxis = null;
+            }
+        }
         // Discard pending taps when leaving the menu or removing a controller.
-        profileTaps.length = focused && !disableMenuControls ? gamepads.length : 0;
+        var menuPadCount = focused && !disableMenuControls ? gamepads.length : 0;
+        gamepadMenuRepeats.length = menuPadCount;
+        profileTaps.length = menuPadCount;
+        heldMenuLaunches.length = menuPadCount;
         var refreshAxes = now - lastGamepadAxisRefresh >= GAMEPAD_AXIS_REFRESH_INTERVAL;
         if( refreshAxes ) lastGamepadAxisRefresh = now;
 
@@ -7201,7 +7351,12 @@ function manageGamepadInput() {
         for (var i=0; gamepads && i<gamepads.length; i++) {
             var gp = gamepads[i];
             if( !gp || gp.connected === false ) {
+                delete gamepadMenuRepeats[i];
                 delete profileTaps[i];
+                delete heldMenuLaunches[i];
+                menuLaunchTaps.delete(i);
+                delete gamepadButtonsDown[i];
+                delete gamepadAxisLastValues[i];
                 continue;
             }
             nextPoll = isScreencast && currentConnectedVirtualControllers > 0 ? SCREENCAST_GAMEPAD_INPUT_INTERVAL : GAMEPAD_INPUT_INTERVAL;
@@ -7293,50 +7448,18 @@ function manageGamepadInput() {
             if( isMenu ) {
                 // See this helpful image for mappings: https://www.html5rocks.com/en/tutorials/doodles/gamepad/gamepad_diagram.png
                 // A or Start - launch a game (no need to quit a game, since they should have escape mapped to a key so they can go back to the menu)
-                if( (joyMapping["A"] && joyMapping["A"].filter(el => gamepadButtonsPressed[i][el]).length) || (joyMapping["Start"] && joyMapping["Start"].filter(el => gamepadButtonsPressed[i][el]).length) ) {
-                    document.querySelector("#launch-game").click();
-                    if( !isServer ) {
-                        // double tap to open remote screencast
-                        var nowDate = Date.now();
-                        if( startDownTimes[i] && (nowDate - startDownTimes[i] <= DOUBLE_TAP_TIME) ) {
-                            if( !document.querySelector("#remote-screencast-form") ) {
-                                screencastAfterLaunch = true;
-                            }
-                            delete startDownTimes[i]; // have to do another full double tap again.
-                        }
-                        else startDownTimes[i] = nowDate;
-                        if( !startDown[i] ) {
-                            startDown[i] = setTimeout(function() {
-                                if( !document.querySelector("#remote-screencast-form") ) displayScreencast(true);
-                            }, SCREENCAST_TIME);
-                        }
-                    };
-                    break;
+                var launchButtons = (joyMapping.A || []).concat(joyMapping.Start || []);
+                if( launchButtons.some(button => gamepadButtonsPressed[i][button]) ) {
+                    heldMenuLaunches[i] = activateMenuItem(i, document.querySelector(".system.selected .game.selected"), true);
+                    continue;
                 }
-                else {
-                    clearTimeout(startDown[i]);
-                    startDown[i] = null;
-                }
-                // Cycle save
-                if( joyMapping["R2"] && joyMapping["R2"].filter(el => gamepadButtonsDown[i][el]).length ) {
-                    if( document.querySelector(".system.selected .game.selected") ) {
-                        cycleSave(1);
-                        menuChangeDelay("right-trigger");
+                if( heldMenuLaunches[i] ) {
+                    if( !launchButtons.some(button => gamepadButtonsDown[i][button]) ) {
+                        delete heldMenuLaunches[i];
+                    } else if( now - heldMenuLaunches[i].time >= SCREENCAST_TIME ) {
+                        requestMenuScreencast(heldMenuLaunches[i]);
+                        delete heldMenuLaunches[i];
                     }
-                    else if( menuDirection == "right-trigger" ) menuDirection = null;
-                }
-                else {
-                    if( menuDirection == "right-trigger" ) menuDirection = null;
-                }
-                if( joyMapping["L2"] && joyMapping["L2"].filter(el => gamepadButtonsDown[i][el]).length ) {
-                    if( document.querySelector(".system.selected .game.selected") ) {
-                        cycleSave(-1);
-                        menuChangeDelay("left-trigger");
-                    }
-                    else if( menuDirection == "left-trigger" ) menuDirection = null;
-                }
-                else {
-                    if( menuDirection == "left-trigger" ) menuDirection = null;
                 }
                 // Double-tap R or L to cycle autoload profiles.
                 if( joyMapping["R"] && joyMapping["R"].filter(el => gamepadButtonsPressed[i][el]).length && 
@@ -7346,78 +7469,10 @@ function manageGamepadInput() {
                 else if( joyMapping["L"] && joyMapping["L"].filter(el => gamepadButtonsPressed[i][el]).length ) {
                     handleProfileTap(i, true, now);
                 }
-                // Move menu
-                if( (joyMapping["Right"] && joyMapping["Right"].filter(el => gamepadButtonsDown[i][el]).length) || (joyMapping["Axis X+"] && joyMapping["Axis X+"].filter(el => gamepadButtonsDown[i][el]).length) ) {
-                    moveMenu( -1 );
-                    menuChangeDelay("right-stick");
-                }
-                else if( (joyMapping["Left"] && joyMapping["Left"].filter(el => gamepadButtonsDown[i][el]).length) || (joyMapping["Axis X-"] && joyMapping["Axis X-"].filter(el => gamepadButtonsDown[i][el]).length) ) {
-                    moveMenu( 1 );
-                    menuChangeDelay("left-stick");
-                }
-                else if( (joyMapping["Up"] && joyMapping["Up"].filter(el => gamepadButtonsDown[i][el]).length) || (joyMapping["Axis Y-"] && joyMapping["Axis Y-"].filter(el => gamepadButtonsDown[i][el]).length) ) {
-                    moveSubMenu( -1 );
-                    menuChangeDelay("up-stick");
-                }
-                else if( (joyMapping["Down"] && joyMapping["Down"].filter(el => gamepadButtonsDown[i][el]).length) || (joyMapping["Axis Y+"] && joyMapping["Axis Y+"].filter(el => gamepadButtonsDown[i][el]).length) ) {
-                    moveSubMenu( 1 );
-                    menuChangeDelay("down-stick");
-                }
-                else if( menuDirection && menuDirection.match(/-stick$/) ) {
-                    menuDirection = null;
-                }
+                moveGamepadMenu(i, now);
             }
-            else if( isJoypadConfigForm ) {
-                var inputs = document.querySelectorAll("#joypad-config-form input:not(#ez-profile-input):not([type='checkbox'])");
-                if( !focusInterval ) {
-                    for( var j=0; j<inputs.length; j++ ) {
-                        if( inputs[j] === document.activeElement ) {
-                            var isEz = inputs[j].getAttribute("id").match(/^ez/);
-                            var gamepadButtonsDownKeys = Object.keys(gamepadButtonsDown[0]).sort( function(a,b) {
-                                var aMatch = a.match(/^\d+$/);
-                                var bMatch = b.match(/^\d+$/);
-                                if( aMatch && !bMatch ) return -1;
-                                if( bMatch && !aMatch ) return 1;
-                                if( a < b ) return -1;
-                                if( a > b ) return 1;
-                                return 0;
-                            } ); // we want buttons to get priority and go first
-                            for( var k=0; k<gamepadButtonsDownKeys.length; k++ ) {
-                                var currentButton = gamepadButtonsDownKeys[k];
-                                if( gamepadButtonsPressed[i][currentButton] ) {
-                                    // button
-                                    if( currentButton.match(/^\d+$/)) {
-                                        // we have a special syntax for ez buttons
-                                        if( isEz ) {
-                                            appendEzInput(inputs[j], currentButton, "button", gp.id);
-                                            focusNextInput(inputs[j + 1]);
-                                        }
-                                        else if( !inputs[j].parentElement.getAttribute("data-virtual-button").match(/^a/) ) {
-                                            inputs[j].value = currentButton;
-                                            focusNextInput(inputs[j + 1]);
-                                        }
-                                        break;
-                                    }
-                                    // axis
-                                    else {
-                                        if( isEz ) {
-                                            appendEzInput(inputs[j], currentButton, "axis", gp.id);
-                                        }
-                                        else {
-                                            // the full axis
-                                            if( inputs[j].parentElement.getAttribute("data-virtual-button").match(/^a/) ) {
-                                                inputs[j].value = "a" + currentButton.replace(/\+|-/,"");
-                                            }
-                                            else inputs[j].value = currentButton;
-                                        }
-                                        focusNextInput(inputs[j + 1]);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            else if( isJoypadConfigForm && !focusInterval ) {
+                captureGamepadBinding(isJoypadConfigForm, gp, i, now);
             }
             // Check if we are controlling media
             else if( isMedia ) {
@@ -7447,7 +7502,7 @@ function manageGamepadInput() {
         console.log(err);
         nextPoll = GAMEPAD_INTERVAL;
     }
-    setTimeout(manageGamepadInput, nextPoll);
+    gamepadPollTimeout = setTimeout(manageGamepadInput, nextPoll);
 }
 
 /**
@@ -7464,22 +7519,41 @@ function focusNextInput( nextInput ) {
     } 
 }
 
-/**
- * Delay the ability to change position in the menu.
- * @param {string} direction - the direction we just moved the menu
- */
-function menuChangeDelay(direction) {
-    if( menuDirection == direction ) {
-        if( menuMoveSpeedMultiplier > 0.3 ) {
-            menuMoveSpeedMultiplier = menuMoveSpeedMultiplier / 1.075;
-        }
+// A held input accelerates on its own controller. Releasing it rearms the next tap.
+function shouldRepeatMenuMove(state, direction, now) {
+    if( direction == null ) {
+        state.direction = null;
+        return false;
     }
-    else {
-        menuMoveSpeedMultiplier = 1;
+    if( state.direction === direction && now < state.nextMove ) return false;
+    state.speed = state.direction === direction ? Math.max(0.3, state.speed / 1.075) : 1;
+    state.direction = direction;
+    state.nextMove = now + BLOCK_MENU_MOVE_INTERVAL * state.speed;
+    return true;
+}
+
+function moveGamepadMenu(index, now) {
+    var repeat = gamepadMenuRepeats[index];
+    if( !repeat ) repeat = gamepadMenuRepeats[index] = {save: {}, move: {}};
+    var down = gamepadButtonsDown[index];
+    function held(control) {
+        return joyMapping[control] && joyMapping[control].some(key => down[key]);
     }
-    menuDirection = direction;
-    disableMenuControls = true;
-    setTimeout( function() { disableMenuControls = false; }, BLOCK_MENU_MOVE_INTERVAL*menuMoveSpeedMultiplier );
+
+    var save = null;
+    if( held("R2") ) save = 1;
+    else if( held("L2") ) save = -1;
+    if( save && !document.querySelector(".system.selected .game.selected") ) save = null;
+    if( shouldRepeatMenuMove(repeat.save, save, now) ) cycleSave(save);
+
+    var direction = null;
+    if( held("Right") || held("Axis X+") ) direction = "Right";
+    else if( held("Left") || held("Axis X-") ) direction = "Left";
+    else if( held("Up") || held("Axis Y-") ) direction = "Up";
+    else if( held("Down") || held("Axis Y+") ) direction = "Down";
+    if( !shouldRepeatMenuMove(repeat.move, direction, now) ) return;
+    if( direction === "Right" || direction === "Left" ) moveMenu(direction === "Right" ? -1 : 1);
+    else moveSubMenu(direction === "Up" ? -1 : 1);
 }
 
 /**
@@ -7500,10 +7574,10 @@ function speechInput() {
     voiceRecording = true;
     toggleButtons();
     var speechRecognition = new webkitSpeechRecognition();
+    var transcript;
     speechRecognition.onresult = function(event) {
-        var transcript = event.results[0][0].transcript;
+        transcript = event.results[0][0].transcript;
         console.log(transcript);
-        window.speechSynthesis.speak(new SpeechSynthesisUtterance(transcript));
         var playMatch = transcript.match(/^(play|watch|listen) (.+)/i);
         if( playMatch ) {
             var game = playMatch[2];
@@ -7555,6 +7629,7 @@ function speechInput() {
     };
     speechRecognition.onend = function() {
         voiceRecording = false;
+        if( transcript ) guystationSpeakTranscript(transcript).catch(err => console.error("Voice feedback failed", err));
         toggleButtons();
     }
     speechRecognition.start();
@@ -7749,6 +7824,8 @@ function scrollWheel( event ) {
 // Connection is made and remote streams handled with ontrack
 
 var localStream = null;
+var captureSizeInterval = null;
+var hostCapture = null;
 var peerConnections = [];
 
 /**
@@ -7759,7 +7836,10 @@ var peerConnections = [];
  */
 function getDisplayMedia() {
     // Include the host's cursor so the viewer sees the pointer used by the remote app.
-    var options = { video: { cursor: "always", frameRate: { ideal: 60 } }, audio: false };
+    // Chromium otherwise caps future frames at the desktop size when sharing began.
+    var options = { video: {
+        cursor: "always", frameRate: { ideal: 60 }, width: { ideal: 8192 }, height: { ideal: 8192 }
+    }, audio: false };
     if( navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia ) {
         return navigator.mediaDevices.getDisplayMedia(options);
     }
@@ -7775,14 +7855,14 @@ function connectToSignalServer( isStreamer, video ) {
 
     var event = "connect-screencast-" + (isStreamer ? "streamer" : "client");
     socket.emit( event, { noDataChannel: !isStreamer && isKaiOs() } );
-    socket.off()
-    socket.on( 'sdp', handleRemoteSdp );
-    socket.on( 'ice', handleRemoteIce );
+    socket.off('sdp', handleRemoteSdp).on('sdp', handleRemoteSdp);
+    socket.off('ice', handleRemoteIce).on('ice', handleRemoteIce);
 
     if( isStreamer ) {
-        getDisplayMedia().then(getDisplayMediaSuccess).catch(errorHandler);
+        startHostCapture().catch(errorHandler);
     }
     else {
+        socket.off("screencast-capture-ended", handleCaptureEnded).on("screencast-capture-ended", handleCaptureEnded);
         if( stopScreencastPointer ) stopScreencastPointer();
         screencastViewerId = socket.id;
         screencastCounter = 0;
@@ -7791,25 +7871,57 @@ function connectToSignalServer( isStreamer, video ) {
 
 }
 
-/**
- * Set the value of the localStream variable once it is successfully fetched.
- * This should only ever be called from guystation, since we don't stream the page on the client.
- * @param {Object} stream - The screencast.
- */
-function getDisplayMediaSuccess(stream) {
-    navigator.mediaDevices.getUserMedia({"audio": {
-        echoCancellation: false,
-        noiseSuppression: false,
-        latency: { ideal: 0.01 },
-        autoGainControl: false,
-    }}).then( function(audio) {
-        stream.getTracks()[0].contentHint = CONTENT_HINT; // See here: https://webrtc.github.io/samples/src/content/capture/video-contenthint/
-        var av = new MediaStream();
-        av.addTrack(stream.getTracks()[0]);
-        av.addTrack(audio.getTracks()[0]);
-        localStream = av;
-        socket.emit("streamer-media-ready");
-    });
+function handleCaptureEnded() {
+    if( !screencastViewerId ) return;
+    stopConnectionToPeer(false, "server");
+    createToast("Screen sharing ended on the host. Open Screen Share to try again.");
+}
+
+// A viewer can leave while either browser capture request is still pending.
+async function startHostCapture() {
+    if( hostCapture ) return;
+    var capture = { stream: null };
+    hostCapture = capture;
+    function endCapture() {
+        if( hostCapture !== capture ) return;
+        stopHostCapture();
+        socket.emit("screencast-capture-ended");
+    }
+    try {
+        var stream = await getDisplayMedia();
+        if( hostCapture !== capture ) {
+            stream.getTracks().forEach(track => track.stop());
+            return;
+        }
+        capture.stream = stream;
+        var video = stream.getVideoTracks()[0];
+        video.onended = endCapture;
+        video.contentHint = CONTENT_HINT;
+        var audio;
+        try {
+            audio = await navigator.mediaDevices.getUserMedia({ audio: {
+                echoCancellation: false, noiseSuppression: false, latency: { ideal: 0.01 }, autoGainControl: false
+            } });
+        } catch(err) { errorHandler(err); } // A host without an audio input can still share video.
+        if( hostCapture !== capture ) {
+            if( audio ) audio.getTracks().forEach(track => track.stop());
+            return;
+        }
+        if( audio ) audio.getAudioTracks().forEach(track => stream.addTrack(track));
+        localStream = stream;
+        watchCaptureSize(video);
+        socket.emit("streamer-media-ready", { audio: !!stream.getAudioTracks().length });
+    } catch(err) {
+        endCapture();
+        throw err;
+    }
+}
+
+function stopHostCapture() {
+    clearInterval(captureSizeInterval);
+    if( hostCapture && hostCapture.stream ) hostCapture.stream.getTracks().forEach(track => track.stop());
+    hostCapture = null;
+    localStream = null;
 }
 
 /**
@@ -7826,7 +7938,8 @@ function startConnectionToPeer( isStreamer, id, noDataChannel ) {
     var peerConnection = new RTCPeerConnection({ iceServers: [{
         urls: "stun:stun.l.google.com:19302"
     }] });
-    peerConnections.push( {id: id, peerConnection: peerConnection, pendingIce: []} );
+    var peer = { id: id, peerConnection: peerConnection, pendingIce: [] };
+    peerConnections.push(peer);
     // https://developer.mozilla.org/en-US/docs/Web/API/RTCPeerConnection/onicecandidate
     // onicecandidate is not called when you do addIceCandidate. It is called whenever
     // it is deemed necessary that you send your ice candidates to the signal server
@@ -7842,14 +7955,18 @@ function startConnectionToPeer( isStreamer, id, noDataChannel ) {
     if( isStreamer ) {
         peerConnection.ondatachannel = receiveChannelCallback;
         peerConnection.addTrack(localStream.getVideoTracks()[0]);
-        peerConnection.addTrack(localStream.getAudioTracks()[0]);
+        var audio = localStream.getAudioTracks()[0];
+        if( audio ) {
+            peer.audioTrack = audio.clone(); // Each viewer has an independent mute setting.
+            peerConnection.addTrack(peer.audioTrack);
+        }
         // the offerer MUST create the data channel
         if( !noDataChannel ) {
             var tmpChannel = peerConnection.createDataChannel("guystation-channel");
             tmpChannel.onmessage = event => handleReceiveMessage(event, id);
         }
         // the streamer will create an offer once it creates its peer connection
-        peerConnection.createOffer().then(function(data) {createdDescription(id, data)}).catch(errorHandler);
+        peerConnection.createOffer().then(function(data) {createdDescription(peer, data)}).catch(errorHandler);
     }
 }
 
@@ -7935,37 +8052,22 @@ async function setScaleDownBy(id, factor) {
  * @param {boolean} mute - True if the stream should be muted to save speed/reduce jitter buffer delay.
  */
 function setScreencastMute( id, mute ) {
-    var peerConnection = peerConnections.filter(el => el.id == id)[0];
-    var senders = peerConnection.peerConnection.getSenders().filter( el => el.track.kind == "audio" );
-    for( var sender of senders ) {
-        var clonedTrack = sender.track.clone();
-        clonedTrack.enabled = !mute;
-        sender.replaceTrack( clonedTrack );
-    }
+    var peer = peerConnections.find(el => el.id === id);
+    if( peer && peer.audioTrack ) peer.audioTrack.enabled = !mute;
 }
 
-/** 
- * Renegotiate screenshare with the clients.
- * We actually don't need to do a true renegotiation since we can just change tracks.
- * This is only called on the server.
- */
-function renegotiate() {
-    var oldLocalStream = localStream;
-    oldLocalStream.getVideoTracks().forEach(track => track.stop())
-    return getDisplayMedia().then(function(stream) {
-        stream.getTracks()[0].contentHint = CONTENT_HINT;
-        var av = new MediaStream();
-        av.addTrack(stream.getTracks()[0]);
-        av.addTrack(localStream.getAudioTracks()[0]);
-        localStream = av;
-        for( let peerConnection of peerConnections ) {
-            var newTrack = localStream.getVideoTracks()[0];
-            var sender = peerConnection.peerConnection.getSenders().filter( el => el.track.kind == newTrack.kind )[0];
-            sender.replaceTrack(newTrack).then(function() {
-                if( peerConnection.scale === AUTO_SCALE ) return setScaleDownBy(peerConnection.id, AUTO_SCALE);
-            }).catch(errorHandler);
+// Keep each viewer's automatic scale in step with the captured monitor.
+function watchCaptureSize(track) {
+    clearInterval(captureSizeInterval);
+    var previous = track.getSettings();
+    captureSizeInterval = setInterval(function() {
+        var size = track.getSettings();
+        if( size.width === previous.width && size.height === previous.height ) return;
+        previous = size;
+        for( var peer of peerConnections ) {
+            if( peer.scale === AUTO_SCALE ) setScaleDownBy(peer.id, AUTO_SCALE).catch(errorHandler);
         }
-    }).catch(errorHandler);
+    }, 1000);
 }
 
 /**
@@ -7973,13 +8075,24 @@ function renegotiate() {
  * @param {string} [id] - The id of the peer that we lost connection to.
  */
 function handlePotentialDisconnect( id ) {
-    var peerConnection = peerConnections.filter(el => el.id==id)[0].peerConnection;
-    if( peerConnection.iceConnectionState == "disconnected" ) {
+    var peer = peerConnections.find(el => el.id === id);
+    if( peer && ["disconnected", "failed"].includes(peer.peerConnection.iceConnectionState) ) {
         stopConnectionToPeer(false, id, isServer ? true : false, didGetStream ? true : false); // note we pretend we are not the streamer even if we are here.
         // this will close the connection, but then it will call all the server functions we need to allow for
         // another connection to take place. Then, the server will try to stop the connection on the menuPage, but
         // it will not pass any of the checks, since peerConnection will already be null as will localStream
     }
+}
+
+function closeScreencastPeer(id) {
+    var peer = peerConnections.find(el => el.id === id);
+    if( !peer ) return;
+    peer.peerConnection.ontrack = peer.peerConnection.ondatachannel = null;
+    peer.peerConnection.onicecandidate = peer.peerConnection.oniceconnectionstatechange = null;
+    peer.peerConnection.close();
+    if( peer.audioTrack ) peer.audioTrack.stop();
+    clearTimeout(peer.scaleTimer);
+    peerConnections = peerConnections.filter(el => el !== peer);
 }
 
 /**
@@ -7993,17 +8106,13 @@ function handlePotentialDisconnect( id ) {
  */
 function stopConnectionToPeer( isStreamer, id, useIdAsSocketId, tryAgain ) {
     if( !isStreamer && !isServer ) {
+        document.querySelectorAll(".black-background .key-button").forEach(button => button.releaseTouches());
         screencastPadSlots.forEach((index, slot) => releaseScreencastPad(slot, index));
         screencastPadSlots = [];
         autoExpandScreencastPads = false;
         currentConnectedVirtualControllers = 0;
     }
-    if( peerConnections.length ) {
-        var peer = peerConnections.find(el => el.id == id);
-        peer.peerConnection.close();
-        clearTimeout(peer.scaleTimer);
-        peerConnections = peerConnections.filter(el => el.id != id);
-    }
+    closeScreencastPeer(id);
     if( !isStreamer ) {
         if( stopScreencastPointer ) stopScreencastPointer();
         stopScreencastPointer = null;
@@ -8013,51 +8122,27 @@ function stopConnectionToPeer( isStreamer, id, useIdAsSocketId, tryAgain ) {
         
         // stop letting the server know we exist once it stops expecting us
         // this will only stop the server if this is the last connection
-        makeRequest("GET", "/screencast/stop", {id: useIdAsSocketId ? id : screencastViewerId || socket.id});
+        var form = document.querySelector(".modal #remote-screencast-form");
+        var reconnect = tryAgain && form ? form.reconnect : null;
+        var viewerId = useIdAsSocketId ? id : screencastViewerId || socket.id;
         screencastViewerId = null;
-
-        // this should only be called on the client
-        // if this is because the server disconnects, we'll close the modal here
-        // if they have manually quit the modal, this check will fail and we will
-        // not call it again
-        if( document.querySelector(".modal #remote-screencast-form") ) {
-            var isFullscreen = document.fullscreenElement;
-            var isFitscreen = document.querySelector(".fit-screen");
-            if( document.querySelector(".black-background #exit-button") ) {
-                isFullscreen = true;
-                document.querySelector(".black-background #exit-button").click();
-            }
+        // Reuse the displayed video and controls after the host releases the old stream.
+        makeRequest("GET", "/screencast/stop", { id: viewerId }, reconnect, reconnect);
+        if( form && !reconnect ) {
             closeModalCallback = null; // we don't need to call stop connection again
-            if( tryAgain ) {
-                if( !isTouch() ) {
-                    var video = document.querySelector(".modal #remote-screencast-form video");
-                    if( video ) {
-                        // We can't go fullscreen without user interaction, so we need to keep the fullscreen element on the page
-                        video.classList.add("try-again-video");
-                        document.body.appendChild(video);
-                        removeTryAgainVideoTimeout = setTimeout( function() {
-                            document.body.removeChild(video);
-                        }, REMOVE_TRY_AGAIN_VIDEO_TIMEOUT );
-                    }
-                }
-                closeModalCallback = displayScreencast( isFullscreen, isFitscreen );
-            }
             closeModal();
         }
     }
     // stop streaming if this was the last connection
-    else if(!peerConnections.length) {
+    else if( !peerConnections.length ) {
+        stopHostCapture();
         autoloadEzProfiles();
-        if( localStream ) {
-            localStream.getTracks().forEach( function(tr) {tr.stop();} ); // should be idempotent, tracks aren't started again, localStream is just overwritten
-            localStream = null;
-        }
     }
 }
  
 // The viewer can receive either the offer or an ICE candidate first.
 function getSignalingPeer(id) {
-    if( !isServer && id === "server" && !peerConnections.length ) startConnectionToPeer(false);
+    if( !isServer && screencastViewerId && id === "server" && !peerConnections.length ) startConnectionToPeer(false);
     return peerConnections.find(peer => peer.id === id);
 }
 
@@ -8081,7 +8166,7 @@ function handleRemoteSdp(data) {
         // If this was an offer sent from guystation, respond to the it
         if( data.sdp.type == "offer" ) {
             // Send an answer
-            peerConnection.createAnswer().then(function(data) {createdDescription("server", data)}).catch(errorHandler);
+            peerConnection.createAnswer().then(function(data) {createdDescription(peer, data)}).catch(errorHandler);
         }
         else if( data.sdp.type === "answer" ) {
             // An older viewer supplies its scale through the scale endpoint.
@@ -8123,11 +8208,12 @@ function gotIceCandidate(id, event) {
 
 /**
  * Handle when the local description has been successfully determined.
- * @param {string} id - The id of the peer.
+ * @param {Object} peer - The peer that requested the description.
  * @param {Object} description - A generated local description necessary to include in an offer/answer.
  */
-function createdDescription(id, description) {
-    var peerConnection = peerConnections.filter(el => el.id==id)[0].peerConnection;
+function createdDescription(peer, description) {
+    if( !peerConnections.includes(peer) ) return;
+    var peerConnection = peer.peerConnection;
     // remove the max birate cap for availableOutgoingBitrate
     var arr = description.sdp.split('\r\n');
     arr.forEach((str, i) => {
@@ -8143,7 +8229,8 @@ function createdDescription(id, description) {
         sdp: arr.join('\r\n'),
     });
     peerConnection.setLocalDescription(description).then(function() {
-        var message = {id: id, description: peerConnection.localDescription};
+        if( !peerConnections.includes(peer) ) return;
+        var message = {id: peer.id, description: peerConnection.localDescription};
         if( description.type === "answer" ) message.scale = savedScreencastScale();
         socket.emit("sdp", message);
     }).catch(errorHandler);

@@ -75,6 +75,14 @@ let gdkMap = {
     103: 0xffb7,
     104: 0xffb8,
     105: 0xffb9,
+    44: 0xff61,
+    144: 0xff7f,
+    106: 0xffaa,
+    107: 0xffab,
+    109: 0xffad,
+    110: 0xffae,
+    111: 0xffaf,
+    1000: 0xff8d,
     112: 0xffbe, // f 1-12
     113: 0xffbf,
     114: 0xffc0,
@@ -87,15 +95,15 @@ let gdkMap = {
     121: 0xffc7,
     122: 0xffc8,
     123: 0xffc9,
-    16: 0xffe1, // shift = left shift
-    // "shift_r": 0xffe2,
-    17: 0xffe3, // control = left control
-    //"control_r": 0xffe4,
+    16: 0xffe1, // Left Shift
+    1001: 0xffe2, // Right Shift
+    17: 0xffe3, // Left Control
+    1002: 0xffe4, // Right Control
+    18: 0xffe9, // Left Alt
+    1003: 0xffea, // Right Alt
+    91: 0xffeb, // Left Meta
+    92: 0xffec, // Right Meta
     20: 0xffe5, // caps lock
-    91: 0xffe7, // meta (cmd/windows) = left meta
-    //"meta_r": 0xffe8,
-    18: 0xffe9, // alt = left alt
-    //"alt_r": 0xffea,
     46: 0xffff // delete
 };
 
@@ -174,6 +182,14 @@ let gdkNameMap = {
     103: "KP_7",
     104: "KP_8",
     105: "KP_9",
+    44: "Print",
+    144: "Num_Lock",
+    106: "KP_Multiply",
+    107: "KP_Add",
+    109: "KP_Subtract",
+    110: "KP_Decimal",
+    111: "KP_Divide",
+    1000: "KP_Enter",
     112: "F1", // f 1-12
     113: "F2",
     114: "F3",
@@ -186,15 +202,15 @@ let gdkNameMap = {
     121: "F10",
     122: "F11",
     123: "F12",
-    16: "Shift_L", // shift = left shift
-    // "shift_r": 0xffe2,
-    17: "Control_L", // control = left control
-    //"control_r": 0xffe4,
+    16: "Shift_L", // Left Shift
+    1001: "Shift_R", // Right Shift
+    17: "Control_L", // Left Control
+    1002: "Control_R", // Right Control
+    18: "Alt_L", // Left Alt
+    1003: "Alt_R", // Right Alt
+    91: "Super_L", // Left Meta
+    92: "Super_R", // Right Meta
     20: "Caps_Lock", // caps lock
-    91: "Meta_L", // meta (cmd/windows) = left meta
-    //"meta_r": 0xffe8,
-    18: "Alt_L", // alt = left alt
-    //"alt_r": 0xffea,
     46: "Delete" // delete
 };
 

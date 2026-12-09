@@ -6,6 +6,7 @@
   "main": "src/index.js",
   "private": true,
   "scripts": {
+    "install": "mkdir -p node_modules/.guystation && cc -O2 -shared -fPIC src/lib/fceux-display.c -o node_modules/.guystation/libguystation-fceux.so -ldl -lX11 -lXinerama -lXrandr",
     "start": "sh scripts/start.sh"
   },
   "dependencies": {

@@ -74,6 +74,14 @@ let pcsx2Map = {
     103: "KP_7",
     104: "KP_8",
     105: "KP_9",
+    44: "PRINT",
+    144: "NUM_LOCK",
+    106: "KP_MULTIPLY",
+    107: "KP_ADD",
+    109: "KP_SUBTRACT",
+    110: "KP_DECIMAL",
+    111: "KP_DIVIDE",
+    1000: "KP_ENTER",
     112: "F1", // f 1-12
     113: "F2",
     114: "F3",
@@ -86,15 +94,15 @@ let pcsx2Map = {
     121: "F10",
     122: "F11",
     123: "F12",
-    16: "", // shift = left shift
-    // "shift_r": 303,
-    17: "", // control = left control
-    //"control_r": 305,
+    16: "", // Left Shift
+    1001: "", // Right Shift
+    17: "", // Left Control
+    1002: "", // Right Control
+    18: "", // Left Alt
+    1003: "", // Right Alt
+    91: "", // Left Meta
+    92: "", // Right Meta
     20: "", // caps lock
-    91: "", // meta (cmd/windows) = left meta
-    //"meta_r": 309,
-    18: "", // alt = left alt
-    //"alt_r": 307,
     46: "DELETE" // delete
 };
 module.exports = pcsx2Map;

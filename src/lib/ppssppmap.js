@@ -5,9 +5,9 @@ const fs = require('fs');
 let ppssppMap = {
     32: 62, // space
     222: 75, // single quote
-    188: 159, // comma
-    189: 69, // minus
-    190: 56, //period
+    188: 55, // comma
+    189: 81, // Qt maps both minus keys to NKCODE_PLUS
+    190: 158, // Qt maps both periods to NKCODE_NUMPAD_DOT
     191: 76, // slash
     192: 68,// backtick
     48: 7, // 0-9
@@ -51,13 +51,13 @@ let ppssppMap = {
     88: 52,
     89: 53,
     90: 54,
-    8: 4, // backspace
+    8: 67, // backspace
     9: 61, // tab
     13: 66, // enter
-    19: 127, // pause
-    145: 116, // scroll lock
+    19: null, // Pause and Scroll Lock are not forwarded by the Qt frontend
+    145: null,
     27: 111, // escape    
-    36: 3, // home
+    36: 122, // home
     37: 21, // left
     38: 19, // up
     39: 22, // right
@@ -66,38 +66,38 @@ let ppssppMap = {
     34: 93, // page down
     35: 123, // end
     45: 124, // insert
-    96: 144, // numpad 0-9
-    97: 145,
-    98: 146,
-    99: 147,
-    100: 148,
-    101: 149,
-    102: 150,
-    103: 151,
-    104: 152,
-    105: 153,
-    112: 131, // f 1-12
-    113: 132,
-    114: 133,
-    115: 134,
-    116: 135,
-    117: 136,
-    118: 137,
-    119: 138,
-    120: 139,
-    121: 140,
-    122: 141,
-    123: 142,
-    16: 59, // shift = left shift
-    // "shift_r": 60,
-    17: 113, // control = left control
-    //"control_r": 114,
+    96: 7, // Qt forwards keypad digits as ordinary digits with Num Lock on
+    97: 8,
+    98: 9,
+    99: 10,
+    100: 11,
+    101: 12,
+    102: 13,
+    103: 14,
+    104: 15,
+    105: 16,
+    // The bundled Qt frontend only forwards the keypad keys below with numeric bindings.
+    // Its Qt::Key_Minus entry emits NKCODE_PLUS for both minus keys.
+    44: null,
+    144: null,
+    106: null,
+    107: null,
+    109: 81,
+    110: 158,
+    111: 76,
+    1000: 160,
+    // F1–F12 are frontend shortcuts or unhandled, so have no game bindings.
+    // The bundled Qt frontend reports the same code for both sides and skips Meta.
+    16: 59, // Left Shift
+    1001: 59, // Right Shift
+    17: 113, // Left Control
+    1002: 113, // Right Control
+    18: 57, // Left Alt
+    1003: 57, // Right Alt
+    91: null, // Left Meta
+    92: null, // Right Meta
     20: 115, // caps lock
-    91: 117, // meta (cmd/windows) = left meta
-    //"meta_r": 118,
-    18: 57, // alt = left alt
-    //"alt_r": 58,
-    46: 67, // delete
+    46: 112, // forward delete
     
 };
 // PPSSPP uses keycodes for buttons too
@@ -132,6 +132,34 @@ let ppssppButtonMap = {
     "rightx": 4004,
     "righty": 4006
 };
+
+// SDL can map a physical input directly to half a stick, e.g. -leftx:h0.8.
+function sdlControlCode(name, negative = false) {
+    if( !name ) return;
+    if( name[0] === "-" || name[0] === "+" ) {
+        negative = name[0] === "-";
+        name = name.slice(1);
+    }
+    const code = ppssppButtonMap[name];
+    if( code !== undefined ) return code >= 4000 && negative ? code + 1 : code;
+}
+
+function gamepadCode(controller, type, input, browserInput) {
+    if( type === "button" ) return sdlControlCode(controller[input]);
+    const match = /^(\d+)([+-])$/.exec(input);
+    if( !match ) return;
+    const axis = "a" + match[1];
+    const direction = match[2];
+    const half = controller[direction + axis];
+    const inverted = controller[axis + "~"];
+    const name = half || inverted || controller[axis];
+    const code = sdlControlCode(name, !half && (inverted ? direction === "+" : direction === "-"));
+    if( code !== undefined ) return code;
+    // Chrome exposes an SDL hat as four standard buttons. Saved profiles retain
+    // that button number even when the Linux binding describes a signed axis.
+    const hat = { 12: "h0.1", 13: "h0.4", 14: "h0.8", 15: "h0.2" }[browserInput];
+    return sdlControlCode(controller[hat]);
+}
 // With PPSSPP, you don't map controller button numbers to PSP controls.
 // You map controller button NAMES to PSP controls. What each number's name is depends on the controller.
 // So where usually you just need a button number to map, with PPSSPP you need a button number and which
@@ -179,7 +207,14 @@ let ppssppControllerMap = {
 
 // the database is downloaded with ppsspp, so we can actually just parse that
 function generateControllerMap( controllerDbLocation ) {
-    let dbContents = fs.readFileSync( controllerDbLocation ).toString();
+    let dbContents;
+    try {
+        dbContents = fs.readFileSync(controllerDbLocation, "utf8");
+    }
+    catch(err) {
+        if( err.code === "ENOENT" ) return ppssppControllerMap;
+        throw err;
+    }
     let dbLines = dbContents.split("\n");
     for( let line of dbLines ) {
         if( line.match(/platform:Linux/) ) {
@@ -216,5 +251,6 @@ function generateControllerMap( controllerDbLocation ) {
 module.exports = {
     "keys": ppssppMap,
     "buttons": ppssppButtonMap,
+    gamepadCode,
     "generateControllerMap": generateControllerMap
 }

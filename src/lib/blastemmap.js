@@ -63,37 +63,45 @@ let blastemMap = {
     34: "pagedown", // page down
     35: "end", // end
     45: "", // insert
-    96: "", // numpad 0-9
-    97: "",
-    98: "",
-    99: "",
-    100: "",
-    101: "",
-    102: "",
-    103: "",
-    104: "",
-    105: "",
-    112: "", // f 1-12
-    113: "",
-    114: "",
-    115: "",
-    116: "",
-    117: "",
-    118: "",
-    119: "",
-    120: "",
-    121: "",
-    122: "",
-    123: "",
-    16: "lshift", // shift = left shift
-    // "shift_r": 303,
-    17: "lctrl", // control = left control
-    //"control_r": 305,
+    96: "np0", // numpad 0-9
+    97: "np1",
+    98: "np2",
+    99: "np3",
+    100: "np4",
+    101: "np5",
+    102: "np6",
+    103: "np7",
+    104: "np8",
+    105: "np9",
+    44: "",
+    144: "",
+    106: "np*",
+    107: "np+",
+    109: "np-",
+    110: "np.",
+    111: "np/",
+    1000: "npenter",
+    112: "f1",
+    113: "f2",
+    114: "f3",
+    115: "f4",
+    116: "f5",
+    117: "f6",
+    118: "f7",
+    119: "f8",
+    120: "f9",
+    121: "f10",
+    122: "f11",
+    123: "f12",
+    16: "lshift", // Left Shift
+    1001: "rshift", // Right Shift
+    17: "lctrl", // Left Control
+    1002: "rctrl", // Right Control
+    18: "lalt", // Left Alt
+    1003: "ralt", // Right Alt
+    91: "", // Left Meta
+    92: "", // Right Meta
     20: "", // caps lock
-    91: "", // meta (cmd/windows) = left meta
-    //"meta_r": 309,
-    18: "lalt", // alt = left alt
-    //"alt_r": 307,
     46: "delete" // delete
 };
 module.exports = blastemMap;

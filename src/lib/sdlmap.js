@@ -75,6 +75,14 @@ let sdlMap = {
     103: 263,
     104: 264,
     105: 265,
+    44: 316,
+    144: 300,
+    106: 268,
+    107: 270,
+    109: 269,
+    110: 266,
+    111: 267,
+    1000: 271,
     112: 282, // f 1-12
     113: 283,
     114: 284,
@@ -87,15 +95,16 @@ let sdlMap = {
     121: 291,
     122: 292,
     123: 293,
-    16: 304, // shift = left shift
-    // "shift_r": 303,
-    17: 306, // control = left control
-    //"control_r": 305,
+    // Linux keyboards send SDL Super for the Windows/Command keys.
+    16: 304, // Left Shift
+    1001: 303, // Right Shift
+    17: 306, // Left Control
+    1002: 305, // Right Control
+    18: 308, // Left Alt
+    1003: 307, // Right Alt
+    91: 311, // Left Meta
+    92: 312, // Right Meta
     20: 301, // caps lock
-    91: 310, // meta (cmd/windows) = left meta
-    //"meta_r": 309,
-    18: 308, // alt = left alt
-    //"alt_r": 307,
     46: 127 // delete
 };
 module.exports = sdlMap;

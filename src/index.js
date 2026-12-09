@@ -9,6 +9,8 @@ const puppeteer = require('puppeteer');
 const proc = require( 'child_process' );
 const fs = require('fs');
 const fsExtra = require('fs-extra');
+const findLaunchRom = require("./lib/launch-rom");
+const selectSaveLink = require("./lib/save-link");
 const util = require('util');
 const exec = util.promisify(proc.exec);
 const execFile = util.promisify(proc.execFile);
@@ -45,20 +47,23 @@ const youtubedl = require('ytdl-core');
 const urlLib = require('url');
 const isBinaryFile = require("isbinaryfile").isBinaryFile;
 const validUrl = require("valid-url");
-const ini = require("ini");
-const gdkMap = require("./lib/gdkmap").codes;
-const gdkNameMap = require("./lib/gdkmap").names;
-const sdlMap = require("./lib/sdlmap");
-const x11Map = require("./lib/x11map").names;
-const x11CodeMap = require("./lib/x11map").codes;
-const vbamMap = require("./lib/vbammap");
-const blastemMap = require("./lib/blastemmap");
-const qtMap = require("./lib/qtmap");
-const citraMap = require("./lib/citramap");
-const pcsx2Map = require('./lib/pcsx2map');
+const translateEzKey = require("./lib/ez-keys");
+const readBlastemConfig = require("./lib/blastem-config");
+const setMupenDirection = require("./lib/mupen-axis");
+const { mupenPorts, updateMupenDevices } = require("./lib/mupen-devices");
+const updateCitraStick = require("./lib/citra-stick");
+const setDesmumeControls = require("./lib/desmume-controls");
+const readEzNativeIni = require("./lib/ez-native-ini");
+const orderOnepadConfig = require("./lib/onepad-config");
+const x11InputNames = require("./lib/x11map").inputNames;
+const volumeKeys = require("./lib/x11map").volumeKeys;
+const XKB_MODIFIERS = {
+    16: "LFSH", 1001: "RTSH", 17: "LCTL", 1002: "RCTL",
+    18: "LALT", 1003: "RALT", 91: "LWIN", 92: "RWIN"
+};
+const releaseVbamShortcut = require("./lib/vbam-shortcuts");
 const { stringify } = require('querystring');
-const ppssppMap = require("./lib/ppssppmap").keys;
-const ppssppButtonsMap = require("./lib/ppssppmap").buttons;
+const ppssppGamepadCode = require("./lib/ppssppmap").gamepadCode;
 const generatePpssppControllersMap = require("./lib/ppssppmap").generateControllerMap;
 const Porcupine = require("@picovoice/porcupine-node");
 const recorder = require("node-record-lpcm16");
@@ -260,9 +265,7 @@ const NES_JOYSTICK = "Joystick";
 const NES_KEYBOARD = "Keyboard";
 const NES_DEVICE_TYPE_KEY = "SDL.Input.GamePad.0DeviceType";
 const NES_DEVICE_NUM_KEY = "SDL.Input.GamePad.0DeviceNum";
-const DIRECTION_MODIFIER_3DS = ",direction:";
 const DEFAULT_PSP_CONTROLLER_ID = "default";
-const PSP_AXIS_PREPEND = "a";
 const EZ_CONTROL_PATH = "profiles.json";
 const NGC_GAMEPAD = "evdev/0/Gamepad";
 const NGC_VIRTUAL_KEYBOARD = "XInput2/0/Virtual core pointer";
@@ -276,11 +279,6 @@ const WII_NUNCHUK_VALUE = "Nunchuk";
 const WII_SOURCE_KEY = "Source";
 const WII_SOURCE_EMULATED = 1;
 const HOTKEY_PAD_KEY = "Hotkeys";
-const N64_MANUAL_CONTROLLER = "Input-SDL-Control1";
-const N64_MANUAL_KEY = "mode";
-const N64_MANUAL_VALUE = 0;
-const N64_DEVICE_KEY = "device";
-const N64_IS_KEYBOARD_INDICATOR = "A Button";
 const SNES_MANUAL_CONTROLLER = "Joypad 0";
 const SCREENSHOT_CONTROL = "Screenshot";
 const WATCH_FOLDERS_INTERVAL = 3000;
@@ -308,7 +306,6 @@ const GAMEPAD_SCROLL_AMOUNT = 50;
 const BROWSER_GAMEPAD_PATH = "browser-gamepad.json";
 const LAUNCH_ONBOARD_COMMAND = "onboard";
 const ENSURE_FLOAT_ONBOARD_COMMAND = "gsettings set org.onboard.window docking-enabled false";
-const RENEGOTIATE_RTMP_INTERVAL = 50;
 const SIGTERM = 'SIGTERM';
 const INSTALLSHIELD = "InstallShield Installation Information";
 const COMMON_FILES = "Common Files";
@@ -477,7 +474,7 @@ let clearMediaPlayingInterval = null;
 let needToRefocusGame = false;
 let gamepadFileDescriptors = [];
 let properEmulatorResolution = null;
-let continueInterval = null;
+let fullscreenCheckTimer = null;
 let pcChangeLoop = null;
 let pcChangeClear = null;
 let tryPipInterval = null;
@@ -487,7 +484,6 @@ let needToRefocusPip = false;
 let browserControlsCache = null;
 let onboardInstance = null;
 let currentTwitchRequest = 0;
-let lastRtmpUrl = null;
 let expressStatic = null;
 let expressDynamic = null;
 let socketsServer = null;
@@ -495,10 +491,13 @@ let pcUnpacking = false;
 let streamIsFetching = false;
 const screencastInputQueues = new Map();
 let screencastKeyboardWrite = Promise.resolve();
+let screencastModifierKeycodes;
 
 let sambaIndex = process.argv.indexOf(SAMBA_FLAG);
 let sambaOn = sambaIndex != -1;
 let sambaUrl = "";
+let sambaCatalogHash;
+let sambaSystemMetadata;
 if( sambaIndex != -1 ) {
     sambaUrl = process.argv[sambaIndex+1];
 }
@@ -569,6 +568,8 @@ app.post("/launch", async function(request, response) {
     if( ! requestLocked ) {
         requestLocked = true;
         try {
+            // Library edits go to the Samba server. Resolve this launch from its latest catalog.
+            if( sambaOn && request.body.game ) await refreshSambaLaunchData();
             let errorMessage = await launchGame( request.body.system, request.body.game, null, request.body.parents );
             await getData();
             requestLocked = false;
@@ -1306,7 +1307,7 @@ app.post("/twitch/info", async function(request, response) {
 app.get("/twitch/info", async function(request, response) {
     console.log("app serving /twitch/info");
     try {
-        let streamInfo = await getTwitchStreamInfo();
+        let streamInfo = await getTwitchStreamInfo() || {};
         writeResponse( request, response, SUCCESS, { 
             "name": streamInfo.name, 
             "game": streamInfo.game, 
@@ -1619,6 +1620,9 @@ async function launchBrowser() {
  */
 async function exposeFunctions() {
     if( !menuPage || menuPage.isClosed() ) return ERROR_MESSAGES.menuPageClosed;
+    await menuPage.exposeFunction("guystationSpeakTranscript", async transcript => {
+        await execFile("spd-say", ["--wait", "--", transcript]);
+    });
     await menuPage.exposeFunction( "guystationPerform", (path, body, peerId) => {
         switch(path) {
             case "/screencast/mouse":
@@ -2384,6 +2388,23 @@ async function switchBrowseTab(id) {
 
 /**************** Data Functions ****************/
 
+async function readSystemMetadata(system) {
+    const metadata = await fsExtra.readFile(generateMetaDataLocation(system), "utf8");
+    return JSON.parse(metadata.replace(/\/home\/james\b|james/g, placeholder =>
+        JSON.stringify(placeholder === "james" ? desktopAccount.username : desktopHome).slice(1, -1)));
+}
+
+async function refreshSambaLaunchData() {
+    // Checking the cached revision avoids a second full scan on ordinary launches.
+    try {
+        const {data} = await axios.get(HTTP + sambaUrl + ":" + PORT + "/data-quick?omitSystems=true", { timeout: 2000 });
+        if( sambaCatalogHash && data.systemsDictHash === sambaCatalogHash ) return;
+    } catch(err) {
+        // getData can also read the mounted library when the server API is unavailable.
+    }
+    await getData();
+}
+
 /**
  * Generate data about available options to the user.
  * The result is cached.
@@ -2409,7 +2430,8 @@ async function getData( startup, noPlaying, nonessential ) {
     }
 
     function setCurrentPlaying() {
-        if( currentSystem && !currentGame ) {
+        if( !newSystemsDict[currentSystem] ) return;
+        if( !currentGame ) {
             newSystemsDict[currentSystem].playing = true;
         }
         else if( currentSystem && currentGame ) {
@@ -2418,27 +2440,38 @@ async function getData( startup, noPlaying, nonessential ) {
             // If the current game is a playlist, set it's parent (the playlist) to playing
             if( currentParents.length ) {
                 let parentGameDictEntry = getGameDictEntry(currentSystem, currentParents.slice(currentParents.length-1)[0], currentParents.slice(0, currentParents.length-1), newSystemsDict);
-                if( parentGameDictEntry.isPlaylist ) {
+                if( parentGameDictEntry && parentGameDictEntry.isPlaylist ) {
                     gameDictEntry = parentGameDictEntry;
                 }
             }
-            gameDictEntry.playing = true;
+            if( gameDictEntry ) gameDictEntry.playing = true;
         }
     }
 
     // samba mode, rather than reading files on a remote server (slow), ask for the information we need from the samba host
     if( sambaOn ) {
         try {
-            let json = await axios.get( HTTP + sambaUrl + ":" + PORT + "/data?noPlaying=1" + (nonessential ? "&nonessential=1" : "") );
+            let json = await axios.get( HTTP + sambaUrl + ":" + PORT + "/data?noPlaying=1" + (nonessential ? "&nonessential=1" : ""), { timeout: 5000 } );
             json = json.data;
-            newSystemsDict = json.systems;
+            // Use the server's game catalog and resolve emulator commands and settings for this player.
+            let metadata = sambaSystemMetadata;
+            if( !metadata || !sambaCatalogHash || sambaCatalogHash !== json.systemsDictHash ) {
+                metadata = new Map(await Promise.all(Object.keys(json.systems).map(async system =>
+                    [system, await readSystemMetadata(system)])));
+            }
+            for( const [system, remote] of Object.entries(json.systems) ) {
+                newSystemsDict[system] = { ...metadata.get(system), system, games: remote.games };
+            }
 
             setCurrentPlaying();
             systemsDict = newSystemsDict;
             setSystemsDictHash();
+            sambaCatalogHash = json.systemsDictHash;
+            sambaSystemMetadata = metadata;
             return;
         }
         catch(err) {
+            sambaCatalogHash = null;
             console.log(err);
         }
     }
@@ -2449,9 +2482,7 @@ async function getData( startup, noPlaying, nonessential ) {
     for( let system of systems ) {
 
         // Read the metadata
-        const metadata = await fsExtra.readFile(generateMetaDataLocation(system), "utf8");
-        let systemData = JSON.parse(metadata.replace(/\/home\/james\b|james/g, placeholder =>
-            JSON.stringify(placeholder === "james" ? desktopAccount.username : desktopHome).slice(1, -1)));
+        const systemData = await readSystemMetadata(system);
         // The key is the name of the system
         systemData.system = system;
 
@@ -2462,7 +2493,7 @@ async function getData( startup, noPlaying, nonessential ) {
             games = (await fsExtra.readdir(generateGamesDir(system), {withFileTypes: true})).filter(file => file.isDirectory()).map(dir => dir.name);
         }
         catch( err ) {
-            await fsExtra.mkdir( gamesDir );
+            if( !sambaOn ) await fsExtra.mkdir( gamesDir );
         }
         // Create the games dictionary - the key will be the name of the game
         let gamesDict = await generateGames( system, games, [], startup, noPlaying );
@@ -2543,13 +2574,13 @@ async function generateGames(system, games, parents=[], startup, noPlaying) {
                 tempCurParents.push(game);
                 gameData.games = await generateGames(system, gameDirContents.filter((name) => name != METADATA_FILENAME), tempCurParents, startup, noPlaying);
                 if( Object.keys(gameData.games).length == 0 ) {
-                    await deleteGame( MEDIA, game, curParents, true, true ); // will not call getData
+                    if( !sambaOn ) await deleteGame( MEDIA, game, curParents, true, true );
                     continue; // don't include in the json
                 }
             }
             else {
                 try {
-                    fetchGameData( system, game, curParents, metadataFileContents );
+                    if( !sambaOn ) fetchGameData( system, game, curParents, metadataFileContents );
                     if( metadataFileContents.cover ) gameData.cover = metadataFileContents.cover;
                     if( metadataFileContents.releaseDate ) gameData.releaseDate = metadataFileContents.releaseDate;
                     if( metadataFileContents.name ) gameData.name = metadataFileContents.name;
@@ -2559,7 +2590,7 @@ async function generateGames(system, games, parents=[], startup, noPlaying) {
             }
 
             // this will only ever be for a real game - only things we want to save will be at this point
-            if( startup && gameData.status == STATUS_DOWNLOADING ) {
+            if( startup && !sambaOn && gameData.status == STATUS_DOWNLOADING ) {
                 await updateGameMetaData( system, game, curParents, {
                     status: STATUS_ROM_FAILED,
                     percent: null
@@ -2620,18 +2651,17 @@ async function generateSaves( system, game, parents ) {
     // Try to read all the saves in the saves directory
     // save states are handled from within the emulator itself
     try {
-        saves = (await fsExtra.readdir(savesDir, {withFileTypes: true})).filter(file => file.isDirectory() && file.name != SCREENSHOTS_DIR && file.name != NAND_TMP_DIR).map(dir => dir.name);
+        saves = (await fsExtra.readdir(savesDir, {withFileTypes: true})).filter(file => file.isDirectory() && file.name !== CURRENT_SAVE_DIR && file.name != SCREENSHOTS_DIR && file.name != NAND_TMP_DIR).map(dir => dir.name);
     }
     // If there is no saves directory, make one and make a default save
     catch(err) {
-        await fsExtra.mkdir(savesDir); // create the saves directory
+        if( !sambaOn ) await fsExtra.ensureDir(savesDir);
     }
     // We need at least one save
-    if( saves.length == 0 ) {
+    if( !sambaOn && !saves.length ) {
         // Force the save update, becase systemsDict won't be updated to pass the error check yet,
         // and since we're doing it, there won't be any errors.
         await newSave( system, game, DEFAULT_SAVE_DIR, true, parents ); // create a default save directory
-        await changeSave( system, game, DEFAULT_SAVE_DIR, true, parents );
         saves.push( DEFAULT_SAVE_DIR );
     }
 
@@ -2650,7 +2680,7 @@ async function generateSaves( system, game, parents ) {
         }
         // Make the screenshots directory if it doesn't exist
         catch(err) {
-            await fsExtra.mkdir(screenshotsDir);
+            if( !sambaOn ) await fsExtra.ensureDir(screenshotsDir);
         }
 
         // Add the save to the saves directory
@@ -2660,10 +2690,13 @@ async function generateSaves( system, game, parents ) {
     let currentSave = await getCurrentSave(system, game, parents);
     // if the current save isn't working -- i.e. the symlink is messed up, get another one.
     // we know there will be at least one, since if there were 0 we already created one
-    if( !currentSave ) {
-        // force in case we just created a directory
-        await changeSave( system, game, saves[0], true, parents );
-        currentSave = await getCurrentSave(system, game, parents);
+    if( !currentSave && sambaOn ) {
+        // CIFS can expose the server's current-save symlink as a directory. Only the storage host manages it.
+        const previous = systemsDict[system] && getGameDictEntry(system, game, parents);
+        if( previous && saves.includes(previous.currentSave) ) currentSave = previous.currentSave;
+        else if( saves.length === 1 ) currentSave = saves[0];
+    } else if( !currentSave ) {
+        currentSave = await selectSaveLink(generateSaveDir(system, game, CURRENT_SAVE_DIR, parents), saves[0], saves);
     }
 
     return Promise.resolve({ savesDict: savesDict, currentSave: currentSave });
@@ -2810,20 +2843,14 @@ function generateScreenshotsDir(system, game, save, parents) {
  * @returns {(null|Object)} An object representing the game or null if one is not found.
  */
 function getGameDictEntry(system, game, parents, alternateDict) {
-    if( !system || !game ) {
-        return null;
+    const catalog = alternateDict || systemsDict;
+    if( !game || !catalog[system] ) return null;
+    let games = catalog[system].games;
+    for( const parent of parents ) {
+        if( !games || !games[parent] ) return null;
+        games = games[parent].games;
     }
-    let games = (alternateDict ? alternateDict : systemsDict)[system].games;
-    let parentsCopy = parents.slice(0);
-    while( parentsCopy && parentsCopy.length ) {
-        try {
-            games = games[parentsCopy.shift()].games;
-        }
-        catch(err) {
-            return null; // Used for adding sub symlinks
-        }
-    }
-    return games[game];
+    return (games && games[game]) || null;
 }
 
 /**
@@ -2847,7 +2874,7 @@ function isBrowserOrClone( system ) {
  */
 async function launchGame(system, game, restart=false, parents=[], dontSaveResolution, forceNoNand) {
 
-    let useInstaller = false;
+    let launchRom;
     let noGame = false;
     if( game === null && system != MEDIA ) {
         noGame = true;
@@ -2867,15 +2894,11 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
         else if( gameDictEntry.status == STATUS_ROM_FAILED ) {
             return Promise.resolve(ERROR_MESSAGES.romFailedDownload);
         }
-        if( !( await fsExtra.exists(launchRomLocation( system, game, gameDictEntry.rom, parents )) ) && !isBrowserOrClone(system) && !gameDictEntry.isPlaylist ) {
-            if( !gameDictEntry.installer || !(await fsExtra.exists(launchRomLocation( system, game, gameDictEntry.installer, parents ))) ) {
-                return Promise.resolve(ERROR_MESSAGES.noRomFile);
-            }
-            else {
-                useInstaller = true;
-            }
+        if( !isBrowserOrClone(system) && !gameDictEntry.isPlaylist ) {
+            launchRom = await findLaunchRom(gameDictEntry, name => launchRomLocation(system, game, name, parents), sambaOn ? SYSTEMS_DIR_FULL : null);
+            if( !launchRom ) return ERROR_MESSAGES.noRomFile;
         }
-        else if( system == MEDIA && (!menuPage || menuPage.isClosed())) {
+        if( system == MEDIA && (!menuPage || menuPage.isClosed())) {
             return Promise.resolve(ERROR_MESSAGES.menuPageClosed);
         }
         else if( isBrowserOrClone(system) && !gameDictEntry.siteUrl ) {
@@ -2902,24 +2925,18 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
         return Promise.resolve( launchGame(system, Object.keys(gameDictEntry.games)[startIndex], false, tempParents ) );
     }
 
-    // We need to keep track of these variables to determine if we need to renegotiate a screencast
-    let oldSystem = currentSystem;
-    let menuPageWasActive = await menuPageIsActive();
-    let startedGame = false;
-    let currentResolution = (await execPromise(GET_RESOLUTION_COMMAND)).toString();
-
     // Restart unless restart is false, we have a current emulator, and we are playing the game we selected
     let fullScreenTries = MAX_ACTIVATE_TRIES;
     let activateTries = MAX_ACTIVATE_TRIES;
     if( !isBeingPlayed(system, game, parents) || restart || !currentEmulator ) {
         await quitGame();
-        
-        // for screencast
-        currentResolution = properResolution;
-        startedGame = true;
+        properEmulatorResolution = null;
 
         let command = systemsDict[system].command;
         if( noGame && systemsDict[system].frontendCommand ) command = systemsDict[system].frontendCommand;
+        if( noGame && system === SYSTEM_N64 && path.basename(command) === "m64py" ) {
+            await execFile("python", [path.join(__dirname, "../scripts/configure-m64py.py")]);
+        }
 
         if( isBrowserOrClone(system) ) {
             let gameDictEntry = getGameDictEntry( system, game, parents );
@@ -2968,9 +2985,7 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
         let arguments = [];
 
         if( !noGame ) {
-            let romName = getGameDictEntry(system, game, parents)[useInstaller ? "installer" : "rom"];
-            let romLocation = launchRomLocation(system, game, romName, parents);
-            arguments.push( systemsDict[system].romOnly ? romName : romLocation );
+            arguments.push( systemsDict[system].romOnly ? launchRom.name : launchRom.location );
 
             if( systemsDict[system].saveDirFlag ) {
                 if( systemsDict[system].optionPrefix ) { arguments.push( systemsDict[system].optionPrefix ); }
@@ -3011,7 +3026,15 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
             }
         }
 
-        currentEmulator = proc.spawn( command, arguments, {detached: true, stdio: 'ignore'} );
+        let env = process.env;
+        if( system === SYSTEM_NES && path.basename(command) === "fceux" ) {
+            const library = "libguystation-fceux.so";
+            env = { ...env,
+                LD_LIBRARY_PATH: [path.resolve("node_modules/.guystation"), env.LD_LIBRARY_PATH].filter(Boolean).join(":"),
+                LD_PRELOAD: [library, env.LD_PRELOAD].filter(Boolean).join(" ")
+            };
+        }
+        currentEmulator = proc.spawn( command, arguments, {detached: true, stdio: 'ignore', env} );
         await updateMute();
         currentEmulator.on('exit', blankCurrentGame);
 
@@ -3052,13 +3075,6 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
             }
         }
 
-        // now that we are fullscreen, save the proper emulator resolution
-        // If this fails, it might will blank in which case we can get it again later
-        properEmulatorResolution = null;
-        // saveCurrentEmulatorResolution();
-        // We actually don't want to do this here, and it will consistenly fail. We'll either get the right resolution
-        // when we screencastPrepare, or when we see the window is hidden in the failsafe (what we'd do anyway if this failed).
-    
         if( nandPromise ) { // This will essentially relaunch the game
             let val = await nandPromise.promise;
             return val;
@@ -3110,61 +3126,39 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
         }
     }
 
-    // failsafe fullscreen and activate
-    // keep trying in the background to activate and 
-    // mupen didnt always fullscreen again after refocus on screenshare refocus especially
-    // It also liked to minimize if started too ealy
-    clearInterval(continueInterval);
+    stopFullscreenChecks();
     if( systemsDict[system].fullScreenFailsafe && !noGame ) {
-        let failsafeTries = 0;
-        // this interval will be cleared if we go home or quit the game.
-        // until that point, just keep forcing it open
-        continueInterval = setInterval( async function() {
-            if( failsafeTries >= fullScreenTries ) clearInterval(continueInterval);
+        const emulator = systemsDict[system];
+        let attempts = 0;
+        const checkFullscreen = async function() {
+            const timer = fullscreenCheckTimer;
             try {
-                let currentWindowStatus = (await execPromise(systemsDict[system].failsafeStateCheck)).toString();
-                
-                // For some reason Mupen is not resized when in starts some times,
-                // but from tests, it consistently reports the right resolution after a while
-                // This seems to be when we need to call this
-                // It's when this is true that we can get the proper resolution from the get resolution command
-                // and if it is true, we likely didn't have the proper resolution before
-                // This was discovered from testing - before this point (following startup), wrong resolution or no resolution, at this point, right resolution
-                // This will only happen if we click screenshare really quickly after starting. 
-                // We know we will hit this point at least once, because starting screenshare really quickly causes the emulator to be hidden.
-                // If we have waited a while after startup, we'll simply get the right resolution in screencastPrepare,
-                // we'll never hit this hidden state.
-                if(currentWindowStatus.includes(HIDDEN_STATE)) {
-                    await saveCurrentEmulatorResolution();
+                const state = (await execPromise(emulator.failsafeStateCheck)).toString();
+                if( timer !== fullscreenCheckTimer ) return;
+                const hidden = state.includes(HIDDEN_STATE);
+                if( hidden ) {
+                    const mode = await readEmulatorResolution(emulator);
+                    if( timer !== fullscreenCheckTimer ) return;
+                    if( mode ) properEmulatorResolution = mode;
                 }
-
-                let shouldRenegotiate = false;
-                if( currentResolution != properEmulatorResolution ) {
-                    if( (oldSystem != SYSTEM_N64 || menuPageWasActive || startedGame) && currentSystem == SYSTEM_N64 && startedClientIds.length ) {
-                        shouldRenegotiate = true;
-                    }
-                    else {
-                        // this is done in renegotiation
+                if( properEmulatorResolution ) {
+                    const desktopMode = (await execPromise(GET_RESOLUTION_COMMAND)).toString().trim();
+                    if( timer !== fullscreenCheckTimer ) return;
+                    if( desktopMode !== properEmulatorResolution ) {
                         await execPromise(SET_RESOLUTION_COMMAND + properEmulatorResolution);
                     }
                 }
-                if(!currentWindowStatus.includes(FULLSCREEN_STATE) ) {
-                    await execPromise(systemsDict[system].fullScreenFailsafe);
+                if( timer === fullscreenCheckTimer && !state.includes(FULLSCREEN_STATE) ) {
+                    await execPromise(emulator.fullScreenFailsafe);
                 }
-                if(currentWindowStatus.includes(HIDDEN_STATE)) {
-                    await execPromise(systemsDict[system].activateCommand);
-                }
-
-                // we only need to renegotiate on resolution changes and when we are not already on the n64/started a new game
-                if( shouldRenegotiate ) {
-                    renegotiate();
-                }
-
-                currentResolution = (await execPromise(GET_RESOLUTION_COMMAND)).toString();
+                if( timer === fullscreenCheckTimer && hidden ) await execPromise(emulator.activateCommand);
             }
-            catch(err) {}
-            failsafeTries++;
-        }, FAILSAFE_TRIES_INTERVAL );
+            catch(err) { /* The emulator window may still be opening. */ }
+            if( timer === fullscreenCheckTimer && ++attempts < fullScreenTries ) {
+                fullscreenCheckTimer = setTimeout(checkFullscreen, FAILSAFE_TRIES_INTERVAL);
+            }
+        };
+        fullscreenCheckTimer = setTimeout(checkFullscreen, FAILSAFE_TRIES_INTERVAL);
     }
 
     await ensurePipNotFullscreen();
@@ -3178,7 +3172,7 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
  */
 async function quitGame() {
 
-    clearInterval(continueInterval); // put this here just to be safe
+    stopFullscreenChecks();
 
     if(currentEmulator) {
         if(!isBrowserOrClone(currentSystem) && currentSystem != MEDIA) {
@@ -3240,7 +3234,7 @@ async function quitGame() {
  * @returns {Promise} A promise containing false.
  */
 async function blankCurrentGame() {
-    clearInterval(continueInterval); // put this here just to be safe
+    stopFullscreenChecks();
     pcChangeClear = setTimeout( () => clearInterval(pcChangeLoop), WATCH_FOLDERS_INTERVAL * 5); // stop looking for pc game changes - give some time to find installed files
 
     currentGame = null;
@@ -3384,7 +3378,7 @@ async function getCurrentSave(system, game, parents) {
 
     try {
         let readLink = await fsExtra.readlink( currentSaveDir );
-        if( !(await fsExtra.exists(readLink)) ) {
+        if( !(await fsExtra.exists(currentSaveDir)) ) {
             return Promise.resolve(false);
         }
         return Promise.resolve(path.basename( readLink ));
@@ -3426,10 +3420,11 @@ async function newSave(system, game, save, force, parents=[]) {
     }
 
     // Create a new save directory
-    await fsExtra.mkdir( generateSaveDir( system, game, save, parents ) );
+    const mkdir = force ? fsExtra.ensureDir : fsExtra.mkdir;
+    await mkdir( generateSaveDir( system, game, save, parents ) );
     // Create the screenshots directory for the save
     // Since we don't want spoilers for other saves, keep screenshots save specific
-    await fsExtra.mkdir( generateScreenshotsDir( system, game, save, parents ) );
+    await mkdir( generateScreenshotsDir( system, game, save, parents ) );
 
     return Promise.resolve(false);
 }
@@ -3518,14 +3513,7 @@ async function changeSave(system, game, save, force, parents=[]) {
     }
 
     let currentSaveDir = generateSaveDir( system, game, CURRENT_SAVE_DIR, parents );
-    // Remove the current symlink
-    try {
-        await fsExtra.unlink( currentSaveDir );
-    }
-    catch(err) {} // OK, just means there was no current symlink
-
-    // Symlink the current save
-    await fsExtra.symlink( generateSaveDir( system, game, save, parents ), currentSaveDir, 'dir');
+    await selectSaveLink(currentSaveDir, save);
 
     return Promise.resolve(false);
 }
@@ -4842,17 +4830,18 @@ async function deleteGame( system, game, parents=[], force, isPlaylist=false ) {
  * @returns {Promise} - A promise containing false.
  */
 async function saveCurrentResolution() {
-    properResolution = (await execPromise(GET_RESOLUTION_COMMAND)).toString();
+    properResolution = (await execPromise(GET_RESOLUTION_COMMAND)).toString().trim();
     return Promise.resolve(false);
 }
 
-/**
- * Save the current emulator resolution
- * @returns {Promise} - A promise containing false.
- */
-async function saveCurrentEmulatorResolution() {
-    properEmulatorResolution = (await execPromise(systemsDict[currentSystem].getResolutionCommand ? systemsDict[currentSystem].getResolutionCommand : GET_RESOLUTION_COMMAND)).toString();
-    return Promise.resolve(false);
+function stopFullscreenChecks() {
+    clearTimeout(fullscreenCheckTimer);
+    fullscreenCheckTimer = null;
+}
+
+async function readEmulatorResolution(emulator) {
+    const mode = (await execPromise(emulator.getResolutionCommand || GET_RESOLUTION_COMMAND)).toString().trim();
+    return /^\d+x\d+$/.test(mode) ? mode : null;
 }
 
 /**
@@ -4866,7 +4855,7 @@ async function saveCurrentEmulatorResolution() {
  */
 async function ensureProperResolution() {
     if( properResolution ) {
-        let currentResolution = (await execPromise(GET_RESOLUTION_COMMAND)).toString();
+        let currentResolution = (await execPromise(GET_RESOLUTION_COMMAND)).toString().trim();
         if( currentResolution != properResolution ) {
             try {
                 await execPromise(SET_RESOLUTION_COMMAND + properResolution);
@@ -5084,7 +5073,7 @@ async function goHome() {
         return Promise.resolve(ERROR_MESSAGES.menuPageClosed);
     }
 
-    clearInterval(continueInterval);
+    stopFullscreenChecks();
 
     await ensurePipNotFullscreen();
 
@@ -5450,9 +5439,10 @@ function generateMessageUserName( id ) {
  * @returns {Promise} A promise containing false.
  */
 async function setMultipleControls( controllers ) {
-    controllers = controllers.sort().reverse(); // this is to set player 1 controls last to overwrite potential others
+    controllers = controllers.slice().sort((a, b) => b.controller - a.controller);
     for( let controller of controllers ) {
-        await setControls( controller.systems, controller.values, controller.controller, controller.nunchuk, controller.noExtension );
+        const error = await setControls( controller.systems, controller.values, controller.controller, controller.nunchuk, controller.noExtension );
+        if( error ) return error;
     }
     return Promise.resolve(false);
 }
@@ -5514,7 +5504,7 @@ async function setControls( systems, values, controller=0, nunchuk=false, noExte
                 browserControlsCache = JSON.parse(JSON.stringify(controlsObj)); // update the cache
             }
             else {
-                menuPage.evaluate( (controlsObj) => {
+                await menuPage.evaluate( (controlsObj) => {
                     window.localStorage.guystationJoyMapping = controlsObj;
                     joyMapping = JSON.parse(window.localStorage.guystationJoyMapping);
                 }, JSON.stringify(controlsObj) );
@@ -5524,62 +5514,59 @@ async function setControls( systems, values, controller=0, nunchuk=false, noExte
         // end browser special section
 
         if( !systemsDict[system].config ) return Promise.resolve(ERROR_MESSAGES.configNotAvailable);
+        const controllers = systemsDict[system].config.controllers;
+        if( controller && (!controllers || !controllers[controller]) ) continue;
+        // Existing installations may still list four ports for the two-port OnePAD plugin.
+        if( system === SYSTEM_PS2 && controller >= 2 ) continue;
 
         // Read all the config files
         let configFiles = await Promise.all(systemsDict[system].config.files.map( async file => {
             if( !(await fsExtra.exists(file)) ) {
-                await fsExtra.outputFile(file, "");
+                await fsExtra.ensureDir(path.dirname(file));
+                if( system === SYSTEM_SG ) {
+                    const defaults = path.join(path.dirname(systemsDict[system].command), "default.cfg");
+                    if( await fsExtra.pathExists(defaults) ) return fsExtra.readFile(defaults, "utf8");
+                }
+                return "";
             }
 
-            let str = (await fsExtra.readFile(file)).toString();
-            // PSP has some strange characters at the start of the file not even printed by linux
-            if( system == SYSTEM_PSP ) {
-                str = str.replace(/\s\[/,"[");
-            }
-            return Promise.resolve(str);
+            return fsExtra.readFile(file, "utf8");
         } ));
-        
-        // Parse all the config files
-        let configs = configFiles.map( configFile => {
-            // Blastem has a custom configuration format that isn't the standard .ini file
-            if( system == SYSTEM_SG ) {
-                // manually parse the config file into JSON
-                return JSON.parse(('{'+configFile+'}').replace(/#(.*)/g,"").replace(/(\S+)\s{/g, '"$1": {').replace(/([^\s}{]+)\s([^\r\n{]+)/g,'"$1":"$2"').replace(/"(\s+)"/g,'",$1"').replace(/}(\s+)"/g,'},$1"'));
-            }
-            else { 
-                return ini.parse(configFile)
-            }
-        });
+
+        const rootOnly = system === SYSTEM_NES || system === SYSTEM_PS2;
+        const separator = rootOnly || system === SYSTEM_PSP || system === SYSTEM_NGC ? " = " : "=";
+        const documents = configFiles.map(text => system === SYSTEM_SG ? readBlastemConfig(text) : readEzNativeIni(text, rootOnly, separator));
+        const configs = documents.map(document => document.values);
         let controls = systemsDict[system].config.controls;
         // control formats will map the common user expect values of "key", "button", and "axis" to whatever they are listed as in the ini file (e.g. "Keyboard")
         let controlFormat = systemsDict[system].config.controlFormat;
-        let controllers = systemsDict[system].config.controllers;
-
-        if( controller && (!controllers || !controllers[controller]) ) continue; // this system doesn't have a player 2 or what not.
-
-        // disable default for 3ds
+        let citraProfilePrefix;
         if( system == SYSTEM_3DS ) {
             let config = configs[0];
             if( !config.Controls ) config.Controls = {};
             if( !config.UI ) config.UI = {};
 
-            let controlsKeys = Object.keys(config.Controls);
-            for( let key of controlsKeys ) {
-                if( key.match(/profiles\\1\\.*\\default/) ) {
-                    config.Controls[key] = false;
+            let profileCount = Number(config.Controls["profiles\\size"]);
+            if( !Number.isInteger(profileCount) || profileCount < 1 ) {
+                // Citra reads old single-profile files directly from Controls until it creates the array.
+                for( const key of Object.keys(config.Controls) ) {
+                    if( key.startsWith("profiles\\") || key === "profile" || key === "profile\\default" ) continue;
+                    const target = "profiles\\1\\" + key;
+                    if( !(target in config.Controls) ) config.Controls[target] = config.Controls[key];
                 }
-                // citra expects these values wrapped in quotes, which the ini reader removes
-                try {
-                    if(config.Controls[key].match(/engine:/)) {
-                        config.Controls[key] = '"' + config.Controls[key] + '"';
-                    }
-                }
-                catch(err) {/*ok*/}
+                profileCount = 1;
+                config.Controls["profiles\\size"] = profileCount;
             }
-            config.UI["Shortcuts\\Main%20Window\\Capture%20Screenshot\\KeySeq\\default"] = false;
+            const selected = Number(config.Controls.profile);
+            const active = config.Controls["profile\\default"] !== "true" && Number.isInteger(selected)
+                ? Math.max(0, Math.min(selected, profileCount - 1)) : 0;
+            citraProfilePrefix = "profiles\\" + (active + 1) + "\\";
         }
 
-        let seenFinalKeys = {}; // This means we have a value for a mapping, so don't delete it (helps with axis and dpad mapped to "left")
+        if( system === SYSTEM_NDS ) setDesmumeControls(configs[0], controls, values);
+        const bindingsByAction = new Map();
+        const updatedSticks = new Set();
+        const previousPorts = system === SYSTEM_N64 ? mupenPorts(configs[0], controllers) : null;
         let seenFinalValues = {};
         // for each of the controls listed
         for( let control in controls ) {
@@ -5588,17 +5575,30 @@ async function setControls( systems, values, controller=0, nunchuk=false, noExte
             // this is what we will set the value to
             // we have two seperate objects, the usercontrol object provided by the user telling us what to enter
             // and the controlInfo object from the system metadata guiding us on how to enter it
+            if( system === SYSTEM_NDS && controls[control].keyboardKeys ) continue;
             let userControls = values[control];
 
             if( userControls ) {
                 let controlParts = [];
                 let keyControlParts = [];
-                let controlInfo = controls[control];
+                const controlInfo = { ...controls[control], actualControl: control };
                 let config = controlInfo.iniIndex ? configs[controlInfo.iniIndex] : configs[0];
-                controlInfo.actualControl = control; // this is used later.
 
                 // we know we he have keys for everything, but we might not have nunchukKeys
-                if( nunchuk && !controlInfo.nunchukKeys ) continue;
+                const useNunchukKeys = system === SYSTEM_WII && nunchuk && control !== SCREENSHOT_CONTROL;
+                if( useNunchukKeys && !controlInfo.nunchukKeys ) continue;
+                if( system === SYSTEM_3DS && controlInfo.controlsRegex ) {
+                    const [section, firstProfileKey] = controlInfo.keys;
+                    const name = firstProfileKey.replace("profiles\\1\\", citraProfilePrefix);
+                    if( !updatedSticks.has(name) ) {
+                        const directions = Object.entries(controls).filter(([, info]) => info.keys[1] === firstProfileKey);
+                        const useDefault = config[section][name + "\\default"] === "true";
+                        config[section][name] = updateCitraStick(useDefault ? "" : config[section][name], directions, values);
+                        config[section][name + "\\default"] = false;
+                        updatedSticks.add(name);
+                    }
+                    continue;
+                }
 
                 // values need to be cleared out that are currently mapped to this control
                 // only keyboard keys are valid for PS2 right now
@@ -5654,7 +5654,7 @@ async function setControls( systems, values, controller=0, nunchuk=false, noExte
                 for( let userControl of userControls ) {
 
                     // Screenshot only allows keys (not buttons or axis)
-                    if( userControl.type != KEY_CONTROL_TYPE && control == SCREENSHOT_CONTROL ) continue;
+                    if( userControl.type && userControl.type !== KEY_CONTROL_TYPE && control === SCREENSHOT_CONTROL ) continue;
 
                     // in this case, the values in the ini are actually the controls for the emulator
                     // the keys are all at the root level for ps2
@@ -5682,7 +5682,7 @@ async function setControls( systems, values, controller=0, nunchuk=false, noExte
                             // PS2 only allows key values right now
                             if( userControl.type == KEY_CONTROL_TYPE ) {
                                 let newKey = translateButton( system, userControl, controlInfo, controlFormat, null, config, controllers, controller );
-                                config[newKey] = controlInfo.values[0];
+                                if( newKey ) config[newKey] = controlInfo.values[0];
                             }
                         }
                         continue;
@@ -5693,7 +5693,7 @@ async function setControls( systems, values, controller=0, nunchuk=false, noExte
                     // note that this is different to when we can set multiple controls, both keyboard and gamepad,
                     // to a button. This is when in the config, they are actually in two seperate places.
                     let keys = controlInfo.keys;
-                    if( nunchuk ) keys = controlInfo.nunchukKeys;
+                    if( useNunchukKeys ) keys = controlInfo.nunchukKeys;
                     let curControlParts = controlParts;
                     if( userControl.type == KEY_CONTROL_TYPE && controlInfo.keyboardKeys ) {
                         keys = controlInfo.keyboardKeys;
@@ -5711,28 +5711,31 @@ async function setControls( systems, values, controller=0, nunchuk=false, noExte
                     }
 
                     let finalKey = keys[keys.length-1];
+                    if( system === SYSTEM_3DS ) {
+                        finalKey = finalKey.replace("profiles\\1\\", citraProfilePrefix);
+                        configSetting[finalKey + "\\default"] = false;
+                    }
                     // we may have a slightly different path for the specific controller
                     if( controller && controllers && finalKey.match(controllers[0]) ) finalKey = finalKey.replace(controllers[0], controllers[controller]);
 
-                    // Note that a control can require multiple components (e.g. an axis with X plus and X minus) which thus userControl.button is an array
-                    // This is different to when there are multiple controls mapped to a button (e.g. Dpad left and arrow key left) in which case both need to be run through translateButton
-                    // however, we actually seperate out everything, so the user should only ever pass a single item in an array. we'll add to it from pre-exising as need be.
-                    curControlParts.push( translateButton( system, userControl, controlInfo, controlFormat, configSetting[finalKey], config, controllers, controller, nunchuk, noExtension ) );
+                    if( curControlParts.length && system !== SYSTEM_GBA && system !== SYSTEM_PSP ) continue;
+                    let binding = translateButton( system, userControl, controlInfo, controlFormat, configSetting[finalKey], config, controllers, controller, nunchuk, noExtension );
+                    if( !binding && userControl !== userControls[userControls.length - 1] ) continue;
+                    if( !binding && system === SYSTEM_N64 && controlInfo.controlsRegex ) {
+                        binding = setMupenDirection(configSetting[finalKey], controlInfo.selfPosition);
+                    }
+                    if( system === SYSTEM_GBA || system === SYSTEM_PSP ) {
+                        // Several form fields can feed one action, such as the GBA D-pad and left stick.
+                        if( !bindingsByAction.has(finalKey) ) bindingsByAction.set(finalKey, []);
+                        curControlParts = bindingsByAction.get(finalKey);
+                        if( binding && !curControlParts.includes(binding) ) curControlParts.push(binding);
+                    }
+                    else if( binding ) curControlParts.push(binding);
 
-                    // we only allow one control for systems except vba-m and ppsspp
-                    if( system != SYSTEM_GBA && system != SYSTEM_PSP ) {
-                        curControlParts = [curControlParts[0]];
-                    }
-                    else if(seenFinalKeys[finalKey]) {
-                        curControlParts = [...(configSetting[finalKey].split()), ...curControlParts].filter(el => el);
-                    }
-   
-                    // We'll just update each time
-                    if( curControlParts.length === 1 && !curControlParts[0] ) delete configSetting[finalKey]; // delete no control
-                    else {
-                        configSetting[finalKey] = curControlParts.join(CONFIG_JOINER);
-                        seenFinalKeys[finalKey] = true;
-                    }
+                    const value = curControlParts.join(CONFIG_JOINER);
+                    if( value ) configSetting[finalKey] = value;
+                    else if( system === SYSTEM_3DS ) configSetting[finalKey] = control === SCREENSHOT_CONTROL ? "" : "[empty]";
+                    else delete configSetting[finalKey];
                     // This needs to be here since the indicator key isn't updated until above
                     if( system === SYSTEM_SNES ) {
                         correctJoystickDevice( config, controllers, controller, [SNES_MANUAL_CONTROLLER, controlInfo.keys[controlInfo.keys.length-1]], /^Keyboard/, [SNES_MANUAL_CONTROLLER, controlInfo.keys[controlInfo.keys.length-1]], /(?<=Joystick )\d+/, 1 );
@@ -5741,28 +5744,15 @@ async function setControls( systems, values, controller=0, nunchuk=false, noExte
             }
         }
 
-        let configIndex = 0;
-        for( let config of configs ) {
-            let writeValue;
-            if( system === SYSTEM_SG ) {
-                writeValue = JSON.stringify(config, null, 2).replace(/[\",:]/g,"").replace(/  /g,"\t");
-                writeValue = writeValue.replace(/^\s*{/,"");
-                writeValue = writeValue.replace(/}$/,"");
-                writeValue = writeValue.replace(/\n\t/g,"\n");
+        if( system === SYSTEM_N64 && Object.keys(values).some(key => controls[key] && key !== SCREENSHOT_CONTROL) ) {
+            updateMupenDevices(configs[0], controllers, Number(controller), previousPorts);
+        }
+        for( const [index, document] of documents.entries() ) {
+            let result = document.stringify();
+            if( system === SYSTEM_PS2 && index === 0 && Object.keys(values).some(key => controls[key] && controls[key].values) ) {
+                result = orderOnepadConfig(result);
             }
-            else {
-                writeValue = ini.stringify(config, {'whitespace': system == SYSTEM_NES || system == SYSTEM_PSP || system == SYSTEM_PS2 || system == SYSTEM_NGC ? true : false});
-
-                // the ini file tries to escape the wrapped quotes, but citra doesn't like that.
-                if( system == SYSTEM_3DS ) writeValue = writeValue.replace( /"\\"|\\""/g, '"');
-                // VBAM just uses characters as keys but ini tries to escape them.
-                else if( system == SYSTEM_GBA ) writeValue = writeValue.replace( /\\;/g, ';' );
-                // desmume should never have quotes
-                else if(system == SYSTEM_NDS && configIndex == 1) writeValue = writeValue.replace( /"|'/g, "" );
-            }
-
-            await fsExtra.writeFile(systemsDict[system].config.files[configIndex], writeValue);
-            configIndex++;
+            if( result !== configFiles[index] ) await fsExtra.writeFile(systemsDict[system].config.files[index], result);
         }
 
     }
@@ -5796,81 +5786,39 @@ function translateButton( system, userControl, controlInfo, controlFormat, curre
     // we may have a different format than if we are mapping an axis on the user controller to a button on the emalator controller
     if( typeof controlFormat == OBJECT_TYPE ) controlFormat = controlFormat[controlInfo.type ? controlInfo.type : BUTTON_CONTROL_TYPE];
 
-    if( !userControl.type ) return ""; // null control - this is when they enter a blank control and we need to clear it out
+    if( !controlFormat ) return ""; // empty control or unsupported input type
 
-    // we can read controls from a regex if each line has multiple controls
-
-    controlButtons = [controlButtons[0]]; // IMPORTANT
-    if( controlInfo.controlsRegex ) {
-        let controlsRegex = controlInfo.controlsRegex;
-        let selfPosition = controlInfo.selfPosition;
-        // the controlsRegex can be an object and we can use a different regex based on what the USER is setting
-        // the reason we need this is because an emulator may have different formats for different types, and we
-        // need to be able to read those formats
-        // so for regex, it's like the controlFormat object, except the inner value in that is implied (emulator type = axis),
-        // and the outer value (user type) is specified.
-        if( typeof controlsRegex == OBJECT_TYPE ) controlsRegex = controlsRegex[userControl.type];
-        if( typeof selfPosition == OBJECT_TYPE ) selfPosition = selfPosition[userControl.type];
-
-        // basically if the current type (axis, buttons, key) matches the type we are setting, we'll pull current values from it,
-        // otherwise, we just reset/clear out the string
-        // when we don't have typed controls regexs like for mupen, we'll make whatever's there. So if the user is mapping
-        // a keyboard key to an axis, but only one direction, the other direction might really correspond to
-        // an axis, so we might have key(65,1+) until they change it.
-
-        let match = currentControlValue ? currentControlValue.match(new RegExp(controlsRegex)) : null;
-        let newControl = controlButtons[0];
-        if( match ) {
-            // only get the matches
-            controlButtons = match.slice(1);
-        }
-        else {
-            if( !controlFormat ) return "";
-            // create an empty array long enough to properly fill all the $CONTROL values in the format
-            controlButtonsLength = (controlFormat.match(new RegExp(CONTROL_STRING.replace("$","\\$"), "g")) || []).length;
-            controlButtons = [];
-            for( let i=0; i<controlButtonsLength; i++ ) {
-                controlButtons.push("");
-            }
-        }
-        controlButtons[selfPosition] = newControl;
+    controlButtons = [controlButtons[0]];
+    if( userControl.type === KEY_CONTROL_TYPE ) {
+        const key = translateEzKey(system, controlButtons[0], controlInfo.actualControl === SCREENSHOT_CONTROL);
+        if( key === "" ) return "";
+        controlButtons[0] = key;
     }
-
     // For n64, we use key(keycode)
     if( system == SYSTEM_N64 ) {
-        if( userControl.type == KEY_CONTROL_TYPE ) {
-            // mupen expects the sdl keycodes
-            controlButtons = controlButtons.map( el => el && sdlMap[el] ? sdlMap[el] : el );
-            if( controlInfo.actualControl == SCREENSHOT_CONTROL ) controlFormat = CONTROL_STRING;
+        if( controlInfo.actualControl == SCREENSHOT_CONTROL ) {
+            if( !config.CoreEvents.Version ) config.CoreEvents.Version = "1.000000";
+            controlFormat = CONTROL_STRING;
+        } else {
+            const pad = config[controllers[controller]];
+            // The bundled SDL plugin discards a controller section without its version.
+            if( !pad.version ) pad.version = "2.000000";
+            if( pad.plugged === undefined ) pad.plugged = "True";
+            pad.mode = 0;
         }
-
-        let controllerKey = N64_MANUAL_CONTROLLER;
-        if( controller && controllers && controllerKey.match(controllers[0]) ) controllerKey = controllerKey.replace(controllers[0], controllers[controller]);
-        if( !config[controllerKey] ) config[controllerKey] = {};
-        config[controllerKey][N64_MANUAL_KEY] = N64_MANUAL_VALUE;
-        correctJoystickDevice( config, controllers, controller, [N64_MANUAL_CONTROLLER, N64_IS_KEYBOARD_INDICATOR], /^key/, [N64_MANUAL_CONTROLLER, N64_DEVICE_KEY], /.*/ );
+        if( controlInfo.controlsRegex ) return setMupenDirection(currentControlValue, controlInfo.selfPosition, userControl.type, controlButtons[0]);
     }
     // gba expects uppercase key names
     else if( system == SYSTEM_GBA && userControl.type == KEY_CONTROL_TYPE ) {
-        // vbam expects a certain mapping
-        controlButtons = controlButtons.map( el => el ? vbamMap[el] : el );
-    }
-    // desmume is custom
-    else if( system == SYSTEM_NDS ) {
-        if( userControl.type == KEY_CONTROL_TYPE ) {
-            if( controlInfo.actualControl == SCREENSHOT_CONTROL ) controlButtons = controlButtons.map( el => el ? gdkNameMap[el] : el );
-            else controlButtons = controlButtons.map( el => el ? gdkMap[el] : el );
-        }
-        else if( userControl.type ) {
-            controlButtons = controlButtons.map( el => codeToDesmumeJoystick(userControl.type, el) );
-        }
+        const key = controlButtons[0];
+        releaseVbamShortcut(config, key);
+        // wxWidgets accepts a numeric key:modifier pair, including punctuation
+        // that would otherwise be a binding separator or an escape character.
+        if( key.length === 1 && ",;='[]\\".includes(key) ) controlButtons[0] = key.charCodeAt(0) + ":0";
     }
     // snes expects x11 key names and a space between the axis and direction
     else if( system == SYSTEM_SNES ) {
-        if( userControl.type == KEY_CONTROL_TYPE ) {
-            controlButtons = controlButtons.map( el => el ? x11Map[el] : el );
-        }
-        else {
+        if( userControl.type !== KEY_CONTROL_TYPE ) {
             if( !controlFormat ) return ""; // will delete
             controlFormat = controlFormat.replace("1", controller+1);
             if( userControl.type == AXIS_CONTROL_TYPE ) {
@@ -5887,12 +5835,6 @@ function translateButton( system, userControl, controlInfo, controlFormat, curre
         if( userControl.type == KEY_CONTROL_TYPE ) {
             if( controlInfo.actualControl == SCREENSHOT_CONTROL ) {
                 controlFormat = CONTROL_STRING;
-                // citra expects the keycodes of lowercase keys
-                controlButtons = controlButtons.map( el => el && citraMap[el] ? citraMap[el] : el );
-            }
-            else {
-                // citra expects the keycodes of lowercase keys
-                controlButtons = controlButtons.map( el => el && qtMap[el] ? qtMap[el] : el );
             }
         }
         // for mapping a user axis to a button
@@ -5901,21 +5843,13 @@ function translateButton( system, userControl, controlInfo, controlFormat, curre
             controlButtons = controlButtons.map( function(button) {
                 let axis = button.substring(0, button.length-1);
                 let direction = button.substring(button.length-1);
-                return axis + DIRECTION_MODIFIER_3DS + direction;
+                return axis + ",direction:" + direction + ",threshold:" + (direction === "-" ? "-0.5" : "0.5");
             } );
         }
-        // for mapping an axis to an axis
-        else if ( userControl.type == AXIS_CONTROL_TYPE && (controlInfo.type == AXIS_CONTROL_TYPE) ) {
-            // remove the direction
-            controlButtons = controlButtons.map( function(button) {
-                let axis = button;
-                if( button.length > 1 ) axis = button.substring(0, button.length-1);
-                return axis;
-            } );
-        }
+
     }
-    // For NES
-    else if( system == SYSTEM_NES ) {
+    // FCEUX's screenshot shortcut is independent of the player's input device.
+    else if( system === SYSTEM_NES && controlInfo.actualControl !== SCREENSHOT_CONTROL ) {
 
         let controllerKey = NES_DEVICE_TYPE_KEY;
         let deviceNumKey = NES_DEVICE_NUM_KEY;
@@ -5923,7 +5857,7 @@ function translateButton( system, userControl, controlInfo, controlFormat, curre
             controllerKey = controllerKey.replace(controllers[0], controllers[controller]);
             deviceNumKey = deviceNumKey.replace(controllers[0], controllers[controller]);
         }
-        if( controlInfo.actualControl != SCREENSHOT_CONTROL ) config[controllerKey] = NES_JOYSTICK;
+        config[controllerKey] = userControl.type === KEY_CONTROL_TYPE ? NES_KEYBOARD : NES_JOYSTICK;
         config[deviceNumKey] = controller;
 
         if( userControl.type == AXIS_CONTROL_TYPE ) {
@@ -5933,10 +5867,6 @@ function translateButton( system, userControl, controlInfo, controlFormat, curre
                 let direction = button.substring(button.length-1);
                 return 0x8000|axis|(direction == DIRECTION_PLUS ? 0 : 0x4000);
             } );
-        }
-        else if( userControl.type == KEY_CONTROL_TYPE ) {
-            controlButtons = controlButtons.map( el => el ? sdlMap[el] : el );
-            if( controlInfo.actualControl != SCREENSHOT_CONTROL ) config[controllerKey] = NES_KEYBOARD;
         }
 
         correctJoystickDevice( config, controllers, controller, [NES_DEVICE_TYPE_KEY], NES_KEYBOARD, [NES_DEVICE_NUM_KEY], /\d+/ ); 
@@ -5963,52 +5893,21 @@ function translateButton( system, userControl, controlInfo, controlFormat, curre
                 }
             }
 
-            if( userControl.type == AXIS_CONTROL_TYPE ) {
-                // prepend with the axis code
-                controlButtons = controlButtons.map( el => {
-                    // if we don't have a controller or it doesn't exist in the map, just use the first controller
-                    // in the map
-                    if( el ) {
-                        let axis = el.substring(0, el.length-1);
-                        let direction = el.substring(el.length-1);
-                        return ppssppButtonsMap[ controller[PSP_AXIS_PREPEND+axis] ] + (direction == DIRECTION_PLUS ? 0 : 1);
-                    }
-                    return el;
-                } );
-            }
-            else {
-                // prepend with the button code
-                controlButtons = controlButtons.map( el => {
-                    // if we don't have a controller or it doesn't exist in the map, just use the first controller
-                    // in the map
-                    return el ? ppssppButtonsMap[ controller[el.toString()] ] : el
-                } );
-            }
-        }
-        else {
-            // prepend with the keyboard code
-            controlButtons = controlButtons.map( el => el ? ppssppMap[el] : el );
+            const code = ppssppGamepadCode(controller, userControl.type, controlButtons[0], userControl.chrome);
+            if( code == null ) return "";
+            controlButtons = [code];
         }
     }
     else if( system == SYSTEM_PS2 ) {
         if( controlInfo.actualControl == SCREENSHOT_CONTROL ) {
-            controlButtons = controlButtons.map( el => el ? pcsx2Map[el] : el );
             controlFormat = CONTROL_STRING;
         }
         else {
             controlFormat = controlFormat.replace("0", controller);
-            // We should know it is key type by now
-            //if( userControl.type == KEY_CONTROL_TYPE ) {
-                controlButtons = controlButtons.map( el => el ? ( "0x" + x11CodeMap[el].toString(16) ) : el );
-            //}
         }
     }
     else if( system == SYSTEM_SG ) {
-        if( userControl.type == KEY_CONTROL_TYPE ) {
-            // vbam expects a certain mapping
-            controlButtons = controlButtons.map( el => el ? blastemMap[el] : el );
-        }
-        else if( userControl.type == AXIS_CONTROL_TYPE ) {
+        if( userControl.type == AXIS_CONTROL_TYPE ) {
             controlButtons = controlButtons.map( el => el.replace("-",".negative").replace("+",".positive") );
         }
     }
@@ -6034,14 +5933,6 @@ function translateButton( system, userControl, controlInfo, controlFormat, curre
 
         // dolphin uses x11 map for keys
         if( userControl.type == KEY_CONTROL_TYPE ) {
-            controlButtons = controlButtons.map( el => {
-                let value = el;
-                if( x11Map[el] ) {
-                    value = x11Map[el];
-                    if( value.length == 1 ) value = value.toUpperCase();
-                }
-                return value;
-             } );
             if( controlInfo.actualControl != SCREENSHOT_CONTROL) config[padKey][NGC_DEVICE_TYPE_KEY] = NGC_VIRTUAL_KEYBOARD;//.replace("0", controller); Multiple keyboards probably isn't what we'd excpect, so keep at 0 for device num
             else config[HOTKEY_PAD_KEY][NGC_DEVICE_TYPE_KEY] = NGC_VIRTUAL_KEYBOARD;
             correctJoystickDevice( config, controllers, controller, [nonControllerPadKey, NGC_DEVICE_TYPE_KEY], /^XInput2/, [nonControllerPadKey, NGC_DEVICE_TYPE_KEY], /(?<=evdev\/)\d+/ ); 
@@ -6121,26 +6012,6 @@ function padZeros( number, totalDigits ) {
     }
     number = number.slice(-totalDigits);
     return number;
-}
-
-/**
- * Convert a joystick button.
- * See here: https://github.com/TASVideos/desmume/blob/23f4dcc0094e9dcb77494593831b6aef9aaf3b5b/desmume/src/frontend/posix/shared/ctrlssdl.cpp#L50
- * @param {string} type - The type of button (button or axis)
- * @param {string} button - The button value (e.g. 2 or 1+)
- * @returns {number} The Desmume joypad code. 
- */
-function codeToDesmumeJoystick( type, button ) {
-    if( type == BUTTON_CONTROL_TYPE ) {
-        // player 1 controller
-        return 0x200 + parseInt(button);
-    }
-    // this is an axis
-    else {
-        let axis = button.substring(0, button.length-1);
-        let direction = button.substring(button.length-1);
-        return 2 * parseInt(axis) + (direction == DIRECTION_PLUS ? 1 : 0);
-    }
 }
 
 /**
@@ -6362,26 +6233,27 @@ let clientSocketIds = [];
 let clientNoDataChannels = {};
 const screencastPointers = new Map();
 let startedClientIds = [];
-let cancelStreamingTimeouts = {};
+const cancelStreamingTimeouts = new Map();
 let disconnectControllerTimeouts = {};
 // The signal server is also used as an rmtp converter, those variables are below
 let ffmpegProcess = null;
 let feedStream = false;
 io.on('connection', function(socket) {
     socket.on("connect-screencast-streamer", function() {
-        if( !serverSocketId ) {
+        if( !serverSocketId && cancelStreamingTimeouts.size ) {
             console.log("screencast streamer connected");
             serverSocketId = socket.id;
         }
     } );
     // we have to wait for the following two events until we are ready
     // to start streaming
-    socket.on("streamer-media-ready", function() {
+    socket.on("streamer-media-ready", function(media) {
+        if( socket.id !== serverSocketId ) return;
         console.log("screencast media ready");
         streamerMediaReady = true;
 
         // we need to wait until Chrome is recording before we can do this.
-        bindOutputToChromeInput();
+        if( !media || media.audio !== false ) bindOutputToChromeInput();
 
         if( clientJoined ) {
             for( let clientSocketId of clientSocketIds.filter( el => !startedClientIds.includes(el) ) ) {
@@ -6389,8 +6261,20 @@ io.on('connection', function(socket) {
             }
         }
     } );
+    socket.on("screencast-capture-ended", function() {
+        if( socket.id !== serverSocketId ) return;
+        for( const id of Array.from(cancelStreamingTimeouts.keys()) ) {
+            io.to(id).emit("screencast-capture-ended");
+            stopScreencast(id).catch(console.error);
+        }
+    });
     socket.on("connect-screencast-client", function(message) {
-        if( clientSocketIds.indexOf(socket.id) == -1 ) {
+        // Capture can fail before the viewer receives its connect response.
+        if( !cancelStreamingTimeouts.has(socket.id) ) {
+            socket.emit("screencast-capture-ended");
+            return;
+        }
+        if( !clientSocketIds.includes(socket.id) ) {
             console.log("screencast client connected");
             clientSocketIds.push(socket.id);
             if( message.noDataChannel ) clientNoDataChannels[socket.id] = true;
@@ -6547,13 +6431,10 @@ process.on('uncaughtException', function(err) {
  * @param {string} [id] - The id of the client.
  * @returns {boolean} Returns false.
  */
-function resetScreencastTimeout( id ) {
-    clearTimeout(cancelStreamingTimeouts[id]);
-    cancelStreamingTimeouts[id] = setTimeout( function() {
-        delete cancelStreamingTimeouts[id];
-        if( clientSocketIds.includes(id) ) stopScreencast(id);
-        else if( gamepadFileDescriptors[id] && !disconnectControllerTimeouts[id] ) disconnectVirtualGamepad(id);
-    }, STREAMING_HEARTBEAT_TIME );
+function resetScreencastTimeout( id, connecting=false ) {
+    if( !connecting && !cancelStreamingTimeouts.has(id) ) return false;
+    clearTimeout(cancelStreamingTimeouts.get(id));
+    cancelStreamingTimeouts.set(id, setTimeout(() => stopScreencast(id).catch(console.error), STREAMING_HEARTBEAT_TIME));
     return false;
 }
 
@@ -6568,7 +6449,7 @@ async function connectScreencast( id, numControllers ) {
         return Promise.resolve(ERROR_MESSAGES.menuPageClosed);
     }
 
-    resetScreencastTimeout( id ); // add to the screencast timeouts
+    resetScreencastTimeout(id, true);
     // this is extra security beyond oniceconnectionstatechange in case the connection never happens
     // so it never disconnects
 
@@ -6587,6 +6468,7 @@ async function connectScreencast( id, numControllers ) {
     }
 
     await screencastPrepare(startedClientIds.length);
+    if( !cancelStreamingTimeouts.has(id) ) return ERROR_MESSAGES.screencastNotStarted;
 
     // focus on guy station
     await menuPage.evaluate( () => connectToSignalServer(true) );
@@ -6606,33 +6488,23 @@ async function screencastPrepare(alreadyStarted) {
     // starting a screencast will activate the home tab
     // it is best to predict that and to it anyway
     if( (currentEmulator || fullscreenPip) && !alreadyStarted && ( !( await menuPageIsActive() ) || (await menuPage.evaluate(() => isRemoteMediaActive())) ) ) { 
-        // Get the current resolution of the emulator	
-        // I was getting an error where, despite the n64 emulator being active, it hadn't yet changed the screen resolution
-        // by the time we were getting the screen resolution to determine the "emulatorResolution"
-        // As such, now for n64 we will just determine the window resolution, as we know that's what the
-        // screen resolution will be set to, once it gets the chance.
-        // Additionally, sometimes when done here it was reported wrong.
-        // We really only ever need it on launch, however, so thats where we do it. Once we've launched and
-        // we're sure it's been fullscreened.
-
-        let currentlyFullscreenPip = fullscreenPip;
+        const currentlyFullscreenPip = fullscreenPip;
+        const game = currentEmulator;
+        if( !currentlyFullscreenPip && !properEmulatorResolution && systemsDict[currentSystem] ) {
+            // Mupen can restore the menu's display mode as soon as its window loses focus.
+            properEmulatorResolution = await readEmulatorResolution(systemsDict[currentSystem]);
+        }
 
         await goHome();
 
         if( currentlyFullscreenPip ) {
             needToRefocusPip = true;
         }
-        else {
-            if( !properResolution ) {	
-                await saveCurrentResolution();	
-            }
-            if( !properEmulatorResolution ) {
-                await saveCurrentEmulatorResolution();
-            }
-            // Update the home resolution before we start the stream, so when we start the start it gets the right resolution for the emulator	
-            if( properResolution != properEmulatorResolution ) {
+        else if( game && game === currentEmulator ) {
+            if( !properResolution ) await saveCurrentResolution();
+            if( properEmulatorResolution && properResolution !== properEmulatorResolution ) {
                 try {
-                    await execPromise(SET_RESOLUTION_COMMAND + properEmulatorResolution);	
+                    await execPromise(SET_RESOLUTION_COMMAND + properEmulatorResolution);
                 }
                 catch(err) {}
             }
@@ -6701,13 +6573,7 @@ async function screencastFix(alreadyStarted) {
  */
 async function stopScreencast(id) {
     stopScreencastPointer(id);
-    if( !menuPage || menuPage.isClosed() ) {
-        return Promise.resolve(ERROR_MESSAGES.menuPageClosed);
-    }
-    if( !serverSocketId || !clientSocketIds.length ) {
-        return Promise.resolve(ERROR_MESSAGES.clientAndServerAreNotBothConnected );
-    }
-    if( !clientSocketIds.includes(id) ) {
+    if( !cancelStreamingTimeouts.has(id) ) {
         return Promise.resolve(ERROR_MESSAGES.screencastNotStarted);
     }
 
@@ -6715,8 +6581,8 @@ async function stopScreencast(id) {
     clientSocketIds = clientSocketIds.filter( el => el != id );
     delete clientNoDataChannels[id];
     startedClientIds = startedClientIds.filter( el => el != id );
-    clearTimeout(cancelStreamingTimeouts[id]);
-    delete cancelStreamingTimeouts[id];
+    clearTimeout(cancelStreamingTimeouts.get(id));
+    cancelStreamingTimeouts.delete(id);
     endScreencastInput(id);
 
     // Give the user 30 seconds to try to reconnect before unplugging their controller
@@ -6725,26 +6591,28 @@ async function stopScreencast(id) {
         disconnectVirtualGamepad( id ); // Disconnect the virtual gamepad.
     }, DISCONNECT_CONTROLLER_TIMEOUT);
 
+    // A second viewer may have reserved capture before joining WebRTC signaling.
+    const lastViewer = !cancelStreamingTimeouts.size;
+    if( lastViewer ) {
+        streamerMediaReady = false;
+        clientJoined = false;
+        serverSocketId = null;
+        for( const clientId of screencastInputQueues.keys() ) endScreencastInput(clientId);
+    }
+    if( !menuPage || menuPage.isClosed() ) return ERROR_MESSAGES.menuPageClosed;
     try {
-        await menuPage.evaluate( (id) => stopConnectionToPeer(true, id), id );
+        await menuPage.evaluate((id, last) => {
+            if( last ) stopConnectionToPeer(true, id);
+            else closeScreencastPeer(id);
+        }, id, lastViewer);
     }
     catch(err) { console.log(err); }
-
-    if( clientSocketIds.length ) return false; // there are still more clients
-
-    streamerMediaReady = false;
-    clientJoined = false;
-    serverSocketId = null;
-    clientSocketIds = [];
-    clientNoDataChannels = {};
-    startedClientIds = [];
-    cancelStreamingTimeouts = [];
-    for( let clientId of screencastInputQueues.keys() ) endScreencastInput(clientId);
+    if( !lastViewer || cancelStreamingTimeouts.size ) return false;
     try {
         if( await menuPageIsActive() ) await ensureProperResolution(); // we might have gone home and changed to resolution in preparation to go back to the emulator. If there was an error, we might not have gone back to the emulator. In this case, once the reset timeout fails, we should make sure we have the correct resolution.
     }
     catch(err) { /* ok */ }
-    stopRtmp(); // stop any rtmp streams
+    if( !cancelStreamingTimeouts.size ) await stopRtmp();
     return Promise.resolve(false);
 }
 
@@ -6882,17 +6750,61 @@ async function performMouse( x, y, button, down ) {
  */
 async function performScreencastButtons( buttons, down, counter, timestamp, id ) {
     queueScreencastEvent( () => {
-        const keys = buttons.filter(Number.isInteger).map(button => x11Map[button]).filter(Boolean);
+        const keys = buttons.filter(button => Number.isInteger(button) && x11InputNames[button]);
         if( keys.length ) {
             // All viewers share the X11 keyboard, including older clients without sequence numbers.
-            const env = process.env.DISPLAY ? process.env : { ...process.env, DISPLAY: ":0.0" };
-            const args = [down ? "keydown" : "keyup", "--delay", "0", ...keys];
-            screencastKeyboardWrite = screencastKeyboardWrite.then(() => execFile("xdotool", args, { env }))
+            screencastKeyboardWrite = screencastKeyboardWrite.then(() => writeScreencastKeys(keys, down))
                 .catch(err => console.error(err));
             return screencastKeyboardWrite;
         }
     }, id, counter, timestamp );
     return false;
+}
+
+async function writeScreencastKeys(keys, down) {
+    if( headlessSession ) {
+        // The private Openbox session has no desktop volume-key handler.
+        const keyboardKeys = [];
+        for( const key of keys ) {
+            if( !volumeKeys[key] ) keyboardKeys.push(key);
+            else if( down ) await adjustHeadlessVolume(volumeKeys[key]);
+        }
+        if( !keyboardKeys.length ) return;
+        keys = keyboardKeys;
+    }
+    const env = process.env.DISPLAY ? process.env : { ...process.env, DISPLAY: ":0.0" };
+    // xdotool adds a left modifier when asked for a right modifier by keysym.
+    // Use the display's physical keycodes so releasing either side leaves the other held.
+    if( !screencastModifierKeycodes && keys.some(key => XKB_MODIFIERS[key]) ) {
+        try {
+            const {stdout} = await execFile("xkbcomp", ["-w", "0", "-xkb", env.DISPLAY, "-"], {env});
+            screencastModifierKeycodes = {};
+            for( const [button, name] of Object.entries(XKB_MODIFIERS) ) {
+                const match = stdout.match(new RegExp("^\\s*<" + name + ">\\s*=\\s*(\\d+);", "m"));
+                if( match ) screencastModifierKeycodes[button] = match[1];
+            }
+        } catch(err) {
+            // Fall back to keysyms if the display cannot supply an XKB keymap.
+        }
+    }
+    const names = keys.map(key => (screencastModifierKeycodes || {})[key] || x11InputNames[key]);
+    await execFile("xdotool", [down ? "keydown" : "keyup", "--delay", "0", ...names], {env});
+}
+
+async function adjustHeadlessVolume(key) {
+    const sink = process.env.PULSE_SINK;
+    if( key === "XF86AudioMute" ) {
+        await execFile("pactl", ["set-sink-mute", sink, "toggle"]);
+        return;
+    }
+    // Ubuntu 18.04's pactl lacks get-sink-volume. pacmd dumps a raw volume with 65536 = 100%.
+    const {stdout} = await execFile("pacmd", ["dump"]);
+    const prefix = "set-sink-volume " + sink + " ";
+    const line = stdout.split("\n").find(line => line.startsWith(prefix));
+    if( !line ) throw new Error("Could not read the volume of " + sink);
+    const percent = Math.round(Number(line.slice(prefix.length)) * 100 / 65536);
+    const next = Math.max(0, Math.min(100, percent + (key === "XF86AudioRaiseVolume" ? 5 : -5)));
+    await execFile("pactl", ["set-sink-volume", sink, next + "%"]);
 }
 
 /**
@@ -6981,34 +6893,6 @@ async function setScreencastMute( id, mute ) {
 }
 
 /**
- * Renegotiate the streams.
- */
-async function renegotiate() {
-    await screencastPrepare(false);
-
-    // When you replace a track, you must stop media recording
-    // https://stackoverflow.com/questions/57838283/is-it-possible-to-change-mediarecorders-stream
-    let turnOnRtmp = false;
-    if( rtmpOn() ) {
-        turnOnRtmp = true;
-        await stopRtmp();
-        let promise = new Promise( (resolve, reject) => {
-            setInterval( () => {
-                if( !rtmpOn() ) resolve();
-            }, RENEGOTIATE_RTMP_INTERVAL );
-        } );
-        await promise;
-    }
-
-    await menuPage.evaluate( () => renegotiate() );
-    await screencastFix(false);
-
-    if( turnOnRtmp ) {
-        await startRtmp( lastRtmpUrl );
-    }
-}
-
-/**
  * Instruct the menuPage to start streaming RTMP.
  * @param {string} url - The URL of the menuPage.
  * @returns {Promise<boolean|string>} A promise containing an error message if there is one or false if there is not.
@@ -7024,7 +6908,6 @@ async function startRtmp( url ) {
         return Promise.resolve(ERROR_MESSAGES.rtmpUrl);
     }
 
-    lastRtmpUrl = url;
 
     await menuPage.evaluate( (url) => {
         streamToRtmp( url );

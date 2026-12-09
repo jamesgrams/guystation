@@ -75,6 +75,14 @@ let citraMap = {
     103: "7",
     104: "8",
     105: "9",
+    44: "Print",
+    144: "NumLock",
+    106: "*",
+    107: "+",
+    109: "-",
+    110: ".",
+    111: "/",
+    1000: "Enter",
     112: "F1", // f 1-12
     113: "F2",
     114: "F3",
@@ -87,15 +95,15 @@ let citraMap = {
     121: "F10",
     122: "F11",
     123: "F12",
-    16: "", // shift = left shift
-    // "shift_r": 0x01000020,
-    17: "", // control = left control
-    //"control_r": 0x01000021,
+    16: "", // Left Shift
+    1001: "", // Right Shift
+    17: "", // Left Control
+    1002: "", // Right Control
+    18: "", // Left Alt
+    1003: "", // Right Alt
+    91: "", // Left Meta
+    92: "", // Right Meta
     20: "CapsLock", // caps lock
-    91: "", // meta (cmd/windows) = left meta
-    //"meta_r": 0x01000022,
-    18: "", // alt = left alt
-    //"alt_r": 0x01000023,
     46: "Del" // delete
 };
 module.exports = citraMap;

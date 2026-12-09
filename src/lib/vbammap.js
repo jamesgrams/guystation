@@ -51,8 +51,8 @@ let vbamMap = {
     8: "BACK", // backspace
     9: "TAB", // tab
     13: "ENTER", // enter
-    19: "", // pause
-    145: "", // scroll lock
+    19: "PAUSE",
+    145: "SCROLL_LOCK",
     27: "ESCAPE", // escape    
     36: "HOME", // home
     37: "LEFT", // left
@@ -63,37 +63,45 @@ let vbamMap = {
     34: "PAGEDOWN", // page down
     35: "END", // end
     45: "INSERT", // insert
-    96: "", // numpad 0-9
-    97: "",
-    98: "",
-    99: "",
-    100: "",
-    101: "",
-    102: "",
-    103: "",
-    104: "",
-    105: "",
-    112: "", // f 1-12
-    113: "",
-    114: "",
-    115: "",
-    116: "",
-    117: "",
-    118: "",
-    119: "",
-    120: "",
-    121: "",
-    122: "",
-    123: "",
-    16: "SHIFT", // shift = left shift
-    // "shift_r": 303,
-    17: "CTRL", // control = left control
-    //"control_r": 305,
+    96: "KP_0", // numpad 0-9
+    97: "KP_1",
+    98: "KP_2",
+    99: "KP_3",
+    100: "KP_4",
+    101: "KP_5",
+    102: "KP_6",
+    103: "KP_7",
+    104: "KP_8",
+    105: "KP_9",
+    44: "PRINT",
+    144: "NUM_LOCK",
+    106: "KP_MULTIPLY",
+    107: "KP_ADD",
+    109: "KP_SUBTRACT",
+    110: "KP_DECIMAL",
+    111: "KP_DIVIDE",
+    1000: "KP_ENTER",
+    112: "F1",
+    113: "F2",
+    114: "F3",
+    115: "F4",
+    116: "F5",
+    117: "F6",
+    118: "F7",
+    119: "F8",
+    120: "F9",
+    121: "F10",
+    122: "F11",
+    123: "F12",
+    16: "SHIFT", // Left Shift
+    1001: "SHIFT", // Right Shift
+    17: "CTRL", // Left Control
+    1002: "CTRL", // Right Control
+    18: "ALT", // Left Alt
+    1003: "ALT", // Right Alt
+    91: "", // Left Meta
+    92: "", // Right Meta
     20: "", // caps lock
-    91: "", // meta (cmd/windows) = left meta
-    //"meta_r": 309,
-    18: "ALT", // alt = left alt
-    //"alt_r": 307,
     46: "DELETE" // delete
 };
 module.exports = vbamMap;
