@@ -73,7 +73,11 @@ async function checkRepeatedOpen() {
     assert.strictEqual(attempts.length, 1);
     client.socket.emit("disconnect");
     await Promise.all([first, second]);
-    const retry = open(), repeated = open();
+    const retry = open();
+    // The viewer is visible while a newly detected controller's reservation is pending.
+    client.document.querySelector = selector => selector === ".modal #remote-screencast-form" ? {} : null;
+    const repeated = open();
+    assert.deepStrictEqual(outcomes, [false, false]);
     assert.strictEqual(attempts.length, 2);
     attempts[0].ready();
     attempts[1].ready();

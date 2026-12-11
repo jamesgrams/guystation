@@ -5957,82 +5957,67 @@ async function createVirtualGamepad( id, controllerNum ) {
     let gamepadFileDescriptor;
     try {
         gamepadFileDescriptor = await fsExtra.open(UINPUT_PATH, UINPUT_MODE);
-        if( !gamepadFileDescriptors[id] ) gamepadFileDescriptors[id] = {};
-        gamepadFileDescriptors[id][controllerNum] = gamepadFileDescriptor;
-    }
-    catch(err) {
-        return Promise.resolve(ERROR_MESSAGES.couldNotCreateGamepad);
-    }
-    // This is currently set to be the same order as PADCODES on the client, and thus the default
-    // order that linux expects.
-    // Note that the button number is just the buttons order when they are sorted by their hex value
-    // as registered with GuyStation and the emulators
-    // We strongly recommend that users autoload a profile that will include a 1-1 mapping
-    // e.g. (A in dolphin is button 0, B is button 1)
-    // The client will detect a button press, say 2.
-    // The client will see that button 2 is mapped to button 4.
-    // The client will see button 4 is Y in PADCODES, and thus send a Y press to the server
-    // Since this is the same order as PADCODES, we will see that Y is indeed button 4, and press it
-    // button 4 may not actually be Y to the emulator, button 4 will be whatever it is set to in the EZ config
-    ioctl(gamepadFileDescriptor, uinput.UI_SET_EVBIT, uinput.EV_KEY);
-    ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_A);
-    ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_B);
-    ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_X);
-    ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_Y);
-    ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_TL);
-    ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_TR);
-    ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_TL2);
-    ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_TR2);
-    ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_SELECT);
-    ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_START);
-    ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_MODE);
-    ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_THUMBL);
-    ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_THUMBR);
-    ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_DPAD_UP);
-    ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_DPAD_DOWN);
-    ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_DPAD_LEFT);
-    ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_DPAD_RIGHT);
-    ioctl(gamepadFileDescriptor, uinput.UI_SET_EVBIT, uinput.EV_ABS);
-    ioctl(gamepadFileDescriptor, uinput.UI_SET_ABSBIT, uinput.ABS_X);
-    ioctl(gamepadFileDescriptor, uinput.UI_SET_ABSBIT, uinput.ABS_Y);
-    ioctl(gamepadFileDescriptor, uinput.UI_SET_ABSBIT, uinput.ABS_RX);
-    ioctl(gamepadFileDescriptor, uinput.UI_SET_ABSBIT, uinput.ABS_RY);
-    // hat axis
-    //ioctl(gamepadFileDescriptor, uinput.UI_SET_ABSBIT, uinput.ABS_HAT0X);
-    //ioctl(gamepadFileDescriptor, uinput.UI_SET_ABSBIT, uinput.ABS_HAT0Y);
-    let uidev = new uinputStructs.uinput_user_dev;
-    let uidev_buffer = uidev.ref();
-    uidev_buffer.fill(0);
-    uidev.name = Array.from(VIRTUAL_GAMEPAD_NAME);
-    uidev.id.bustype = uinput.BUS_USB;
-    uidev.id.vendor = 0x3;
-    uidev.id.product = 0x3;
-    uidev.id.version = 2;
-    for( let axis of [uinput.ABS_X, uinput.ABS_Y, uinput.ABS_RX, uinput.ABS_RY/*, uinput.ABS_HAT0X, uinput.ABS_HAT0Y*/] ) {
-        uidev.absmax[axis] = 128;
-        uidev.absmin[axis] = -128;
-        uidev.absfuzz[axis] = 0;
-        uidev.absflat[axis] = 15;
-    }
-    try {
+        // This is currently set to be the same order as PADCODES on the client, and thus the default
+        // order that linux expects.
+        // Note that the button number is just the buttons order when they are sorted by their hex value
+        // as registered with GuyStation and the emulators
+        // We strongly recommend that users autoload a profile that will include a 1-1 mapping
+        // e.g. (A in dolphin is button 0, B is button 1)
+        // The client will detect a button press, say 2.
+        // The client will see that button 2 is mapped to button 4.
+        // The client will see button 4 is Y in PADCODES, and thus send a Y press to the server
+        // Since this is the same order as PADCODES, we will see that Y is indeed button 4, and press it
+        // button 4 may not actually be Y to the emulator, button 4 will be whatever it is set to in the EZ config
+        ioctl(gamepadFileDescriptor, uinput.UI_SET_EVBIT, uinput.EV_KEY);
+        ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_A);
+        ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_B);
+        ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_X);
+        ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_Y);
+        ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_TL);
+        ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_TR);
+        ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_TL2);
+        ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_TR2);
+        ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_SELECT);
+        ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_START);
+        ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_MODE);
+        ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_THUMBL);
+        ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_THUMBR);
+        ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_DPAD_UP);
+        ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_DPAD_DOWN);
+        ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_DPAD_LEFT);
+        ioctl(gamepadFileDescriptor, uinput.UI_SET_KEYBIT, uinput.BTN_DPAD_RIGHT);
+        ioctl(gamepadFileDescriptor, uinput.UI_SET_EVBIT, uinput.EV_ABS);
+        ioctl(gamepadFileDescriptor, uinput.UI_SET_ABSBIT, uinput.ABS_X);
+        ioctl(gamepadFileDescriptor, uinput.UI_SET_ABSBIT, uinput.ABS_Y);
+        ioctl(gamepadFileDescriptor, uinput.UI_SET_ABSBIT, uinput.ABS_RX);
+        ioctl(gamepadFileDescriptor, uinput.UI_SET_ABSBIT, uinput.ABS_RY);
+        // hat axis
+        //ioctl(gamepadFileDescriptor, uinput.UI_SET_ABSBIT, uinput.ABS_HAT0X);
+        //ioctl(gamepadFileDescriptor, uinput.UI_SET_ABSBIT, uinput.ABS_HAT0Y);
+        let uidev = new uinputStructs.uinput_user_dev;
+        let uidev_buffer = uidev.ref();
+        uidev_buffer.fill(0);
+        uidev.name = Array.from(VIRTUAL_GAMEPAD_NAME);
+        uidev.id.bustype = uinput.BUS_USB;
+        uidev.id.vendor = 0x3;
+        uidev.id.product = 0x3;
+        uidev.id.version = 2;
+        for( let axis of [uinput.ABS_X, uinput.ABS_Y, uinput.ABS_RX, uinput.ABS_RY/*, uinput.ABS_HAT0X, uinput.ABS_HAT0Y*/] ) {
+            uidev.absmax[axis] = 128;
+            uidev.absmin[axis] = -128;
+            uidev.absfuzz[axis] = 0;
+            uidev.absflat[axis] = 15;
+        }
         await fsExtra.write(gamepadFileDescriptor, uidev_buffer, 0, uidev_buffer.length, null);
-    }
-    catch(err) {
-        await fsExtra.close(gamepadFileDescriptor);
-        delete gamepadFileDescriptors[id][controllerNum];
-        if( !Object.keys(gamepadFileDescriptors[id]).length ) delete gamepadFileDescriptors[id];
-        return Promise.resolve(ERROR_MESSAGES.couldNotCreateGamepad);
-    }
-    try {
         ioctl(gamepadFileDescriptor, uinput.UI_DEV_CREATE);
     }
     catch(err) {
-        await fsExtra.close(gamepadFileDescriptor);
-        delete gamepadFileDescriptors[id][controllerNum];
-        if( !Object.keys(gamepadFileDescriptors[id]).length ) delete gamepadFileDescriptors[id];
-        return Promise.resolve(ERROR_MESSAGES.couldNotCreateGamepad);
+        if( gamepadFileDescriptor !== undefined ) await fsExtra.close(gamepadFileDescriptor).catch(console.error);
+        return ERROR_MESSAGES.couldNotCreateGamepad;
     }
-    return Promise.resolve(false);
+    if( !gamepadFileDescriptors[id] ) gamepadFileDescriptors[id] = {};
+    gamepadFileDescriptors[id][controllerNum] = gamepadFileDescriptor;
+    return false;
 }
 
 /**

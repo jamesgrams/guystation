@@ -23,6 +23,8 @@ var HEADER_MARQUEE_PIXELS_PER_SECOND = 250;
 var TABINDEX_TIMEOUT = 10000;
 var HEADER_MARQUEE_TIMEOUT_TIME = 250;
 var RESET_CANCEL_STREAMING_INTERVAL = 1000; // reset the cancellation of streaming every second
+var SCREENCAST_GAMEPAD_RETRY_INTERVAL = 5000;
+var SCREENCAST_GAMEPAD_REQUEST_TIMEOUT = 5000;
 var SHOW_PREVIEW_TIMEOUT = 1000;
 var PREVIEW_ANIMATION_TIME = 1000;
 var TOUCH_TIMEOUT_TIME = 400;
@@ -460,7 +462,7 @@ var rtmpRecorder = null;
 var rtmpStatusInterval = null;
 var currentConnectedVirtualControllers = 0;
 var screencastPadSlots = [];
-var autoExpandScreencastPads = false;
+var autoExpandScreencastPads = null;
 var screencastViewerId;
 var touchCount = 0;
 var touchDirection = null;
@@ -849,6 +851,7 @@ function startTime() {
 
 window.addEventListener('load', load );
 window.addEventListener("gamepadconnected", function() {
+    if( autoExpandScreencastPads ) autoExpandScreencastPads();
     if( gamepadPollTimeout === undefined ) return;
     // Browsers can expose a pad for the first time while its activation button is down.
     clearTimeout(gamepadPollTimeout);
@@ -3994,8 +3997,58 @@ function getClientGamepads() {
  * @returns {number} - The default virtual controller count.
  */
 function defaultVirtualControllerCount() {
-    if( isTouch() ) return 1;
-    return Math.min(4, Array.from(getClientGamepads()).filter(pad => pad && pad.connected !== false).length);
+    var connected = Array.from(getClientGamepads()).filter(pad => pad && pad.connected !== false).length;
+    return Math.min(4, Math.max(isTouch() ? 1 : 0, connected));
+}
+
+function startScreencastControllers(viewerId, requested, responseText, autoControllers) {
+    var updating = false;
+    var retryAfter = 0;
+    var warned = false;
+
+    function failedToConnect() {
+        retryAfter = performance.now() + SCREENCAST_GAMEPAD_RETRY_INTERVAL;
+        if( !warned ) createToast("The host could not connect all requested gamepads", "failure");
+        warned = true;
+    }
+
+    function acceptCount(data, requestedCount) {
+        var count = JSON.parse(data).numControllers;
+        currentConnectedVirtualControllers = Number.isInteger(count) ? Math.min(count, requestedCount) : requestedCount;
+        if( currentConnectedVirtualControllers < requestedCount ) failedToConnect();
+        else warned = false;
+    }
+
+    function expand() {
+        if( updating || !socket.connected || socket.id !== viewerId || performance.now() < retryAfter ) return;
+        var detected = defaultVirtualControllerCount();
+        // Keep assigned ports stable when a physical controller briefly disappears.
+        if( detected <= currentConnectedVirtualControllers ) return;
+        updating = true;
+        return new Promise(function(resolve) {
+            var settled = false;
+            var timeout = setTimeout(() => finish(), SCREENCAST_GAMEPAD_REQUEST_TIMEOUT);
+            function finish(data) {
+                if( settled ) return;
+                settled = true;
+                clearTimeout(timeout);
+                updating = false;
+                var active = autoExpandScreencastPads === expand && socket.id === viewerId;
+                if( active ) {
+                    if( data ) acceptCount(data, detected);
+                    else failedToConnect();
+                }
+                resolve(active);
+            }
+            makeRequest("GET", "/screencast/connect", { id: viewerId, numControllers: detected, omitSystems: true },
+                finish, () => finish());
+        });
+    }
+
+    autoExpandScreencastPads = autoControllers ? expand : null;
+    acceptCount(responseText, requested);
+    // A controller can become visible while the initial connection request is in flight.
+    if( autoControllers ) return expand();
 }
 
 /**
@@ -4222,24 +4275,22 @@ async function displayPreferredScreencast(callback, onConnectFailure) {
         if( onConnectFailure ) onConnectFailure();
         return;
     }
-    if( !document.querySelector(".modal #remote-screencast-form") ) {
-        if( !pendingScreencastOpen ) {
-            var fit = usesDesktopScreencastView() && window.localStorage.guystationScreencastView === "fit";
-            var disconnected;
-            pendingScreencastOpen = new Promise(function(resolve) {
-                disconnected = () => resolve(false);
-                socket.once("disconnect", disconnected);
-                displayScreencast(!fit, fit, () => resolve(true), disconnected);
-            }).catch(errorHandler).then(function(opened) {
-                socket.off("disconnect", disconnected);
-                pendingScreencastOpen = null;
-                return opened;
-            });
-        }
-        if( !await pendingScreencastOpen ) {
-            if( onConnectFailure ) onConnectFailure();
-            return;
-        }
+    if( !pendingScreencastOpen && !document.querySelector(".modal #remote-screencast-form") ) {
+        var fit = usesDesktopScreencastView() && window.localStorage.guystationScreencastView === "fit";
+        var disconnected;
+        pendingScreencastOpen = new Promise(function(resolve) {
+            disconnected = () => resolve(false);
+            socket.once("disconnect", disconnected);
+            displayScreencast(!fit, fit, () => resolve(true), disconnected);
+        }).catch(errorHandler).then(function(opened) {
+            socket.off("disconnect", disconnected);
+            pendingScreencastOpen = null;
+            return opened;
+        });
+    }
+    if( pendingScreencastOpen && !await pendingScreencastOpen ) {
+        if( onConnectFailure ) onConnectFailure();
+        return;
     }
     if( callback ) callback();
 }
@@ -4408,17 +4459,6 @@ function displayScreencast( fullscreen, fitscreen, callback, onConnectFailure ) 
     pipButton.classList.add("screen-button");
     form.appendChild(pipButton);
 
-    var savedCount = parseInt(localStorage.guystationConnectController);
-    var autoControllers = !Number.isInteger(savedCount);
-    var connectController = autoControllers ? defaultVirtualControllerCount() : savedCount;
-    var updatingControllers = false;
-
-    function connectedControllers(responseText, requested) {
-        var count = JSON.parse(responseText).numControllers;
-        currentConnectedVirtualControllers = Number.isInteger(count) ? Math.min(count, requested) : requested;
-        if( currentConnectedVirtualControllers < requested ) createToast("The host could not connect all requested gamepads", "failure");
-    }
-
     var openingViewerId = socket.id;
     var previousModal = document.querySelector(".modal");
     function canOpenViewer() {
@@ -4433,6 +4473,9 @@ function displayScreencast( fullscreen, fitscreen, callback, onConnectFailure ) 
             return;
         }
         didGetStream = false;
+        var savedCount = parseInt(localStorage.guystationConnectController);
+        var autoControllers = !Number.isInteger(savedCount);
+        var connectController = autoControllers ? defaultVirtualControllerCount() : savedCount;
         makeRequest( "GET", "/screencast/connect", { id: viewerId, numControllers: connectController }, function(responseText) {
             if( viewerId !== socket.id || (reconnecting && !form.closest(".modal")) ) return;
             if( !reconnecting && !canOpenViewer() ) {
@@ -4440,26 +4483,14 @@ function displayScreencast( fullscreen, fitscreen, callback, onConnectFailure ) 
                 makeRequest("GET", "/screencast/stop", { id: viewerId, omitSystems: true }, onConnectFailure, onConnectFailure);
                 return;
             }
-            connectedControllers(responseText, connectController);
-            autoExpandScreencastPads = autoControllers && !isTouch();
+            if( !reconnecting ) launchModal( form, function() { stopConnectionToPeer(false, "server"); } );
+            connectToSignalServer(false, video.querySelector("video"));
+            var pendingPads = startScreencastControllers(viewerId, connectController, responseText, autoControllers);
             // start letting the server know we exist after it is now looking for us i.e. won't accept another connection
             // (serverSocketId is set)
             resetCancelStreamingInterval = setInterval( function() {
                 makeRequest( "GET", "/screencast/reset-cancel", { id: viewerId, omitSystems: true } );
-                if( !autoExpandScreencastPads || updatingControllers ) return;
-                var detected = defaultVirtualControllerCount();
-                // Keep existing virtual ports when a physical pad briefly disappears.
-                if( detected === connectController ) return;
-                connectController = detected;
-                if( detected <= currentConnectedVirtualControllers ) return;
-                updatingControllers = true;
-                makeRequest("GET", "/screencast/connect", { id: viewerId, numControllers: detected, omitSystems: true }, function(data) {
-                    updatingControllers = false;
-                    if( video.isConnected && viewerId === screencastViewerId ) connectedControllers(data, detected);
-                }, function() {
-                    updatingControllers = false;
-                    connectController = currentConnectedVirtualControllers;
-                });
+                if( autoExpandScreencastPads ) autoExpandScreencastPads();
             }, RESET_CANCEL_STREAMING_INTERVAL );
             rtmpStatusInterval = setInterval( function() {
                 makeRequest( "GET", "/rtmp/status", { omitSystems: true }, function(data) {
@@ -4484,12 +4515,18 @@ function displayScreencast( fullscreen, fitscreen, callback, onConnectFailure ) 
                 } );
             }, RTMP_STATUS_INTERVAL );
 
-            if( !reconnecting ) launchModal( form, function() { stopConnectionToPeer(false, "server"); } );
-            connectToSignalServer(false, video.querySelector("video"));
             if( !reconnecting ) {
                 if( fullscreen ) fullscreenVideo( video );
                 else if(fitscreen) fitscreenVideo();
-                if( callback ) callback();
+                // Some emulators only enumerate controllers on launch. Give a newly exposed pad
+                // one reservation attempt before the remote-mode callback starts the game.
+                if( pendingPads ) pendingPads.then(function(active) {
+                    if( active && form.closest(".modal") ) {
+                        if( callback ) callback();
+                    }
+                    else if( onConnectFailure ) onConnectFailure();
+                });
+                else if( callback ) callback();
             }
         }, function(responseText) {
             if( viewerId !== socket.id ) return;
@@ -8224,7 +8261,7 @@ function stopConnectionToPeer( isStreamer, id, useIdAsSocketId, tryAgain ) {
         document.querySelectorAll(".black-background .key-button").forEach(button => button.releaseTouches());
         screencastPadSlots.forEach((index, slot) => releaseScreencastPad(slot, index));
         screencastPadSlots = [];
-        autoExpandScreencastPads = false;
+        autoExpandScreencastPads = null;
         currentConnectedVirtualControllers = 0;
     }
     closeScreencastPeer(id);

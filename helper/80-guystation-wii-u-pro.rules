@@ -1,0 +1,3 @@
+# Allow desktop users in plugdev to read Pro Controller input and set its player LEDs.
+SUBSYSTEM=="input", KERNEL=="event[0-9]*", ATTRS{name}=="Nintendo Wii Remote Pro Controller", GROUP="plugdev", MODE="0660"
+ACTION=="add", SUBSYSTEM=="leds", KERNEL=="0005:057E:0330.*:blue:p[0-3]", DRIVERS=="wiimote", RUN+="/bin/chgrp plugdev /sys%p/brightness", RUN+="/bin/chmod g+w /sys%p/brightness"
