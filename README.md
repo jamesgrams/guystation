@@ -31,7 +31,7 @@ GuyStation is designed to run on Ubuntu (working on version 18.04) and to basica
 7. Connect and setup any controllers or other devices that you want to use to control the emulators. 
 8. Add games and have fun! You should be able to access the GuyStation frontend on any device within the same network by going to the IP that GuyStation displays in your browser.
 
-Note: You can press F11 to get GuyStation out of full screen mode at any time.
+With the server menu focused, press **F11** to enter or leave fullscreen. In the dedicated menu window, open **More → Power** and choose **Enter fullscreen** or **Exit fullscreen**.
 
 ## Supported Systems
 * DOS
@@ -69,16 +69,16 @@ Note: You can press F11 to get GuyStation out of full screen mode at any time.
     * The file `helper/browser-scripts/stream-remote.json` can be used as a browser game to pull up a stream on another guystation. Just be sure to set the url to the right IP address. Make sure the regular stream is called `Stream` if you use this script.
     * GuyStation has additional functionality that allows you to use a gamepad to navigate the browser (click, move mouse, scroll, back, forward, show/hide on-screen keyboard). Simply use EZ controller configuration for browser to set up the controls.
     * If you paste a URL into the Search bar, GuyStation will open that URL.
-* Media - you can play media files or stream them to any device using the GuyStation web interface.
+* Media - you can play media files or stream them to any device using the GuyStation web interface. Playback starts fullscreen on the server and desktop browsers. Phones and tablets start inline.
     * You add a media file just like a game. Upload the audio/video file as the ROM file.
     * You can access media remotely by opening the menu and clicking the CD icon under "More".
     * You can also create playlists by selecting the playlist type when adding a game to media and selecting tracks that you want to include.
     * Note: if you accidently move a game under media, your save files are safe! Just move the game to the correct console, and your save files will be there.
     * You can also specify a YouTube url as the ROM url to download a YouTube video.
 * Screenshots - you can view the screenshots for a game (or folder) by opening the menu and clicking the CD icon under "More".
-* Streaming - you can stream the screen to any web capable device.
+* Streaming - you can stream the screen to any web capable device. GuyStation automatically requests low-latency playback.
     * Open GuyStation's IP address on the device you want to stream to and click the monitor icon beside **Search** or under **More**. On desktop, GuyStation requests fullscreen the first time and remembers whether you last used fullscreen or **Fit to window**. Fit to window keeps the video's proportions and dims the local menu around it. Press Escape to leave desktop fullscreen or click **X** to leave Fit to window. If the browser declines fullscreen, you can choose either view from the preview.
-    * Keyboard input, gamepad input, and mouse clicks will be forwarded to GuyStation when streaming (with the exception of Escape, since that is used to exit Fullscreen).
+    * Keyboard input, gamepad input, mouse clicks, and mouse wheel scrolling are forwarded to GuyStation while streaming. Scroll over the video to scroll the host window under the pointer. Escape exits fullscreen.
         * You can choose the number of virtual controllers to connect and set the mapping between your controller and the virtual controller under the "Virtual Controller Configuration" section visible after clicking the gamepad icon in the menu. You can choose different virtual mappings for each controller port using the "Controller" dropdown menu.
             * "auto" will connect 1 controller on mobile, and the number of physical controllers connected on desktop.
                 * Note: A browser will not register connected controllers until one button is pressed on the page.
@@ -207,6 +207,8 @@ The version of Citra changes the default screenshot key to Ctrl+S, the default t
 
 ### PPSSPP (PSP)
 Make sure set to set a key for taking screenshots if you want to (probably Ctrl+S). By default, PPSSPP uses Escape to pause the game meaning returning to the menu will pause the game. Feel free to change this if you do not want this to occur.
+
+GuyStation defaults PPSSPP 2.0 to a 4096-frame audio buffer for all PSP games. If your profile already sets `AudioBufferSize` under `[Sound]` in `ppsspp.ini`, GuyStation uses your setting.
 
 ### Snes9X (SNES)
 No keys are mapped by default, so it is recommended that you map "Take Screenshot" to "S" when you are setting up your controller. This version also removes functionality for the Escape key. Finally, it is recommended that you use the "PulseAudio" sound driver (I had some trouble with the default PortAudio driver on my machine). To save games properly, please set the "Auto-save SRAM" setting to a low number (1-2). Otherwise, you game will not save, since GuyStation does not use the conventional method to save games.

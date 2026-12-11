@@ -1,5 +1,5 @@
 {
-  "command": "/home/james/pcsx2/bin/PCSX2",
+  "command": "/home/james/src/guystation-emulator-preview/builds/pcsx2/PCSX2",
   "saveDirFlag": "--memcardpath",
   "screenshotsDirFlag": "--snapshotpath",
   "saveDirArgType": "=",

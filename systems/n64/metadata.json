@@ -1,6 +1,6 @@
 {
-  "command": "mupen64plus",
-  "frontendCommand": "m64py",
+  "command": "/home/james/src/guystation-emulator-preview/builds/mupen64plus/mupen64plus",
+  "frontendCommand": "/home/james/src/guystation-emulator-preview/builds/mupen64plus/m64py",
   "saveDirFlag": "--savedir",
   "screenshotsDirFlag": "--sshotdir",
   "saveDirArgType": " ",

@@ -9,7 +9,7 @@ const puppeteer = require('puppeteer');
 const proc = require( 'child_process' );
 const fs = require('fs');
 const fsExtra = require('fs-extra');
-const { findLaunchRom, selectSaveLink } = require("./lib/game-files");
+const { findLaunchRom, selectSaveLink, readMetadataFile, updateMetadataFile } = require("./lib/game-files");
 const util = require('util');
 const exec = util.promisify(proc.exec);
 const execFile = util.promisify(proc.execFile);
@@ -279,10 +279,6 @@ const SNES_MANUAL_CONTROLLER = "Joypad 0";
 const SCREENSHOT_CONTROL = "Screenshot";
 const WATCH_FOLDERS_INTERVAL = 3000;
 const VIDEO_SELECTOR_TIMEOUT = 8000;
-const LIST_SINK_INPUTS_COMMAND = "pacmd list-sink-inputs";
-const SET_MUTE_COMMAND = "pacmd set-sink-input-mute ";
-const MUTE_TRUE = " true";
-const MUTE_FALSE = " false";
 const BLANK_PAGE = "about:blank";
 const CHROME_NAME = /application\.name = \"(Google )?Chrom/;
 const MUTE_MODES = {
@@ -451,7 +447,7 @@ let currentGame = null;
 let currentParentsString = null;
 let currentEmulator = null;
 let currentGameStart = null;
-let prevGameStart = null;
+let recordCurrentPlaytime = null;
 let currentPlaytimeInterval = null;
 
 let systemsDict = {};
@@ -478,9 +474,16 @@ let fullscreenCheckTimer = null;
 let pcChangeLoop = null;
 let pcChangeClear = null;
 let ensureMuteTimeout = null;
+let mutePulseOptions;
+let muteSubscription = null;
+let muteWrites = Promise.resolve();
+let queuedMuteWrite = null;
+let browserAudioSeparated = false;
 let fullscreenPip = false;
 let needToRefocusPip = false;
 let browserControlsCache = null;
+const browserGamepadBindings = new WeakMap();
+const browserMouseButtonOwners = new Map();
 let onboardInstance = null;
 let currentTwitchRequest = 0;
 let expressStatic = null;
@@ -1381,6 +1384,8 @@ process.on(SIGTERM, stopGuystation);
 async function stopGuystation() {
     if( stoppingGuystation ) return;
     stoppingGuystation = true;
+    if( muteSubscription ) muteSubscription.kill();
+    clearTimeout(ensureMuteTimeout);
     if( hotwordRecording ) hotwordRecording.stop();
     if( expressDynamic ) expressDynamic.close();
     if( expressStatic ) expressStatic.close();
@@ -1526,6 +1531,8 @@ async function launchBrowser() {
             '--disable-infobars',
             '--start-maximized',
             '--disable-blink-features=AutomationControlled',
+            // Request immediate playout for screencast viewers that support it.
+            '--force-fieldtrials=WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/',
             `--auto-select-desktop-capture-source=${numMonitors > 1 ? SCREEN_ONE : ENTIRE_SCREEN}` // this has to be like this otherwise the launcher will not read the argument. It has to do with node.js processes and how they handle quotes with shell=true. 
         ],
         ignoreDefaultArgs: ["--disable-extensions"],
@@ -1538,10 +1545,6 @@ async function launchBrowser() {
         options.ignoreDefaultArgs.push("about:blank");
     }
     if( headlessSession ) options.args.push("--disable-gpu");
-    // Advertise immediate video playout to interactive WebRTC viewers that support it.
-    if( settings.lowLatencyScreencast !== false ) {
-        options.args.push("--force-fieldtrials=WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/");
-    }
     if( !settings.windowed ) options.args.push("--start-fullscreen");
     if(process.argv.indexOf(CHROMIUM_ARG) == -1) {
         options.executablePath = LINUX_CHROME_PATH;
@@ -1570,23 +1573,13 @@ async function launchBrowser() {
             await closePage(page);
             return;
         }
-        if( !dedicatedMenuWindow ) {
-            page.on("load", () => addGamepadControls(page).catch(console.error));
-            return;
-        }
-        if( target.opener() === menuPage.target() ) await applyBrowseWindowMode(page).catch(console.error);
+        if( dedicatedMenuWindow && target.opener() === menuPage.target() ) await applyBrowserWindowMode(page).catch(console.error);
         async function onBrowseLoad() {
             if( page === pipPage || page === menuPage || page.isClosed() || page.url() === BLANK_PAGE ) return;
-            const install = await page.evaluate(() => {
-                if( document.readyState !== "complete" || document.guystationControlsStarted ) return false;
-                document.guystationControlsStarted = true;
-                return true;
-            });
-            if( !install ) return;
-            if( await isActivePage(page) ) browsePage = page;
+            if( dedicatedMenuWindow && await isActivePage(page) ) browsePage = page;
             await addGamepadControls(page);
         }
-        page.on("load", () => onBrowseLoad().catch(console.error));
+        page.on("domcontentloaded", () => onBrowseLoad().catch(console.error));
         // A link can finish loading before Puppeteer attaches to its new tab.
         await onBrowseLoad().catch(console.error);
     });
@@ -1628,6 +1621,9 @@ async function launchBrowser() {
  */
 async function exposeFunctions() {
     if( !menuPage || menuPage.isClosed() ) return ERROR_MESSAGES.menuPageClosed;
+    if( dedicatedMenuWindow ) {
+        await menuPage.exposeFunction("guystationSetMenuFullscreen", fullscreen => applyBrowserWindowMode(menuPage, fullscreen === true));
+    }
     await menuPage.exposeFunction("guystationSpeakTranscript", async transcript => {
         await execFile("spd-say", ["--wait", "--", transcript]);
     });
@@ -1789,29 +1785,61 @@ async function addGamepadControls( page ) {
         return Promise.resolve( ERROR_MESSAGES.browsePageClosed );
     }
 
-    let alreadyDefined = await page.evaluate( () => typeof guystationMouse !== 'undefined' );
-    await page.mouse.click(0,0); // needed for controller to work on start
-    if( !alreadyDefined ) { // these functions hang forever if they are already defined (once needed per page context - not on renavigation)
-        // move the mouse
-        let screenResolution = ( await execPromise(GET_RESOLUTION_COMMAND) ).toString().split("x");
+    // Puppeteer keeps exposed functions across navigations. A redirect can start a new
+    // document while the bindings for the previous document are still being installed.
+    let bindings = browserGamepadBindings.get(page);
+    if( !bindings ) {
+        bindings = bindActions();
+        browserGamepadBindings.set(page, bindings);
+    }
+    await bindings;
+    await page.evaluate(startBrowserGamepadCursor);
+
+    async function bindActions() {
+        let mouseGeneration = 0;
+        function releaseMouse() {
+            mouseGeneration++;
+            for( const [button, owner] of browserMouseButtonOwners ) {
+                if( owner === page ) {
+                    robot.mouseToggle(UP, button);
+                    browserMouseButtonOwners.delete(button);
+                }
+            }
+        }
+        page.once("close", releaseMouse);
+        page.on("framenavigated", frame => {
+            if( frame === page.mainFrame() ) releaseMouse();
+        });
+        await page.exposeFunction("guystationReleaseMouse", releaseMouse);
         await page.exposeFunction( "guystationMouse", async (directionX, directionY, button, down) => {
             if( !page || page.isClosed() ) {
                 return Promise.resolve( ERROR_MESSAGES.browsePageClosed );
             }
 
-            let gamepadMousePosition = robot.getMousePos();
-            let x = gamepadMousePosition.x;
-            let y = gamepadMousePosition.y;
+            let { x, y } = robot.getMousePos();
             if( directionX === LEFT ) x -= GAMEPAD_MOVE_CURSOR_AMOUNT;
             else if( directionX === RIGHT ) x += GAMEPAD_MOVE_CURSOR_AMOUNT;
             if( directionY === UP ) y -= GAMEPAD_MOVE_CURSOR_AMOUNT;
             else if( directionY === DOWN ) y += GAMEPAD_MOVE_CURSOR_AMOUNT;
 
-            if( x >= screenResolution[0] ) x = screenResolution[0] - 1;
-            if( y >= screenResolution[1] ) y = screenResolution[1] - 1;
-            if( x <= 0 ) x = 1;
-            if( y <= 0 ) y = 1;
-            await performMouse( x, y, button ? button : LEFT, down );
+            const { width, height } = robot.getScreenSize();
+            x = Math.max(0, Math.min(x, width - 1));
+            y = Math.max(0, Math.min(y, height - 1));
+            if( button && button !== LEFT && button !== RIGHT ) return false;
+            if( button && down ) {
+                const generation = mouseGeneration;
+                await moveSharingPromptFrom(x, y);
+                if( generation !== mouseGeneration || page.isClosed() ) return false;
+            }
+            robot.moveMouse(x, y);
+            if( button && down && browserMouseButtonOwners.get(button) !== page ) {
+                if( browserMouseButtonOwners.has(button) ) robot.mouseToggle(UP, button);
+                robot.mouseToggle(DOWN, button);
+                browserMouseButtonOwners.set(button, page);
+            } else if( button && !down && browserMouseButtonOwners.get(button) === page ) {
+                robot.mouseToggle(UP, button);
+                browserMouseButtonOwners.delete(button);
+            }
 
             return Promise.resolve(false);
         } );
@@ -1827,7 +1855,7 @@ async function addGamepadControls( page ) {
             else if( directionX === RIGHT ) x += GAMEPAD_SCROLL_AMOUNT;
             if( directionY === UP ) y -= GAMEPAD_SCROLL_AMOUNT;
             else if( directionY === DOWN ) y += GAMEPAD_SCROLL_AMOUNT;
-            await browsePage.evaluate( (x,y) => { window.scrollBy({top: y, left: x}) }, x, y ); // can't use existing scroll, since that is a bulk scroll, where this is quick
+            await page.evaluate( (x,y) => { window.scrollBy({top: y, left: x}) }, x, y );
 
             return Promise.resolve(false);
         } );
@@ -1877,230 +1905,89 @@ async function addGamepadControls( page ) {
         await page.exposeFunction( "guystationGetJoyMapping", () => {
             return browserControlsCache;
         } );
+        await page.evaluateOnNewDocument(startBrowserGamepadCursor);
     }
 
-    // accept gamepad input
-    await page.evaluate( () => {
-        async function guystationGamepadCursor() {
-            var GAMEPAD_INTERVAL = 50;
-            var GAMEPAD_INPUT_INTERVAL = 10;
-            var gamepadInterval;
-            var buttonsDown = {}; // keys are buttons numbers or axes number + direction
-            var buttonsPressed = {};
-            var buttonsUp = {};
-            var buttonsReleased = {};
-            var joyMapping = await guystationGetJoyMapping();
-            if( !joyMapping ) joyMapping = {};
+}
 
-            window.onblur = function() {
-                buttonsDown = {};
-                buttonsPressed = {};
-                buttonsUp = {};
-                buttonsReleased = {};
-            }
+// Runs in each Browser game's main document.
+async function startBrowserGamepadCursor() {
+    if( window !== window.top || document.guystationSetBrowserMapping ) return;
+    const previousButtons = new Map();
+    let joyMapping;
+    function resetInput() {
+        previousButtons.clear();
+        return guystationReleaseMouse().catch(() => {});
+    }
+    document.guystationSetBrowserMapping = function(mapping) {
+        joyMapping = mapping;
+        return resetInput();
+    };
+    try {
+        const initialMapping = await guystationGetJoyMapping();
+        if( !joyMapping ) joyMapping = initialMapping || {};
+    } catch(err) {
+        delete document.guystationSetBrowserMapping;
+        throw err;
+    }
+    window.addEventListener("blur", resetInput);
+    window.addEventListener("gamepaddisconnected", resetInput);
 
-            function buttonDown(b) {
-                if (typeof(b) == "object") {
-                    return b.pressed;
-                }
-                return b == 1.0;
-            }
-            function pollGamepads() {
-                var gamepads = navigator.getGamepads ? navigator.getGamepads() : (navigator.webkitGetGamepads ? navigator.webkitGetGamepads : []);
-                for (var i = 0; i < gamepads.length; i++) {
-                    var gp = gamepads[i];
-                    if (gp) {
-                        manageGamepadInput();
-                        clearInterval(gamepadInterval);
-                    }
-                }
-            }
-            async function manageGamepadInput() {
-                var gamepads = navigator.getGamepads ? navigator.getGamepads() : (navigator.webkitGetGamepads ? navigator.webkitGetGamepads : []);
-                if(!gamepads || !gamepads[0]) {
-                    gamepadInterval = setInterval(pollGamepads, GAMEPAD_INTERVAL);
-                    return;
-                }
-                
-                try {
-                    for (var i=0; i<gamepads.length; i++) {
-                        var gp = gamepads[i];
-                        if( !gp ) continue;
-        
-                        // initialize buttons down
-                        if( !(i in buttonsDown) ) {
-                            buttonsDown[i] = {};
-                            buttonsPressed[i] = {};
-                            buttonsUp[i] = {};
-                            buttonsReleased[i] = {};
-                        }
-        
-                        // use the names of EZ_EMULATOR_CONFIG_BUTTONS to be consistent
-                        if( document.hasFocus() && gp && gp.buttons ) {
-        
-                            // set all of buttons down on start
-                            for( var j=0; j<gp.buttons.length; j++ ) {
-                                if( buttonDown(gp.buttons[j]) ) {
-                                    // down = down
-                                    buttonsDown[i][j] = true;
-                                    // pressed = pressed (only occurs once, turns to false if held down, must release to trigger again)
-                                    if( buttonsUp[i][j] ) buttonsPressed[i][j] = true;
-                                    else buttonsPressed[i][j] = false;
-                                    buttonsUp[i][j] = false;
-                                    buttonsReleased[i][j] = false;
-                                }
-                                else {
-                                    if( buttonsDown[i][j] ) buttonsReleased[i][j] = true; // released is kind of like pressed - it is the first release
-                                    else buttonsReleased[i][j] = false;
-                                    buttonsDown[i][j] = false;
-                                    buttonsPressed[i][j] = false;
-                                    buttonsUp[i][j] = true;
-                                }
-                            }
-                            for( var j=0; j<gp.axes.length; j++ ) {
-                                if( Math.abs(gp.axes[j]) > 0.5 ) {
-                                    var dir = "-";
-                                    var oppDir = "+";
-                                    if( gp.axes[j] > 0 ) {
-                                        dir = "+";
-                                        oppDir = "-";
-                                    }
-                                    buttonsReleased[i][j + dir] = false;
-                                    if(buttonsDown[i][j + oppDir]) buttonsReleased[i][j + oppDir] = true; //  a quick switch from one direction to the other
-                                    else buttonsReleased[i][j + oppDir] = false;
-        
-                                    buttonsDown[i][j + dir] = true;
-                                    buttonsDown[i][j + oppDir] = false;
-        
-                                    if( buttonsUp[i][j + dir] ) buttonsPressed[i][j + dir] = true;
-                                    else buttonsPressed[i][j + dir] = false;
-                                    buttonsPressed[i][j + oppDir] = false;
-        
-                                    buttonsUp[i][j + dir] = false;
-                                    buttonsUp[i][j + oppDir] = true;
-                                }
-                                else {
-                                    if( buttonsDown[i][j + "+"] ) buttonsReleased[i][j + "+"] = true;
-                                    else buttonsReleased[i][j + "+"] = false;
-                                    if( buttonsDown[i][j + "-"] ) buttonsReleased[i][j + "-"] = true;
-                                    else buttonsReleased[i][j + "-"] = false;
-                                    buttonsDown[i][j + "+"] = false;
-                                    buttonsDown[i][j + "-"] = false;
-                                    buttonsPressed[i][j + "+"] = false;
-                                    buttonsPressed[i][j + "-"] = false;
-                                    buttonsUp[i][j + "+"] = true;
-                                    buttonsUp[i][j + "-"] = true;
-                                }
-                            }
-
-                            // switch tabs
-                            if( joyMapping["R"] && joyMapping["R"].filter(el => buttonsPressed[i][el]).length ) {
-                                await guystationSwitchTab(true);
-                                break;
-                            }
-                            if( joyMapping["L"] && joyMapping["L"].filter(el => buttonsPressed[i][el]).length ) {
-                                await guystationSwitchTab();
-                                break;
-                            }
-                            // navigate
-                            if( joyMapping["R2"] && joyMapping["R2"].filter(el => buttonsPressed[i][el]).length ) {
-                                await guystationNavigate(true);
-                                break;
-                            }
-                            if( joyMapping["L2"] && joyMapping["L2"].filter(el => buttonsPressed[i][el]).length ) {
-                                await guystationNavigate();
-                                break;
-                            }
-                            // keyboard
-                            if( joyMapping["X"] && joyMapping["X"].filter(el => buttonsPressed[i][el]).length ) {
-                                await guystationToggleKeyboard();
-                                break;
-                            }
-                            // mouse
-                            let directionX, directionY, button, down;
-                            if( joyMapping["A"] && joyMapping["A"].filter(el => buttonsPressed[i][el]).length ) {
-                                button = "left";
-                                down = true;
-                            }
-                            else if( joyMapping["A"] && joyMapping["A"].filter(el => buttonsReleased[i][el]).length ) {
-                                button = "left";
-                                down = false;
-                            }
-                            if( joyMapping["B"] && joyMapping["B"].filter(el => buttonsPressed[i][el]).length ) {
-                                button = "right";
-                                down = true;
-                            }
-                            else if( joyMapping["B"] && joyMapping["B"].filter(el => buttonsReleased[i][el]).length ) {
-                                button = "right";
-                                down = false;
-                            }
-                            if( (joyMapping["Axis X-"] && joyMapping["Axis X-"].filter(el => buttonsDown[i][el]).length)
-                                || (joyMapping["Axis X+"] && joyMapping["Axis X+"].filter(el => buttonsDown[i][el]).length)
-                                || (joyMapping["Left"] && joyMapping["Left"].filter(el => buttonsDown[i][el]).length)
-                                || (joyMapping["Right"] && joyMapping["Right"].filter(el => buttonsDown[i][el]).length) ) {
-                                    if( (joyMapping["Axis X+"] && joyMapping["Axis X+"].filter(el => buttonsDown[i][el]).length)
-                                        || (joyMapping["Right"] && joyMapping["Right"].filter(el => buttonsDown[i][el]).length) ) {
-                                        directionX = "right";
-                                    }
-                                    else if( (joyMapping["Left"] && joyMapping["Left"].filter(el => buttonsDown[i][el]).length)
-                                        || (joyMapping["Axis X-"] && joyMapping["Axis X-"].filter(el => buttonsDown[i][el]).length) ) {
-                                        directionX = "left";
-                                    }
-                            }
-                            if( (joyMapping["Axis Y-"] && joyMapping["Axis Y-"].filter(el => buttonsDown[i][el]).length)
-                                || (joyMapping["Axis Y+"] && joyMapping["Axis Y+"].filter(el => buttonsDown[i][el]).length)
-                                || (joyMapping["Up"] && joyMapping["Up"].filter(el => buttonsDown[i][el]).length)
-                                || (joyMapping["Down"] && joyMapping["Down"].filter(el => buttonsDown[i][el]).length) ) {
-                                    if( (joyMapping["Axis Y+"] && joyMapping["Axis Y+"].filter(el => buttonsDown[i][el]).length)
-                                        || (joyMapping["Down"] && joyMapping["Down"].filter(el => buttonsDown[i][el]).length) ) {
-                                        directionY = "down";
-                                    }
-                                    else if( (joyMapping["Up"] && joyMapping["Up"].filter(el => buttonsDown[i][el]).length)
-                                        || (joyMapping["Axis Y-"] && joyMapping["Axis Y-"].filter(el => buttonsDown[i][el]).length) ) {
-                                        directionY = "up";
-                                    }
-                            }
-                            if( directionX || directionY || button || down ) {
-                                await guystationMouse(directionX, directionY, button, down);
-                                break;
-                            }
-                            // scroll
-                            let scrollX, scrollY;
-                            if( (joyMapping["Axis X2+"] && joyMapping["Axis X2+"].filter(el => buttonsDown[i][el]).length)
-                                || (joyMapping["Axis X2-"] && joyMapping["Axis X2-"].filter(el => buttonsDown[i][el]).length) ) {
-                                if( (joyMapping["Axis X2+"] && joyMapping["Axis X2+"].filter(el => buttonsDown[i][el]).length) ) {
-                                    scrollX = "right";
-                                }
-                                else if( (joyMapping["Axis X2-"] && joyMapping["Axis X2-"].filter(el => buttonsDown[i][el]).length) ) {
-                                    scrollX = "left";
-                                }
-                            }
-                            if( (joyMapping["Axis Y2+"] && joyMapping["Axis Y2+"].filter(el => buttonsDown[i][el]).length)
-                                || (joyMapping["Axis Y2-"] && joyMapping["Axis Y2-"].filter(el => buttonsDown[i][el]).length) ) {
-                                if( (joyMapping["Axis Y2+"] && joyMapping["Axis Y2+"].filter(el => buttonsDown[i][el]).length) ) {
-                                    scrollY = "down";
-                                }
-                                else if( (joyMapping["Axis Y2-"] && joyMapping["Axis Y2-"].filter(el => buttonsDown[i][el]).length) ) {
-                                    scrollY = "up";
-                                }
-                            }
-                            if( scrollX || scrollY ) {
-                                await guystationScroll(scrollX, scrollY);
-                            }
-                        }
-                    }
-                }
-                catch( err ) {
-                    console.log(err);
-                    gamepadInterval = setInterval(pollGamepads, GAMEPAD_INTERVAL);
-                    return;
-                }
-                setTimeout(manageGamepadInput, GAMEPAD_INPUT_INTERVAL);
-            }
-            gamepadInterval = setInterval(pollGamepads, GAMEPAD_INTERVAL);
+    function heldButtons(pad) {
+        const held = new Set();
+        for( let i = 0; i < pad.buttons.length; i++ ) {
+            const button = pad.buttons[i];
+            if( typeof button === "number" ? button === 1 : button.pressed ) held.add(String(i));
         }
-        guystationGamepadCursor();
-    });
+        for( let i = 0; i < pad.axes.length; i++ ) {
+            if( Math.abs(pad.axes[i]) > 0.5 ) held.add(i + (pad.axes[i] > 0 ? "+" : "-"));
+        }
+        return held;
+    }
+
+    async function handlePad(pad, index) {
+        const current = heldButtons(pad);
+        // A button held while bringing a Browser window forward is not a new click.
+        const previous = previousButtons.get(index) || current;
+        previousButtons.set(index, current);
+        const held = (key, state = current) => (joyMapping[key] || []).some(button => state.has(String(button)));
+        const pressed = key => held(key) && !held(key, previous);
+        const changed = key => held(key) !== held(key, previous);
+
+        if( pressed("R") || pressed("L") ) return guystationSwitchTab(pressed("R"));
+        if( pressed("R2") || pressed("L2") ) return guystationNavigate(pressed("R2"));
+        if( pressed("X") ) return guystationToggleKeyboard();
+
+        const x = held("Right") || held("Axis X+") ? "right" : held("Left") || held("Axis X-") ? "left" : undefined;
+        const y = held("Down") || held("Axis Y+") ? "down" : held("Up") || held("Axis Y-") ? "up" : undefined;
+        if( changed("A") ) await guystationMouse(x, y, "left", held("A"));
+        if( changed("B") ) await guystationMouse(x, y, "right", held("B"));
+        if( (x || y) && !changed("A") && !changed("B") ) await guystationMouse(x, y);
+        const scrollX = held("Axis X2+") ? "right" : held("Axis X2-") ? "left" : undefined;
+        const scrollY = held("Axis Y2+") ? "down" : held("Axis Y2-") ? "up" : undefined;
+        if( scrollX || scrollY ) await guystationScroll(scrollX, scrollY);
+    }
+
+    async function poll() {
+        let interval = 50;
+        try {
+            const getPads = navigator.getGamepads || navigator.webkitGetGamepads;
+            const pads = getPads && document.hasFocus() ? getPads.call(navigator) : [];
+            for( let i = 0; i < pads.length; i++ ) {
+                if( !pads[i] || !pads[i].buttons ) {
+                    previousButtons.delete(i);
+                    continue;
+                }
+                interval = 10;
+                await handlePad(pads[i], i);
+            }
+        } catch(err) {
+            if( err.name === "SecurityError" ) return;
+            console.error(err);
+        }
+        setTimeout(poll, interval);
+    }
+    poll();
 }
 
 /**
@@ -2202,8 +2089,8 @@ async function goBack() {
     return Promise.resolve(false);
 }
 
-async function applyBrowseWindowMode(page) {
-    const fullscreen = !(await readSettings()).windowed;
+async function applyBrowserWindowMode(page, fullscreen) {
+    if( fullscreen === undefined ) fullscreen = !(await readSettings()).windowed;
     const session = await page.target().createCDPSession();
     try {
         const {windowId, bounds} = await session.send("Browser.getWindowForTarget");
@@ -2226,7 +2113,11 @@ async function applyBrowseWindowMode(page) {
 async function launchBrowseTab( url, script ) {
     const page = await browser.newPage();
     browsePage = page;
-    if( dedicatedMenuWindow ) await applyBrowseWindowMode(page).catch(console.error);
+    await addGamepadControls(page).catch(console.error);
+    if( dedicatedMenuWindow ) {
+        await applyBrowserWindowMode(page).catch(console.error);
+        await page.bringToFront();
+    }
     try {
         await page.goto(url ? url : HOMEPAGE);
         if( script ) {
@@ -2529,11 +2420,41 @@ async function generateGames(system, games, parents=[], startup, noPlaying) {
         let gameData = {};
         gameData.game = game;
         
-        // Get the contents of the games directory
-        let gameDirContents = await fsExtra.readdir(generateGameDir(system, game, curParents));
+        const gameDir = generateGameDir(system, game, curParents);
+        let metadataFileContents;
         try {
-            // This line will throw the error if there is no metadata file
-            let metadataFileContents = JSON.parse(await fsExtra.readFile(generateGameMetaDataLocation(system, game, curParents)));
+            metadataFileContents = await readMetadataFile(generateGameMetaDataLocation(system, game, curParents));
+        } catch(err) {
+            if( err.code === "ENOTDIR" ) continue;
+            if( err.code !== "ENOENT" ) {
+                console.warn("Could not read game metadata in", gameDir, err.message);
+                continue;
+            }
+        }
+
+        if( !metadataFileContents || metadataFileContents.isPlaylist ) {
+            let entries;
+            try {
+                entries = await fsExtra.readdir(gameDir, {withFileTypes: true});
+            } catch(err) {
+                if( err.code !== "ENOENT" && err.code !== "ENOTDIR" ) console.warn("Could not read game folder", gameDir, err.message);
+                continue;
+            }
+            const children = entries.filter(entry => entry.name !== METADATA_FILENAME && (entry.isDirectory() || entry.isSymbolicLink()));
+            gameData.games = await generateGames(system, children.map(entry => entry.name), curParents.concat(game), startup, noPlaying);
+            if( !metadataFileContents ) {
+                gameData.isFolder = true;
+                gameData.playtimeInfo = getTotalPlaytime(gameData);
+            } else if( !Object.keys(gameData.games).length ) {
+                // An unreadable track can reappear on the next scan. Only remove a genuinely empty playlist.
+                if( !sambaOn && system === MEDIA && entries.every(entry => entry.name === METADATA_FILENAME) ) {
+                    await deleteGame(system, game, curParents, true, true);
+                }
+                continue;
+            }
+        }
+
+        if( metadataFileContents ) {
             gameData.rom = metadataFileContents.rom;
             gameData.installer = metadataFileContents.installer;
             gameData.romCandidates = metadataFileContents.romCandidates;
@@ -2551,16 +2472,7 @@ async function generateGames(system, games, parents=[], startup, noPlaying) {
             }
             if( metadataFileContents.status ) gameData.status = metadataFileContents.status;
             if( metadataFileContents.percent ) gameData.percent = metadataFileContents.percent;
-            if( gameData.isPlaylist ) {
-                var tempCurParents = curParents.slice(0);
-                tempCurParents.push(game);
-                gameData.games = await generateGames(system, gameDirContents.filter((name) => name != METADATA_FILENAME), tempCurParents, startup, noPlaying);
-                if( Object.keys(gameData.games).length == 0 ) {
-                    if( !sambaOn ) await deleteGame( MEDIA, game, curParents, true, true );
-                    continue; // don't include in the json
-                }
-            }
-            else {
+            if( !gameData.isPlaylist ) {
                 try {
                     if( !sambaOn ) fetchGameData( system, game, curParents, metadataFileContents );
                     if( metadataFileContents.cover ) gameData.cover = metadataFileContents.cover;
@@ -2577,16 +2489,6 @@ async function generateGames(system, games, parents=[], startup, noPlaying) {
                     status: STATUS_ROM_FAILED,
                     percent: null
                 } );
-            }
-        }
-        catch(err) {
-            if( !gameData.isPlaylist ) {
-                // This is a directory of games - there is no metadata file
-                let tempCurParents = curParents.slice(0);
-                tempCurParents.push(game);
-                gameData.isFolder = true;
-                gameData.games = await generateGames(system, gameDirContents, tempCurParents, startup, noPlaying);
-                gameData.playtimeInfo = getTotalPlaytime(gameData);
             }
         }
 
@@ -2764,21 +2666,11 @@ function generateGameMetaDataLocation(system, game, parents) {
  * @param {string} system - The system the game is on.
  * @param {string} game - The game.
  * @param {Array<string>} [parents] - Parent directories for the game.
- * @param {Object} content - The content to merge with the current metadata.
+ * @param {Object|Function} content - Fields to merge, or a function that derives them from existing metadata.
  * @returns {Promise} A promise containing false.
  */
-async function updateGameMetaData(system, game, parents, content) {
-    let metadataLocation = generateGameMetaDataLocation(system, game, parents);
-    let currentMetadataContents = {};
-    if(await fsExtra.exists(metadataLocation)) currentMetadataContents = JSON.parse(await fsExtra.readFile( metadataLocation ));
-    currentMetadataContents = Object.assign( currentMetadataContents, content );
-    for( let key in currentMetadataContents ) {
-        if( currentMetadataContents[key] === null || currentMetadataContents[key] === undefined ) {
-            delete currentMetadataContents[key];
-        }
-    }
-    await fsExtra.writeFile( metadataLocation, JSON.stringify(currentMetadataContents) );
-    return Promise.resolve(false);
+function updateGameMetaData(system, game, parents, content) {
+    return updateMetadataFile(generateGameMetaDataLocation(system, game, parents), content);
 }
 
 /**
@@ -2896,20 +2788,12 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
 
     // Call on the first child if this is a playlist
     if( !noGame && gameDictEntry.isPlaylist ) {
-        let tempParents = parents.slice(0);
-        tempParents.push( game );
-        // see if any of the tracks are currently being played and call launch on them if they are
-        let startIndex = gameDictEntry.track || 0;
-        if( startIndex > Object.keys(gameDictEntry.games).length ) startIndex = 0;
-        let index = 0;
-        for( let game of Object.keys(gameDictEntry.games) ) {
-            if( isBeingPlayed(system, game, tempParents) ) {
-                startIndex = index;
-                break;
-            }
-            index ++;
-        }
-        return Promise.resolve( launchGame(system, Object.keys(gameDictEntry.games)[startIndex], false, tempParents ) );
+        const trackParents = parents.concat(game);
+        const tracks = Object.keys(gameDictEntry.games);
+        const playing = tracks.find(track => isBeingPlayed(system, track, trackParents));
+        const track = playing || tracks[Number(gameDictEntry.track)] || tracks[0];
+        if( !track ) return ERROR_MESSAGES.playlistItemsRequired;
+        return launchGame(system, track, false, trackParents);
     }
 
     // Restart unless restart is false, we have a current emulator, and we are playing the game we selected
@@ -2928,13 +2812,18 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
                 return (err.stderr || "Could not prepare the PS1 disc image").trim();
             }
         }
-        await quitGame();
+        // Keeping the mounted player preserves fullscreen and PiP between tracks.
+        const keepMediaPlayer = system === MEDIA && currentSystem === MEDIA && currentParentsString === parents.join(SEPARATOR) && !restart;
+        await quitGame(keepMediaPlayer);
         properEmulatorResolution = null;
 
         let command = systemsDict[system].command;
         if( noGame && systemsDict[system].frontendCommand ) command = systemsDict[system].frontendCommand;
         if( noGame && system === SYSTEM_N64 && path.basename(command) === "m64py" ) {
             await execFile("python", [path.join(__dirname, "../scripts/configure-m64py.py")]);
+        }
+        if( system === SYSTEM_PSP ) {
+            await execFile("python3", [path.join(__dirname, "../scripts/configure-ppsspp.py")]).catch(console.error);
         }
 
         if( isBrowserOrClone(system) ) {
@@ -2950,7 +2839,7 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
             currentParentsString = parents.join(SEPARATOR);
             currentEmulator = true; // Kind of hacky... but will pass for playing
             currentGameStart = Date.now();
-            startUpdatePlaytime();
+            await startUpdatePlaytime();
             await updateMute();
             return Promise.resolve(false);
         }
@@ -2961,7 +2850,7 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
             currentParentsString = parents.join(SEPARATOR);
             currentEmulator = true; // Kind of hacky... but will pass for playing
             currentGameStart = Date.now();
-            startUpdatePlaytime();
+            await startUpdatePlaytime();
             await updateMute();
             return Promise.resolve(false);
         }
@@ -3030,14 +2919,15 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
             env = { ...env, GUYSTATION_GAME_WINDOW: process.pid + "-" + Date.now() };
         }
         if( system === SYSTEM_DOS ) {
-            arguments.unshift("-fullscreen");
+            // Let the window manager fullscreen DOSBox. SDL 1.2's native fullscreen takes
+            // an exclusive keyboard and mouse grab, including when the game regains focus.
+            env.DOSBOX_SDL_FULLSCREEN = "false";
             env.DOSBOX_SDL_OUTPUT = "opengl";
-            // Let DOSBox switch between the desktop pointer and the DOS game's cursor.
             env.DOSBOX_SDL_AUTOLOCK = "false";
             // X11 can have a connected display without a designated primary monitor.
             const {stdout} = await execFile("xrandr", ["--current"]);
             const mode = stdout.match(/ connected primary (\d+x\d+)[+-]/) || stdout.match(/ connected (\d+x\d+)[+-]/);
-            if( mode ) env.DOSBOX_SDL_FULLRESOLUTION = mode[1];
+            if( mode ) env.DOSBOX_SDL_WINDOWRESOLUTION = mode[1];
         }
         if( system === SYSTEM_PS1 ) {
             env = { ...env, HOME: desktopHome };
@@ -3055,6 +2945,7 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
             };
         }
         currentEmulator = proc.spawn( command, arguments, {detached: true, stdio: 'ignore', env} );
+        if( system === SYSTEM_DOS ) currentEmulator.dosMenuRequested = false;
         if( env.GUYSTATION_GAME_WINDOW ) currentEmulator.windowEnv = env;
         if( system === SYSTEM_PC && !noGame ) {
             // An installer or launcher may open the actual game in a second Wine process.
@@ -3070,7 +2961,7 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
         currentSystem = system;
         currentParentsString = parents.join(SEPARATOR);
         currentGameStart = Date.now();
-        startUpdatePlaytime();
+        await startUpdatePlaytime();
         updateTwitchStream();
         await updateMute();
 
@@ -3109,6 +3000,11 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
             return val;
         }
     }
+    else if( system === SYSTEM_DOS ) {
+        // Home may have paused the splash before the game window was created.
+        currentEmulator.dosMenuRequested = false;
+        currentEmulator.kill("SIGCONT");
+    }
 
     if( systemsDict[system].activateCommand ) {
         const emulator = currentEmulator;
@@ -3116,7 +3012,7 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
         if( noGame && systemsDict[system].frontendActivateCommand ) command = systemsDict[system].frontendActivateCommand;
         
         for( let i=0; i<activateTries; i++ ) {
-            if( !emulator || currentEmulator !== emulator ) return false;
+            if( !emulator || currentEmulator !== emulator || emulator.dosMenuRequested ) return false;
             try {
                 await exec(command, {env: emulator.windowEnv || process.env});
                 await updateMute();
@@ -3128,10 +3024,11 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
             }
         }
         try {
-            await resumeGame();
+            if( currentEmulator !== emulator || emulator.dosMenuRequested ) return false;
+            if( system !== SYSTEM_DOS ) await resumeGame();
             if( currentGameStart === null ) {
                 currentGameStart = Date.now();
-                startUpdatePlaytime();
+                await startUpdatePlaytime();
             }
         }
         catch(err) {/*ok*/}
@@ -3142,7 +3039,7 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
             await browsePage.bringToFront();
             if( currentGameStart === null ) {
                 currentGameStart = Date.now();
-                startUpdatePlaytime();
+                await startUpdatePlaytime();
             }
         }
     }
@@ -3152,7 +3049,7 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
             resumeRemoteMedia();
             if( currentGameStart === null ) {
                 currentGameStart = Date.now();
-                startUpdatePlaytime();
+                await startUpdatePlaytime();
             }
         }
     }
@@ -3201,7 +3098,7 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
  * Quit the game currently being played.
  * @returns {Promise<(boolean|string)>} A promise containing an error message if there was an error or false if there was not.
  */
-async function quitGame() {
+async function quitGame(keepMediaPlayer = false) {
 
     stopFullscreenChecks();
 
@@ -3234,7 +3131,7 @@ async function quitGame() {
             await ensureProperResolution();
         }
         else if( currentSystem == MEDIA ) {
-            let errorMessage = await closeRemoteMedia();
+            let errorMessage = await closeRemoteMedia(keepMediaPlayer);
             if( errorMessage ) return Promise.resolve(errorMessage);
         }
         else if( browsePage && !browsePage.isClosed() ) {
@@ -3246,7 +3143,7 @@ async function quitGame() {
         currentParentsString = null;
         currentSystem = null;
         currentGameStart = null;
-        stopUpdatePlaytime();
+        await stopUpdatePlaytime();
         updateTwitchStream();
         await disableQuitMotionDetectGameOnIdle();
 
@@ -3274,7 +3171,7 @@ async function blankCurrentGame() {
     currentParentsString = null;
     currentEmulator = null;
     currentGameStart = null;
-    stopUpdatePlaytime();
+    await stopUpdatePlaytime();
 
     await blankOnboardInstance();
     await disableQuitMotionDetectGameOnIdle();
@@ -3290,10 +3187,23 @@ async function blankCurrentGame() {
  * Start updating the playtime.
  */
 function startUpdatePlaytime() {
-    stopUpdatePlaytime();
-    if( !currentEmulator || !currentSystem || !currentGame ) return;
-    updatePlaytime();
-    currentPlaytimeInterval = setInterval( updatePlaytime, UPDATE_PLAYTIME_INTERVAL );
+    const previous = stopUpdatePlaytime();
+    if( !currentEmulator || !currentSystem || !currentGame ) return previous;
+    const system = currentSystem, game = currentGame, start = currentGameStart;
+    const parents = currentParentsString.split(SEPARATOR).filter(Boolean);
+    const record = () => {
+        const end = Date.now();
+        return updateGameMetaData(system, game, parents, metadata => {
+            const sessions = metadata.sessions || [];
+            const session = sessions.find(entry => Array.isArray(entry) && entry[0] === start);
+            if( session ) session[1] = Math.max(session[1] || start, start, end);
+            else sessions.push([start, Math.max(start, end)]);
+            return { sessions };
+        }).catch(err => console.error("Could not save playtime for", system, game, err));
+    };
+    recordCurrentPlaytime = record;
+    currentPlaytimeInterval = setInterval(record, UPDATE_PLAYTIME_INTERVAL);
+    return record();
 }
 
 /**
@@ -3301,25 +3211,9 @@ function startUpdatePlaytime() {
  */
 function stopUpdatePlaytime() {
     clearInterval( currentPlaytimeInterval );
-}
-
-/**
- * Update playtime for the current game.
- * @returns {Promise} False.
- */
-async function updatePlaytime() {
-    if( !currentEmulator || !currentSystem || !currentGame ) return;
-    let currentParents = currentParentsString.split(SEPARATOR).filter(el => el != '');
-    let sessions;
-    sessions = JSON.parse( await fsExtra.readFile( generateGameMetaDataLocation( currentSystem, currentGame, currentParents ) ) ).sessions;
-    if( !sessions ) sessions = [];
-    if( prevGameStart != currentGameStart ) {
-        prevGameStart = currentGameStart;
-        sessions.push( [currentGameStart,currentGameStart] );
-    }
-    sessions[sessions.length - 1][1] = Date.now();
-    await updateGameMetaData( currentSystem, currentGame, currentParents, { sessions: sessions } );
-    return Promise.resolve(false);
+    const record = recordCurrentPlaytime;
+    recordCurrentPlaytime = null;
+    if( record ) return record();
 }
 
 /**
@@ -4152,7 +4046,7 @@ async function downloadRomBackground( url, system, game, parents, callback, wait
             let percent = Math.round(pos / size * 100);
             if( percent - UPDATE_PERCENT_MINIMUM > prevPercent ) {
                 prevPercent = percent;
-                let metadataContents = JSON.parse(await fsExtra.readFile(generateGameMetaDataLocation(system, game, parents)));
+                let metadataContents = await readMetadataFile(generateGameMetaDataLocation(system, game, parents));
                 // still downloading
                 if( metadataContents.status == STATUS_DOWNLOADING ) {
                     await updateGameMetaData( system, game, parents, {"status": STATUS_DOWNLOADING, "percent": percent} );
@@ -4907,11 +4801,11 @@ async function ensureProperResolution() {
  * This is only for programs.
  * @returns {Promise} - A promise containing false.
  */
-async function pauseGame(emulator) {
-    if(emulator && emulator === currentEmulator && !isBrowserOrClone(currentSystem) && currentSystem != MEDIA) {
+async function pauseGame(emulator, playtime = recordCurrentPlaytime) {
+    if(emulator && emulator === currentEmulator && playtime === recordCurrentPlaytime && !isBrowserOrClone(currentSystem) && currentSystem != MEDIA) {
         await ensureProperResolution(); // Instantly get the right resolution
         await execPromise( SLEEP_HALF_COMMAND ); // give time to go back to the menu
-        if( emulator === currentEmulator ) await execPromise( PAUSE_COMMAND + emulator.pid );
+        if( emulator === currentEmulator && playtime === recordCurrentPlaytime ) await execPromise( PAUSE_COMMAND + emulator.pid );
     }
     return Promise.resolve(false);
 }
@@ -5009,18 +4903,22 @@ async function destroyRemoteMedia() {
  * Close remote media.
  * @returns {(boolean|string)} An error message if there was an error, false if there was not.
  */
-async function closeRemoteMedia() {
+async function closeRemoteMedia(keepMediaPlayer = false) {
     let errorMessage = await clearCheckRemoteMedia();
     if( !errorMessage ) {
         if( menuPage && !menuPage.isClosed() ) {
-            let remoteMediaForm = await menuPage.$("#remote-media-form", {timeout: CHECK_TIMEOUT});
-            if( remoteMediaForm ) {
-                // the closeModalCallback is to quit the game. But this is called when a game is quit. we do not want to call
-                // it again. remove the callback, and then quit the media.
-                await menuPage.evaluate( () => { closeModalCallback=null; closeModal(true); } );
+            if( !keepMediaPlayer ) {
+                await menuPage.evaluate( () => {
+                    const form = document.querySelector(".modal #remote-media-form[data-is-server-launched]");
+                    if( form ) {
+                        form.stopTracking();
+                        closeModalCallback = null;
+                        closeModal(true);
+                    }
+                } );
             }
             await destroyRemoteMedia(); // destory any instances of remote media placeholders
-            stopUpdatePlaytime();
+            await stopUpdatePlaytime();
             await disableQuitMotionDetectGameOnIdle();
             return Promise.resolve(false);
         }
@@ -5108,34 +5006,42 @@ async function hideSharingPrompt() {
  */
 async function goHome() {
     const emulator = currentEmulator;
+    const playtime = recordCurrentPlaytime;
+    const leavingDos = emulator && emulator.dosMenuRequested === false;
+    const gameChanged = () => emulator !== currentEmulator || playtime !== recordCurrentPlaytime;
     if( !menuPage || menuPage.isClosed() ) {
         return Promise.resolve(ERROR_MESSAGES.menuPageClosed);
     }
 
+    if( leavingDos ) emulator.dosMenuRequested = true;
     stopFullscreenChecks();
 
     await ensurePipNotFullscreen();
 
-    var needsPause = true;
-    if( await menuPageIsActive() ) {
-        needsPause = false;
-    }
+    const needsPause = leavingDos || !await menuPageIsActive();
+    if( gameChanged() ) return { didPause: false };
     if( !dedicatedMenuWindow ) await execPromise(FOCUS_CHROMIUM_COMMAND);
     try {
+        if( gameChanged() ) return { didPause: false };
         await menuPage.bringToFront();
+        if( gameChanged() ) return { didPause: false };
         // these functions will check if they are applicable
         // so don't worry about returning their error messages, because some will inevitably have them
         if( needsPause ) {
-            await pauseGame(emulator);
-            if( emulator !== currentEmulator ) return { didPause: false };
+            await pauseGame(emulator, playtime);
+            if( gameChanged() ) return { didPause: false };
+            // A DOS game can map its main window while Home is waiting to pause the splash.
+            if( leavingDos && emulator.dosMenuRequested ) await menuPage.bringToFront();
             if( currentEmulator && isBrowserOrClone(currentSystem) && browsePage && !browsePage.isClosed() ) await browsePage.evaluate( () => document.exitFullscreen() );
         }
-        pauseRemoteMedia();
+        if( !gameChanged() ) await pauseRemoteMedia();
     }
     catch(err) {/*ok*/}
 
-    stopUpdatePlaytime();
+    if( gameChanged() ) return { didPause: false };
     currentGameStart = null;
+    await stopUpdatePlaytime();
+    if( emulator !== currentEmulator || recordCurrentPlaytime !== null ) return { didPause: false };
     await blankOnboardInstance();
     await syncPipWindow();
 
@@ -5160,12 +5066,14 @@ async function goHome() {
             mostRecentPlaytime = Math.max(mostRecentPlaytime, result.mostRecentPlaytime);
         }
     }
-    else if( game.sessions ) {
-        for( let i=0; i<game.sessions.length; i++ ) {
-            if( !game.sessions[i][1] || !game.sessions[i][0] ) continue;
-            totalPlaytime += game.sessions[i][1] - game.sessions[i][0];
+    else if( Array.isArray(game.sessions) ) {
+        for( const session of game.sessions ) {
+            if( !Array.isArray(session) || !session[0] || !session[1] ) continue;
+            const start = Number(session[0]), end = Number(session[1]);
+            if( !Number.isFinite(start) || !Number.isFinite(end) ) continue;
+            totalPlaytime += Math.max(0, end - start);
             totalSessions += 1;
-            mostRecentPlaytime = game.sessions[i][1];
+            mostRecentPlaytime = Math.max(mostRecentPlaytime, end);
         }
     }
     return {
@@ -5207,7 +5115,7 @@ async function fetchGameData( system, game, parents, currentMetadataContents, fo
     if( typeof headers === STRING_TYPE ) return Promise.resolve(headers); // An error ocurred
 
     let metaDataLocation = generateGameMetaDataLocation(system, game, parents);
-    if( !currentMetadataContents ) currentMetadataContents = JSON.parse(await fsExtra.readFile(metaDataLocation));
+    if( !currentMetadataContents ) currentMetadataContents = await readMetadataFile(metaDataLocation);
     let currentTime = new Date().getTime();
     
     if( !force && currentMetadataContents.lastFetched && parseInt(currentMetadataContents.lastFetched) > currentTime - ONE_WEEK_MILLISECONDS ) {
@@ -5542,7 +5450,12 @@ async function setControls( systems, values, controller=0, nunchuk=false, noExte
             }
             if( isBrowserOrClone(system) ) {
                 await fsExtra.writeFile( BROWSER_GAMEPAD_PATH, JSON.stringify(controlsObj) );
-                browserControlsCache = JSON.parse(JSON.stringify(controlsObj)); // update the cache
+                browserControlsCache = controlsObj;
+                if( browser ) {
+                    await Promise.all((await browseTabs()).map(page => page.evaluate(mapping => {
+                        if( document.guystationSetBrowserMapping ) return document.guystationSetBrowserMapping(mapping);
+                    }, controlsObj).catch(() => {})));
+                }
             }
             else {
                 await menuPage.evaluate( (controlsObj) => {
@@ -6704,20 +6617,28 @@ function stopScreencastPointer(id) {
 }
 
 async function applyScreencastPointer(id, pointer, event) {
-    let { xPercent, yPercent, button, down } = event;
+    let { xPercent, yPercent, button, down, wheelX, wheelY } = event;
     if( !Number.isFinite(xPercent) || !Number.isFinite(yPercent) ||
         xPercent < 0 || xPercent > 1 || yPercent < 0 || yPercent > 1 ) return;
-    if( button !== undefined || down !== undefined ) {
+    const wheel = wheelX !== undefined || wheelY !== undefined;
+    if( wheel ) {
+        // RobotJS emits a native button press and release for every wheel step.
+        if( button !== undefined || down !== undefined || !Number.isInteger(wheelX) || !Number.isInteger(wheelY) ||
+            Math.abs(wheelX) > 8 || Math.abs(wheelY) > 8 || (!wheelX && !wheelY) ) return;
+    } else if( button !== undefined || down !== undefined ) {
         if( !["left", "middle", "right"].includes(button) || typeof down !== "boolean" ) return;
     }
     try {
         if( screencastPointers.get(id) !== pointer ) return;
         let { x, y } = await getScreencastPoint(xPercent, yPercent);
-        if( down ) await moveSharingPromptFrom(x, y);
+        if( down || wheel ) await moveSharingPromptFrom(x, y);
         if( screencastPointers.get(id) !== pointer ) return;
         // On X11 a position change also drags any buttons already held.
         robot.moveMouse(x, y);
-        if( down && !pointer.heldButtons.has(button) ) {
+        if( wheel ) {
+            // DOM positive deltas scroll right/down. RobotJS positive steps scroll left/up.
+            robot.scrollMouse(-wheelX, -wheelY);
+        } else if( down && !pointer.heldButtons.has(button) ) {
             robot.mouseToggle(DOWN, button);
             pointer.heldButtons.add(button);
         }
@@ -7245,7 +7166,7 @@ async function startPcChangeLoop() {
                     difference = currentFolderContent.filter(el => !originalFolderContent.includes(el));
                     let newFolderPaths = difference.map(el => watchFolders[i] + SEPARATOR + el);
                     // link metadata to new location
-                    let currentMetadataContents = await fsExtra.readFile( generateGameMetaDataLocation(mySystem, myGame, myParents) );
+                    let currentMetadataContents = await readMetadataFile(generateGameMetaDataLocation(mySystem, myGame, myParents));
                     let newContent = {};
                     newContent.romCandidates = []; // reset rom candidates for updating
                     let contentPotentiallyChanged = false;
@@ -7302,57 +7223,113 @@ async function setMuteMode( mode ) {
 
     if( muteMode === MUTE_MODES.all || muteMode === MUTE_MODES.none ) previousMuteMode = muteMode;
     muteMode = mode;
-    await updateMute();
-    return Promise.resolve(false);
+    return updateMute();
 }
 
 /**
  * Ensure that the mute mode we have set is being followed.
- * @param {boolean} [noEnsure] - True if we shouldn't ensure the update mute with a follow up timeout.
  * @returns {Promise<boolean|string>} A promise containing false if successful or an error message if there is one.
  */
-async function updateMute( noEnsure ) {
-    clearTimeout( ensureMuteTimeout );
-    if( !noEnsure ) {
-        // double check mute was set properly.
-        ensureMuteTimeout = setTimeout( async function() {
-            await updateMute( true );
-            ensureMuteTimeout = setTimeout( async function() {
-                await updateMute( true );
-            }, ENSURE_MUTE_TIMEOUT_TIME );
-        }, ENSURE_MUTE_TIMEOUT_TIME );
+async function updateMute() {
+    if( stoppingGuystation ) return false;
+    clearTimeout(ensureMuteTimeout);
+    // Browser media elements can appear after launch without creating a new Pulse stream.
+    let checks = 2;
+    function checkAgain() {
+        if( stoppingGuystation ) return;
+        refreshMute();
+        if( --checks ) ensureMuteTimeout = setTimeout(checkAgain, ENSURE_MUTE_TIMEOUT_TIME);
     }
+    ensureMuteTimeout = setTimeout(checkAgain, ENSURE_MUTE_TIMEOUT_TIME);
+    return refreshMute();
+}
 
-    try {
-        let muteAlternative = null;
-
-        // when we hit the browser, and we are only going to mute either the game or the browser
-        // well the game is in the browser, so we need to do something different rather than
-        // muting the entire application.
-        if( (isBrowserOrClone(currentSystem) || currentSystem === MEDIA) && muteMode !== MUTE_MODES.all ) {
-            muteAlternative = currentSystem;
-        }
-        if( muteMode === MUTE_MODES.none ) {
-            muteAlternative = true;
-        }
-
-        // Muted videos may not have an audio stream in PulseAudio yet.
-        if( muteAlternative ) await handleWithinBrowserMute(muteAlternative);
-        const output = (await execPromise(PACMD_PREFIX + LIST_SINK_INPUTS_COMMAND)).toString();
-        for( const entry of output.split(/^\s*\*?\s*index:\s*/m).slice(1) ) {
-            const index = entry.match(/^\d+/);
-            const name = entry.match(/application\.name = "[^"\n]*"/);
-            if( !index || !name ) continue;
-            let setTo = MUTE_FALSE;
-            if(
-                ( muteMode === MUTE_MODES.all ) ||
-                ( muteMode === MUTE_MODES.game && !CHROME_NAME.test(name[0]) ) ||
-                ( muteMode === MUTE_MODES.browser && CHROME_NAME.test(name[0]) )
-            ) {
-                if( !muteAlternative ) setTo = MUTE_TRUE;
+function pulseMuteOptions() {
+    if( !mutePulseOptions ) {
+        const env = { ...process.env, LC_ALL: "C" };
+        const options = { env };
+        if( !headlessSession ) {
+            // Use the logged-in player's Pulse server even when GuyStation runs under sudo.
+            const account = proc.execFileSync("getent", ["passwd", desktopAccount.username], {encoding: "utf8"}).trim().split(":");
+            if( process.getuid() === 0 ) {
+                options.uid = Number(account[2]);
+                options.gid = Number(account[3]);
             }
-            
-            await execPromise(PACMD_PREFIX + SET_MUTE_COMMAND + index[0] + setTo);
+            env.HOME = account[5];
+            if( !env.PULSE_RUNTIME_PATH ) env.PULSE_RUNTIME_PATH = "/run/user/" + account[2] + "/pulse";
+        }
+        mutePulseOptions = options;
+    }
+    return mutePulseOptions;
+}
+
+function watchMuteStreams(options) {
+    if( muteMode === MUTE_MODES.none || !muteMode ) {
+        if( muteSubscription ) muteSubscription.kill();
+        muteSubscription = null;
+        return;
+    }
+    if( muteSubscription || stoppingGuystation ) return;
+    const listener = proc.spawn("pactl", ["subscribe"], {...options, stdio: ["ignore", "pipe", "ignore"]});
+    muteSubscription = listener;
+    const lines = require("readline").createInterface({input: listener.stdout});
+    lines.on("line", line => {
+        // Changing the mute bit also emits events. Only a new playback stream needs routing.
+        if( listener === muteSubscription && /^Event 'new' on sink-input #\d+$/.test(line) ) refreshMute();
+    });
+    listener.on("error", err => console.error(err.message));
+    listener.once("close", () => {
+        if( muteSubscription !== listener ) return;
+        muteSubscription = null;
+        if( !stoppingGuystation ) {
+            clearTimeout(ensureMuteTimeout);
+            ensureMuteTimeout = setTimeout(refreshMute, ENSURE_MUTE_TIMEOUT_TIME);
+        }
+    });
+}
+
+// Serialize mode changes and collapse bursts of new streams into one pending scan.
+function refreshMute() {
+    if( stoppingGuystation ) return Promise.resolve(false);
+    if( !queuedMuteWrite ) {
+        queuedMuteWrite = muteWrites.then(() => {
+            queuedMuteWrite = null;
+            return applyMute();
+        });
+        muteWrites = queuedMuteWrite;
+    }
+    return queuedMuteWrite;
+}
+
+async function applyMute() {
+    try {
+        const options = pulseMuteOptions();
+        watchMuteStreams(options);
+        const mode = muteMode;
+        const splitPages = (mode === MUTE_MODES.game || mode === MUTE_MODES.browser) &&
+            (isBrowserOrClone(currentSystem) || currentSystem === MEDIA);
+        // A PiP video muted inside Chrome may have no Pulse stream until it is unmuted.
+        if( splitPages || browserAudioSeparated || mode === MUTE_MODES.none ) {
+            await handleWithinBrowserMute(splitPages, mode);
+            browserAudioSeparated = splitPages;
+        }
+        const {stdout} = await execFile("pactl", ["list", "sink-inputs"], options);
+        for( const entry of stdout.split(/^Sink Input #/m).slice(1) ) {
+            const index = entry.match(/^\d+/);
+            const muted = entry.match(/^\s*Mute: (yes|no)$/m);
+            const name = entry.match(/application\.name = "[^"\n]*"/);
+            if( !index || !muted || !name ) continue;
+            const chrome = CHROME_NAME.test(name[0]);
+            const shouldMute = !splitPages && (mode === MUTE_MODES.all ||
+                (mode === MUTE_MODES.game && !chrome) || (mode === MUTE_MODES.browser && chrome));
+            if( shouldMute !== (muted[1] === "yes") ) {
+                try {
+                    await execFile("pactl", ["set-sink-input-mute", index[0], shouldMute ? "1" : "0"], options);
+                } catch(err) {
+                    // The game can close this stream between the listing and the write.
+                    if( !/No such entity/.test(err.stderr || "") ) throw err;
+                }
+            }
         }
 
         return Promise.resolve(false);
@@ -7365,14 +7342,12 @@ async function updateMute( noEnsure ) {
 
 /**
  * Handle when pages within the browser need to be muted or not.
- * @param {string|boolean} muteAlternative - browser, media, or true. Logic applies to browser/media different to true. (true unmutes all).
- * We really only ever need true when we previously were on browser or media mute alternative as when we mute all, we just mute the application.
- * This isn't ideal since we don't keep track of what the user has muted manually.
+ * @param {boolean} separateVideo - Apply the mute choice to individual pages.
+ * @param {string} mode - The mute mode for this update.
  */
-async function handleWithinBrowserMute( muteAlternative ) {
-    const separateVideo = isBrowserOrClone(muteAlternative) || muteAlternative === MEDIA;
+async function handleWithinBrowserMute( separateVideo, mode ) {
     for( const page of await browser.pages() ) {
-        const mutePage = separateVideo && (muteMode === MUTE_MODES.game ? page !== pipPage : page === pipPage);
+        const mutePage = separateVideo && (mode === MUTE_MODES.game ? page !== pipPage : page === pipPage);
         try {
             await setPageMute(page, mutePage);
         }
@@ -7495,8 +7470,12 @@ async function startPip( url, pipMuteMode, script ) {
         catch(err) {
             return Promise.resolve(ERROR_MESSAGES.couldNotFindVideo);
         }
-        let mm = await setMuteMode( pipMuteMode );
-        if( mm ) return mm;
+        const originalMode = muteMode || MUTE_MODES.none;
+        const muteError = await setMuteMode(pipMuteMode);
+        if( muteError ) {
+            if( muteMode === pipMuteMode ) await setMuteMode(originalMode);
+            return muteError;
+        }
         started = true;
     }
     catch(err) {
@@ -7539,9 +7518,7 @@ async function stopPip() {
     if( dedicatedMenuWindow ) await closePage(pipPage);
     else await pipPage.goto(BLANK_PAGE);
     
-    await setMuteMode( previousMuteMode );
-
-    return Promise.resolve(false);
+    return setMuteMode(previousMuteMode);
 }
 
 /**

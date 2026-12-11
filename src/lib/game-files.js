@@ -79,4 +79,68 @@ async function selectSaveLink(current, save, available) {
     }
 }
 
-module.exports = { findLaunchRom, selectSaveLink };
+// A remote reader can get a cached length while another station changes the file.
+async function readMetadataFile(filename) {
+    for( let attempt = 0; ; attempt++ ) {
+        try {
+            const metadata = JSON.parse(await fs.readFile(filename, "utf8"));
+            if( !metadata || typeof metadata !== "object" || Array.isArray(metadata) ) {
+                throw new TypeError("Expected a game metadata object");
+            }
+            return metadata;
+        } catch(err) {
+            const transient = err instanceof SyntaxError || ["EBUSY", "ESTALE", "EINVAL"].includes(err.code);
+            if( !transient || attempt === 3 ) throw err;
+            await sleep(25 * (attempt + 1));
+        }
+    }
+}
+
+// Replacing a file on CIFS can drop its server-side permissions and briefly
+// hide its name from other clients. Keep the inode, ACLs and hard links intact.
+async function writeExistingMetadata(target, content) {
+    const handle = await fs.promises.open(target, "r+");
+    try {
+        const size = (await handle.stat()).size;
+        const bytes = Buffer.from(content);
+        // JSON permits trailing space while a shorter replacement is truncated.
+        const padded = bytes.length < size ? Buffer.alloc(size, 0x20) : bytes;
+        if( padded !== bytes ) bytes.copy(padded);
+        await handle.writeFile(padded);
+        if( padded !== bytes ) await handle.truncate(bytes.length);
+    } finally {
+        await handle.close();
+    }
+}
+
+// Playlist entries can link to the same game by several paths. Keep the whole
+// read/modify/write operation ordered, including updates through those aliases.
+let lastMetadataWrite = Promise.resolve();
+
+function updateMetadataFile(filename, changes) {
+    const operation = lastMetadataWrite.then(async () => {
+        let existing = true;
+        let metadata = {};
+        try {
+            metadata = await readMetadataFile(filename);
+        } catch(err) {
+            if( err.code !== "ENOENT" ) throw err;
+            // A playtime tick must not recreate a game that was removed.
+            if( typeof changes === "function" ) return false;
+            existing = false;
+        }
+        Object.assign(metadata, typeof changes === "function" ? changes(metadata) : changes);
+        for( const key of Object.keys(metadata) ) {
+            if( metadata[key] == null ) delete metadata[key];
+        }
+
+        const content = JSON.stringify(metadata);
+        if( existing ) await writeExistingMetadata(filename, content);
+        else await fs.writeFile(filename, content);
+        return false;
+    });
+    lastMetadataWrite = operation.catch(() => {});
+    return operation;
+}
+
+module.exports = { findLaunchRom, selectSaveLink, readMetadataFile, updateMetadataFile };

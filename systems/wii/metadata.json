@@ -1,15 +1,15 @@
 {
-  "command": "dolphin-emu",
+  "command": "/home/james/src/guystation-emulator-preview/builds/dolphin/dolphin-emu",
   "saveDirFlag": "Dolphin.Core.GCIFolderAPathOverride",
   "screenshotsDirFlag": "Dolphin.Core.ScreenshotPath",
   "saveDirArgType": "=",
   "screenshotsDirArgType": "=",
-  "extraFlags": ["-C", "Dolphin.Display.Fullscreen=True"],
+  "extraFlags": ["-C", "Dolphin.Display.Fullscreen=True", "-C", "Dolphin.Interface.SkipNKitWarning=True", "-C", "Dolphin.DSP.Backend=Pulse"],
   "activateCommand": "wmctrl -a 'JIT64'",
   "frontendActivateCommand": "wmctrl -a 'Dolphin'",
   "optionPrefix": "-C",
   "argsFirst": true,
-  "nandPathCommand": "echo \"$(eval echo '~')/.local/share/dolphin-emu/Wii$(dolphin-emu-nogui --save-path='ROM_FILE_PLACEHOLDER')\"",
+  "nandPathCommand": "echo \"$(eval echo '~')/.local/share/dolphin-emu/Wii$(/home/james/src/guystation-emulator-preview/builds/dolphin/dolphin-emu-nogui --save-path='ROM_FILE_PLACEHOLDER')\"",
   "badNandPath": "/home/james/.local/share/dolphin-emu/Wii",
   "config": {
     "files": ["/home/james/.config/dolphin-emu/WiimoteNew.ini","/home/james/.config/dolphin-emu/Hotkeys.ini"],

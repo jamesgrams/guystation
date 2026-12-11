@@ -1,10 +1,10 @@
 {
-  "command": "citra-qt",
+  "command": "/home/james/src/guystation-emulator-preview/builds/citra/citra-qt",
   "screenshotsDirFlag": "--screenshot-path",
   "screenshotsDirArgType": "=",
   "extraFlags": ["--fullscreen"],
-  "activateCommand": "wmctrl -a 'Citra'",
-  "nandPathCommand": "citra --save-path='ROM_FILE_PLACEHOLDER'",
+  "activateCommand": "sh scripts/focus-citra.sh",
+  "nandPathCommand": "/home/james/src/guystation-emulator-preview/builds/citra/citra --save-path='ROM_FILE_PLACEHOLDER'",
   "config": {
     "files": ["/home/james/.config/citra-emu/qt-config.ini"],
     "controls": {

@@ -1,10 +1,10 @@
 {
-  "command": "dolphin-emu",
+  "command": "/home/james/src/guystation-emulator-preview/builds/dolphin/dolphin-emu",
   "saveDirFlag": "Dolphin.Core.GCIFolderAPathOverride",
   "screenshotsDirFlag": "Dolphin.Core.ScreenshotPath",
   "saveDirArgType": "=",
   "screenshotsDirArgType": "=",
-  "extraFlags": ["-C", "Dolphin.Display.Fullscreen=True"],
+  "extraFlags": ["-C", "Dolphin.Display.Fullscreen=True", "-C", "Dolphin.Interface.SkipNKitWarning=True", "-C", "Dolphin.DSP.Backend=Pulse"],
   "activateCommand": "wmctrl -a 'JIT64'",
   "frontendActivateCommand": "wmctrl -a 'Dolphin'",
   "optionPrefix": "-C",

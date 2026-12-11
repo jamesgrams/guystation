@@ -1,5 +1,5 @@
 {
-  "command": "snes9x-gtk",
+  "command": "/home/james/src/guystation-emulator-preview/builds/snes9x/snes9x-gtk",
   "saveDirFlag": "-sramdir",
   "screenshotsDirFlag": "-sshotdir",
   "saveDirArgType": " ",

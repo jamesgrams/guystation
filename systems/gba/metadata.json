@@ -1,5 +1,5 @@
 {
-  "command": "visualboyadvance-m",
+  "command": "/home/james/src/guystation-emulator-preview/builds/vbam/visualboyadvance-m",
   "saveDirFlag": "General/BatteryDir",
   "screenshotsDirFlag": "General/ScreenshotDir",
   "saveDirArgType": "=",

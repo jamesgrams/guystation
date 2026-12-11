@@ -1,11 +1,11 @@
 {
-  "command": "fceux",
+  "command": "/home/james/src/guystation-emulator-preview/builds/fceux/fceux",
   "saveDirFlag": "--savedir",
   "screenshotsDirFlag": "--sshotdir",
   "saveDirArgType": " ",
   "screenshotsDirArgType": " ",
   "extraFlags": [],
-  "fullScreenButtons": ["alt", "enter"],
+  "fullScreenButtons": null,
   "activateCommand": "wmctrl -a 'FCEUX'",
   "killFirst": true,
   "config": {

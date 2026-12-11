@@ -1,5 +1,5 @@
 {
-  "command": "/home/james/blastem/blastem",
+  "command": "/home/james/src/guystation-emulator-preview/builds/blastem/blastem",
   "saveDirFlag": "-P",
   "screenshotsDirFlag": "-p",
   "saveDirArgType": " ",

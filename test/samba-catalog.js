@@ -4,15 +4,19 @@ const path = require("path");
 const vm = require("vm");
 const os = require("os");
 const fsExtra = require("fs-extra");
-const { selectSaveLink } = require("../src/lib/game-files");
+const { readMetadataFile, selectSaveLink } = require("../src/lib/game-files");
 
 const source = fs.readFileSync(path.join(__dirname, "../src/index.js"), "utf8");
 const games = { Example: { rom: "replacement.sfc" } };
+const localSystems = {
+    snes: { config: { files: ["/home/james/.config/snes9x/snes9x.conf"] } },
+    ps2: { command: "/home/james/emulator previews/PCSX2" }
+};
 const server = vm.createContext({
     sambaOn: true, sambaSystemMetadata: null, sambaCatalogHash: null, sambaUrl: "storage", HTTP: "http://", PORT: 8080,
     desktopHome: "/srv/player home", desktopAccount: { username: "player" },
-    generateMetaDataLocation: system => path.join(__dirname, "../systems", system, "metadata.json"),
-    fsExtra: { readFile: fs.promises.readFile },
+    generateMetaDataLocation: system => system,
+    fsExtra: { readFile: async system => JSON.stringify(localSystems[system]) },
     axios: { get: async () => ({ data: { systemsDictHash: "server-revision", systems: {
         snes: { config: { files: ["/srv/storage/.config/snes9x/snes9x.conf"] }, games },
         ps2: { command: "/srv/storage/pcsx2/bin/PCSX2", games: {} }
@@ -27,7 +31,7 @@ for( const name of ["getData", "readSystemMetadata", "deleteKeyRecursive", "getG
 async function run() {
     await server.getData();
     assert.strictEqual(server.systemsDict.snes.config.files[0], "/srv/player home/.config/snes9x/snes9x.conf");
-    assert.strictEqual(server.systemsDict.ps2.command, "/srv/player home/pcsx2/bin/PCSX2");
+    assert.strictEqual(server.systemsDict.ps2.command, "/srv/player home/emulator previews/PCSX2");
     assert.strictEqual(server.systemsDict.snes.games.Example.rom, "replacement.sfc");
     assert.deepStrictEqual(Object.keys(server.systemsDict), ["snes", "ps2"]);
     assert.strictEqual(server.sambaCatalogHash, "server-revision");
@@ -100,4 +104,52 @@ async function checkSaveLinks() {
     }
 }
 
-Promise.all([run(), checkSaveLinks()]).catch(err => { console.error(err); process.exitCode = 1; });
+async function checkLocalCatalog() {
+    const root = await fsExtra.mkdtemp(path.join(os.tmpdir(), "guystation-catalog-"));
+    const directory = (system, game, parents) => path.join(root, ...parents, game);
+    const deleted = [], warnings = [];
+    const catalog = vm.createContext({
+        fsExtra, readMetadataFile, generateGameDir: directory, sambaOn: false, MEDIA: "media", METADATA_FILENAME: "metadata.json",
+        generateGameMetaDataLocation: (...args) => path.join(directory(...args), "metadata.json"),
+        console: {warn: (...args) => warnings.push(args)}, fetchGameData() {},
+        generateSaves: async () => ({savesDict: {}}), deleteGame: async (system, game) => deleted.push(game)
+    });
+    for( const name of ["generateGames", "getTotalPlaytime", "launchGame"] ) {
+        vm.runInContext(source.match(new RegExp("^ *(?:async )?function " + name + "\\([^]*?^\\}", "m"))[0], catalog);
+    }
+    try {
+        const meta = (...names) => path.join(root, ...names, "metadata.json");
+        await fsExtra.outputFile(meta("Broken"), "{");
+        await fsExtra.outputFile(meta("Wrong format"), "null");
+        await fsExtra.outputFile(path.join(root, "Folder", "notes.txt"), "notes");
+        await fsExtra.outputJson(meta("Folder", "Good"), {rom: "good.mp3", sessions: [null, ["100", "120"]]});
+        for( const playlist of ["Mixed", "Unavailable", "Empty"] ) await fsExtra.outputJson(meta(playlist), {isPlaylist: true});
+        await fsExtra.symlink("../Folder/Good", path.join(root, "Mixed", "1"));
+        await fsExtra.symlink("../Broken", path.join(root, "Mixed", "2"));
+        await fsExtra.symlink("../Missing", path.join(root, "Unavailable", "1"));
+        const scan = () => catalog.generateGames("media", ["Broken", "Wrong format", "Folder", "Mixed", "Unavailable", "Empty"], [], false, true);
+        const games = await scan();
+        assert.deepStrictEqual(Object.keys(games), ["Folder", "Mixed"]);
+        assert.deepStrictEqual(Object.keys(games.Folder.games), ["Good"]);
+        assert.strictEqual(games.Folder.playtimeInfo.totalPlaytime, 20);
+        assert.deepStrictEqual(Object.keys(games.Mixed.games), ["1"]);
+        assert.deepStrictEqual(deleted, ["Empty"]);
+        assert.ok(warnings.some(args => args.includes(path.join(root, "Broken"))));
+        assert.strictEqual(await fsExtra.readFile(meta("Broken"), "utf8"), "{");
+        // The saved index can point past the last surviving track.
+        const launchPlaylist = catalog.launchGame;
+        Object.assign(catalog, {
+            isInvalidGame: () => false, getGameDictEntry: () => games.Mixed, isBeingPlayed: () => false,
+            isBrowserOrClone: () => false, menuPage: {isClosed: () => false}, SYSTEM_PS1: "ps1",
+            STATUS_DOWNLOADING: "downloading", STATUS_ROM_FAILED: "failed", launchGame: (system, track) => track
+        });
+        games.Mixed.track = 1;
+        assert.strictEqual(await launchPlaylist("media", "Mixed"), "1");
+        await fsExtra.outputJson(meta("Missing"), {rom: "back.mp3"});
+        assert.strictEqual((await scan()).Unavailable.games["1"].rom, "back.mp3");
+    } finally {
+        await fsExtra.remove(root);
+    }
+}
+
+Promise.all([run(), checkSaveLinks(), checkLocalCatalog()]).catch(err => { console.error(err); process.exitCode = 1; });

@@ -1,5 +1,5 @@
 {
-  "command": "desmume",
+  "command": "/home/james/src/guystation-emulator-preview/builds/desmume/desmume",
   "saveDirFlag": "--save-dir",
   "screenshotsDirFlag": "--screenshot-dir",
   "saveDirArgType": " ",

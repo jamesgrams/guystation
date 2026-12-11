@@ -475,7 +475,6 @@ var motionDetectGameLaunched = false;
 var motionDetectGameStillCounter = 0;
 var screencastAutostarted = false;
 var pendingScreencastOpen = null;
-var watchTimeInterval = null;
 
 // at the root level keyed by controller number, then 
 // keys are server values, values are client values
@@ -1133,6 +1132,11 @@ function closeMenu() {
  */
 function enableControls() {
     document.onkeydown = function(event) {
+        if( event.key === "Escape" && document.querySelector(".modal.media-expanded #remote-media-form") ) {
+            fullscreenRemoteMedia();
+            event.preventDefault();
+            return;
+        }
         if( !disableMenuControls ) {
             if( event.keyCode >= 37 && event.keyCode <= 40 &&
                 !shouldRepeatMenuMove(keyboardMenuRepeat, event.keyCode, performance.now()) ) return;
@@ -2831,27 +2835,23 @@ function wrapVideoControls(video, title, subtitle, next, previous) {
     fullscreenElement.classList.add("fas", "fa-expand");
     fullscreenElement.addEventListener("click", function() {
         if(noClick) return;
-        if( document.fullscreenElement ) {
-            document.exitFullscreen();
-        }
-        else {
-            tryNativeFullscreen( videoContainer );
-        }
+        fullscreenRemoteMedia();
     });
     function fullscreenChange() {
-        if( !document.body.contains(videoContainer) ) {
-            document.removeEventListener("fullscreenchange", fullscreenChange);
-        }
-        if (document.fullscreenElement) {
-            fullscreenElement.classList.remove("fa-expand");
-            fullscreenElement.classList.add("fa-compress");
-        }
-        else {
-            fullscreenElement.classList.remove("fa-compress");
-            fullscreenElement.classList.add("fa-expand");
-        }
+        var form = videoContainer.closest("#remote-media-form");
+        var full = form && mediaIsFullscreen(form);
+        fullscreenElement.classList.toggle("fa-expand", !full);
+        fullscreenElement.classList.toggle("fa-compress", !!full);
     }
-    document.addEventListener("fullscreenchange", fullscreenChange);
+    videoContainer.addEventListener("fullscreenchange", fullscreenChange);
+    videoContainer.addEventListener("webkitfullscreenchange", fullscreenChange);
+    video.addEventListener("webkitbeginfullscreen", fullscreenChange);
+    video.addEventListener("webkitendfullscreen", fullscreenChange);
+    videoContainer.setWindowFullscreen = function(enabled) {
+        var modal = videoContainer.closest(".modal");
+        if( modal ) modal.classList.toggle("media-expanded", enabled);
+        fullscreenChange();
+    };
     bottomLayer.appendChild(fullscreenElement);
 
     // menu
@@ -2966,7 +2966,7 @@ function wrapVideoControls(video, title, subtitle, next, previous) {
     lock.classList.add("lock");
     lock.innerHTML = "<i class='fas fa-lock'></i> Lock";
     lock.onclick = function() {
-        if( !document.fullscreenElement ) fullscreenElement.click();
+        requestMediaFullscreen(videoContainer);
         var blocker = document.createElement("div");
         blocker.classList.add("video-blocker");
         blocker.addEventListener("click", tapHandler);
@@ -2991,7 +2991,6 @@ function wrapVideoControls(video, title, subtitle, next, previous) {
     // next and prvious
     // autopip
     // save settings for next video like loop
-    // auto fullscreen
 
     // hide menu
     function hideVideoMenu(e) {
@@ -3107,46 +3106,35 @@ function wrapVideoControls(video, title, subtitle, next, previous) {
  * @param {boolean} [serverLaunched] - True if the modal was launched by the server (will call quitGame when modal closed).
  */
 function displayRemoteMedia(system, game, parents, serverLaunched) {
-    var form = document.createElement("div");
-    form.setAttribute("id", "remote-media-form");
+    if( makingRequest && !serverLaunched ) return;
     var selected = getSelectedValues();
     if( system ) selected.system = system;
     if( game ) selected.game = game;
     if( parents ) selected.parents = parents;
 
-    var isPlaylistMedia = JSON.stringify(getGamesInFolder(selected.parents, selected.system, false)) != JSON.stringify(getGamesInFolder(selected.parents, selected.system, true));
-    var parentGameDictEntryGames = removeNotDownloaded(removePlaylists(filterGameTypes(getGamesInFolder(selected.parents, selected.system, true), false)));
-    var parentGameDictEntryGamesKeys = Object.keys(parentGameDictEntryGames);
-    var elementIndex = parentGameDictEntryGamesKeys.indexOf( selected.game );
+    var openVideo = serverLaunched && document.querySelector(".modal #remote-media-form[data-is-server-launched] video");
+    if( openVideo && openVideo.dataset.system === selected.system && openVideo.dataset.parents === parentsArrayToString(selected.parents) ) {
+        openVideo.closest("#remote-media-form").playTrack(selected.game);
+        return;
+    }
 
-    var playlistEntry = null;
-    var playlistParents = null;
-    if( isPlaylistMedia ) {
-        var playlistParents = JSON.parse(JSON.stringify(selected.parents));
+    function getTracks() {
+        return removeNotDownloaded(removePlaylists(filterGameTypes(getGamesInFolder(selected.parents, selected.system, true), false)));
+    }
+    var entries = getTracks();
+    var tracks = Object.keys(entries);
+    var isPlaylistMedia = !getGamesInFolder(selected.parents, selected.system, false);
+    if( isPlaylistMedia && !isServer ) {
+        var playlistParents = selected.parents.slice();
         var playlist = playlistParents.pop();
-        playlistEntry = getGamesInFolder(playlistParents, selected.system, false)[playlist];
-        if( playlistEntry ) {
-            if( playlistEntry.track && elementIndex !== playlistEntry.track ) {
-                var newGame = parentGameDictEntryGamesKeys[playlistEntry.track];
-                if( newGame ) {
-                    // Otherwise this is plain old remote media, so we just want to open a new modal with the new system
-                    if( !isServer ) { // Server code taken care of server side
-                        closeModalCallback = null;
-                        displayRemoteMedia( system, newGame, parents );
-                        return;
-                    }
-                }
-            }
-        }
+        var playlistEntry = getGamesInFolder(playlistParents, selected.system, false)[playlist];
+        if( playlistEntry && tracks[playlistEntry.track] ) selected.game = tracks[playlistEntry.track];
     }
+    if( !entries[selected.game] ) return;
 
-    var title = selected.game;
-    if( isPlaylistMedia ) {
-        title = title.split(SERVER_PLAYLIST_SEPERATOR);
-        title = title[title.length-1];
-    }
-
-    var path = ["systems", encodeURIComponent(selected.system), "games"].concat(selected.parents).concat([encodeURIComponent(selected.game), encodeURIComponent(getGamesInFolder(selected.parents, selected.system, true)[selected.game].rom)]).join("/");
+    var form = document.createElement("div");
+    form.id = "remote-media-form";
+    var title = isPlaylistMedia ? selected.game.split(SERVER_PLAYLIST_SEPERATOR).pop() : selected.game;
     form.appendChild( createFormTitle(title) );
     var videoElement = document.createElement("video");
     videoElement.setAttribute("controls", "true");
@@ -3157,11 +3145,7 @@ function displayRemoteMedia(system, game, parents, serverLaunched) {
             playNextMedia(1);
         });
     }
-    var sourceElement = document.createElement("source");
-    sourceElement.setAttribute("src", path);
-    videoElement.appendChild(sourceElement);
     videoElement.setAttribute( "data-system", selected.system );
-    videoElement.setAttribute( "data-game", encodeURIComponent(selected.game) );
     videoElement.setAttribute( "data-parents", parentsArrayToString( selected.parents ) );
 
     var wrappedVideo = wrapVideoControls(videoElement, title, selected.parents ? selected.parents.join(" > ") : "", function() { playNextMedia(1); }, previousMedia );
@@ -3183,36 +3167,49 @@ function displayRemoteMedia(system, game, parents, serverLaunched) {
         form.setAttribute("data-is-server-launched", "true");
     }
 
-    form.appendChild(createPositionIndicator( elementIndex+1, parentGameDictEntryGamesKeys.length ));
+    form.appendChild(createPositionIndicator(tracks.indexOf(selected.game) + 1, tracks.length));
 
-    var gameEntry = parentGameDictEntryGames[selected.game];
-
-    clearInterval(watchTimeInterval);
-    watchTimeInterval = null;
-    var recordTimestamps = function() {
-        if( gameEntry && gameEntry.seconds && parseInt(gameEntry.seconds) ) {
-            if( videoElement.duration && (videoElement.duration - parseInt(gameEntry.seconds) > SECONDS_ENDED) ) videoElement.currentTime = gameEntry.seconds;
-        }
-        if( videoElement.duration ) {
-            watchTimeInterval = setInterval( function() {
-                if( videoElement.duration > MIN_VIDEO_DURATION_FOR_TIMESTAMP ) {
-                    var seconds = videoElement.currentTime;
-                    makeRequest("POST", "/media/timestamp", { system: selected.system, game: selected.game, parents: JSON.stringify(selected.parents), seconds: seconds }, function() {
-                        gameEntry.seconds = seconds;
-                    });
-                }
-            }, WATCH_TIME_INTERVAL );
-        }
+    var watchTimer;
+    form.stopTracking = function() {
+        clearInterval(watchTimer);
+        videoElement.onloadeddata = null;
     };
-    videoElement.addEventListener("loadeddata", recordTimestamps);
+    form.playTrack = function(track, entries) {
+        // Keep the video and its controls attached across tracks, including in fullscreen and PiP.
+        entries = entries || getTracks();
+        var entry = entries[track];
+        if( !entry ) return;
+        form.stopTracking();
+        var name = isPlaylistMedia ? track.split(SERVER_PLAYLIST_SEPERATOR).pop() : track;
+        form.querySelector("h2").innerText = name;
+        wrappedVideo.querySelector(".video-title").innerText = name;
+        var tracks = Object.keys(entries);
+        form.querySelector(".current-position").innerText = tracks.indexOf(track) + 1;
+        form.querySelector(".max-position").innerText = tracks.length;
+        videoElement.setAttribute("data-game", encodeURIComponent(track));
+        videoElement.onloadeddata = function() {
+            if( entry.seconds && videoElement.duration - Number(entry.seconds) > SECONDS_ENDED ) videoElement.currentTime = Number(entry.seconds);
+            if( videoElement.duration > MIN_VIDEO_DURATION_FOR_TIMESTAMP ) {
+                clearInterval(watchTimer);
+                watchTimer = setInterval(function() {
+                    var seconds = videoElement.currentTime;
+                    makeRequest("POST", "/media/timestamp", {system: selected.system, game: track, parents: JSON.stringify(selected.parents), seconds: seconds}, function() {
+                        entry.seconds = seconds;
+                    });
+                }, WATCH_TIME_INTERVAL);
+            }
+        };
+        videoElement.src = ["systems", selected.system, "games"].concat(selected.parents, track, entry.rom).map(encodeURIComponent).join("/");
+    };
+    form.playTrack(selected.game, entries);
  
     launchModal( form, function() { 
-        videoElement.removeEventListener("loadedData", recordTimestamps);
-        clearInterval(watchTimeInterval);
+        form.stopTracking();
         if(serverLaunched) { 
             quitGame(); 
         } 
     }, serverLaunched ? true : false );
+    if( form.closest(".modal") && mediaStartsFullscreen() ) requestMediaFullscreen(wrappedVideo);
 }
 
 /**
@@ -3246,9 +3243,9 @@ function playNextMedia(offset) {
         var elementIndex = parentGameDictEntryGamesKeys.indexOf( game );
         var newIndex = getIndex( elementIndex, parentGameDictEntryGamesKeys, offset );
         var newGame = parentGameDictEntryGamesKeys[newIndex];
-        var isServerLaunched = document.querySelector(".modal #remote-media-form").hasAttribute("data-is-server-launched");
+        var form = video.closest("#remote-media-form");
         
-        var isPlaylistMedia = JSON.stringify(getGamesInFolder(parents, system, false)) != JSON.stringify(getGamesInFolder(parents, system, true));
+        var isPlaylistMedia = !getGamesInFolder(parents, system, false);
         if( isPlaylistMedia ) {
             var playlistParents = JSON.parse(JSON.stringify(parents));
             var playlist = playlistParents.pop();
@@ -3258,30 +3255,11 @@ function playNextMedia(offset) {
                 makeRequest("POST", "/media/track", { system: system, game: playlist, parents: JSON.stringify(playlistParents), track: newIndex });
             }
         }
-        
-
-        var isFullscreen = document.fullscreenElement;
-        var isPip = document.pictureInPictureElement;
-        if( isPip ) {
-            document.exitPictureInPicture();
-        }
-        // If this is a server game using remote media, we want to launch a new game in the same fashion
-        // the server will call diplayRemoteMedia after the server does what it needs too
-        if( isServerLaunched ) {
+        if( form.hasAttribute("data-is-server-launched") && newGame !== game ) {
             launchGame( system, newGame, parents );
+        } else {
+            form.playTrack(newGame);
         }
-        // Otherwise this is plain old remote media, so we just want to open a new modal with the new system
-        else {
-            closeModalCallback = null;
-            displayRemoteMedia( system, newGame, parents );
-        }
-        setTimeout( function() {
-            if( isFullscreen ) {
-                var videoContainer = document.querySelector(".video-container");
-                tryNativeFullscreen( videoContainer );
-            }
-            if( isPip ) document.querySelector("video").requestPictureInPicture();
-        }, 1500 );
     }
 }
 
@@ -3289,8 +3267,9 @@ function playNextMedia(offset) {
  * Minimize the remote media (for server calls only).
  */
 function minimizeRemoteMedia() {
-    var remoteMedia = document.querySelector("#remote-media-form");
+    var remoteMedia = document.querySelector(".modal #remote-media-form");
     if( remoteMedia && !document.querySelector("#remote-media-placeholder") ) {
+        remoteMedia.resumeFullscreen = mediaIsFullscreen(remoteMedia);
         var remoteMediaPlaceholder = document.createElement("div");
         remoteMediaPlaceholder.setAttribute("id", "remote-media-placeholder");
         remoteMediaPlaceholder.appendChild(remoteMedia);
@@ -3309,8 +3288,9 @@ function maximizeRemoteMedia() {
     var remoteMediaPlaceholder = document.querySelector("#remote-media-placeholder");
     if( remoteMediaPlaceholder ) {
         var remoteMedia = remoteMediaPlaceholder.querySelector("#remote-media-form");
-        launchModal( remoteMedia, function() { if( document.querySelector("#remote-media-form").hasAttribute("data-is-server-launched") ) { quitGame(); } }, true );
+        launchModal( remoteMedia, function() { remoteMedia.stopTracking(); if( remoteMedia.hasAttribute("data-is-server-launched") ) quitGame(); }, true );
         remoteMediaPlaceholder.parentElement.removeChild(remoteMediaPlaceholder);
+        if( remoteMedia.resumeFullscreen && !document.pictureInPictureElement ) requestMediaFullscreen(remoteMedia.querySelector(".video-container"));
     }
 }
 
@@ -3321,6 +3301,8 @@ function removeRemoteMediaPlaceholder() {
     var remoteMediaPlaceholder = document.querySelectorAll("#remote-media-placeholder"); // just in case remove all
     if( remoteMediaPlaceholder.length ) {
         remoteMediaPlaceholder.forEach(function(placeholder) {
+            var form = placeholder.querySelector("#remote-media-form");
+            if( form ) form.stopTracking();
             placeholder.parentElement.removeChild(placeholder);
         } );
     }
@@ -4575,16 +4557,44 @@ function fitscreenVideo() {
     button.setAttribute("aria-label", button.title);
 }
 
-/**
- * Fullscreen remote media.
- */
+function mediaStartsFullscreen() {
+    if( isServer ) return true;
+    var mobile = isKaiOs() || (navigator.userAgentData && navigator.userAgentData.mobile) ||
+        /Android|Mobi|iP(ad|hone|od)/i.test(navigator.userAgent) ||
+        (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    return !mobile;
+}
+
+function mediaIsFullscreen(form) {
+    var full = document.fullscreenElement || document.webkitFullscreenElement;
+    var video = form.querySelector("video");
+    return !!((full && form.contains(full)) || (video && video.webkitDisplayingFullscreen) || form.closest(".modal.media-expanded"));
+}
+
+async function requestMediaFullscreen(container) {
+    if( !container || !container.closest(".modal") || document.pictureInPictureElement ) return;
+    var form = container.closest("#remote-media-form");
+    if( !form || mediaIsFullscreen(form) ) return;
+    try {
+        if( container.requestFullscreen || container.webkitRequestFullscreen || !mediaStartsFullscreen() ) {
+            await tryNativeFullscreen(container);
+            return;
+        }
+    } catch(err) { /* Controller launches may lack browser user activation. */ }
+    if( mediaStartsFullscreen() && container.closest(".modal") && !document.pictureInPictureElement ) {
+        container.setWindowFullscreen(true);
+    }
+}
+
 function fullscreenRemoteMedia() {
-    if(document.fullscreenElement && document.fullscreenElement == document.querySelector(".modal #remote-media-form video")) {
-        document.exitFullscreen();
-    }
-    else {
-        fullscreenVideo( document.querySelector(".modal #remote-media-form video") );
-    }
+    var form = document.querySelector(".modal #remote-media-form");
+    if( !form ) return;
+    var container = form.querySelector(".video-container");
+    if( form.closest(".modal.media-expanded") ) container.setWindowFullscreen(false);
+    else if( !mediaIsFullscreen(form) ) requestMediaFullscreen(container);
+    else if( document.fullscreenElement ) document.exitFullscreen();
+    else if( document.webkitFullscreenElement ) document.webkitExitFullscreen();
+    else if( form.querySelector("video").webkitExitFullscreen ) form.querySelector("video").webkitExitFullscreen();
 }
 
 /**
@@ -5079,6 +5089,7 @@ function bindScreencastPointer(video) {
     var heldButtons = new Set();
     var lastPosition;
     var touchId = null;
+    var wheelRemainderX = 0, wheelRemainderY = 0;
     var buttonNames = ["left", "middle", "right"];
 
     function position(point, clamp) {
@@ -5128,6 +5139,39 @@ function bindScreencastPointer(video) {
         if( socket.connected ) socket.emit("/screencast/pointer", Object.assign({ button: button, down: down }, point));
     }
 
+    // Use 100 CSS pixels or three text lines per host wheel notch.
+    function wheelPixels(delta, mode, pageSize, wheelDelta) {
+        if( mode === 1 ) return delta * 100 / 3;
+        if( mode === 2 ) return delta * Math.max(100, pageSize);
+        // Chrome can report a full legacy tick even for a tiny trackpad movement.
+        // Use the native notch count only when the pixel distance agrees.
+        var notches = Math.abs(wheelDelta / 120);
+        if( notches && Math.round(Math.abs(delta) / 100) === notches ) return Math.sign(delta) * notches * 100;
+        return delta;
+    }
+
+    function wheel(event) {
+        if( !socket.connected || document.querySelector(".black-background #edit-button .fa-check") ) return;
+        var point = position(event);
+        if( !point ) return;
+        event.preventDefault();
+        event.stopPropagation();
+        var mode = event.deltaMode;
+        wheelRemainderX += wheelPixels(event.deltaX, mode, video.clientWidth, event.wheelDeltaX);
+        wheelRemainderY += wheelPixels(event.deltaY, mode, video.clientHeight, event.wheelDeltaY);
+        var stepsX = Math.trunc(wheelRemainderX / 100), stepsY = Math.trunc(wheelRemainderY / 100);
+        if( !stepsX && !stepsY ) return;
+        wheelRemainderX -= stepsX * 100;
+        wheelRemainderY -= stepsY * 100;
+        pendingMove = null;
+        lastPosition = point;
+        socket.emit("/screencast/pointer", Object.assign({
+            wheelX: Math.max(-8, Math.min(8, stepsX)),
+            wheelY: Math.max(-8, Math.min(8, stepsY))
+        }, point));
+    }
+
+    video.addEventListener("wheel", wheel, { passive: false });
     video.onmousemove = move;
     video.onmousedown = function(event) {
         if( document.querySelector(".black-background #edit-button .fa-check") ) return;
@@ -5145,6 +5189,7 @@ function bindScreencastPointer(video) {
     function releaseButtons() {
         heldButtons.forEach(function(button) { buttonEvent(lastPosition, button, false); });
         pendingMove = null;
+        wheelRemainderX = wheelRemainderY = 0;
         video.style.cursor = "";
         touchId = null;
     }
@@ -5180,6 +5225,7 @@ function bindScreencastPointer(video) {
         cancelAnimationFrame(frame);
         window.removeEventListener("mouseup", mouseUp, true);
         window.removeEventListener("blur", releaseButtons);
+        video.removeEventListener("wheel", wheel);
         video.onmousemove = video.onmousedown = null;
         video.ontouchstart = video.ontouchmove = video.ontouchend = video.ontouchcancel = null;
     };
@@ -5268,6 +5314,17 @@ function displayPowerOptions() {
     var form = document.createElement("div");
     form.appendChild( createFormTitle("Power Options") );
     form.setAttribute("id", "power-options-form");
+    if( typeof window.guystationSetMenuFullscreen === "function" ) {
+        var fullscreenButton = createButton('<span class="enter-fullscreen">Enter fullscreen</span><span class="exit-fullscreen">Exit fullscreen</span>', async function() {
+            try {
+                await window.guystationSetMenuFullscreen(!window.matchMedia("(display-mode: fullscreen)").matches);
+                if( form.closest(".modal") ) closeModal();
+            }
+            catch(err) { alertError("Could not change the menu window’s fullscreen mode"); }
+        });
+        fullscreenButton.id = "menu-fullscreen";
+        form.appendChild(fullscreenButton);
+    }
     var updateButton = createButton("Update GuyStation", function(event) {
         if( (!event.detail || event.detail == 1) && !makingRequest && !this.classList.contains("inactive") ) {
             displayConfirm( "Are you sure you want to update GuyStation?", function() { 
@@ -5345,8 +5402,6 @@ function displayPowerOptions() {
         form.appendChild(label);
         var dedicated = createInput(json.dedicatedMenuWindow === true, "dedicated-menu-window", "Dedicated menu window", "checkbox");
         form.appendChild(dedicated);
-        var lowLatency = createInput(json.lowLatencyScreencast !== false, "low-latency-screencast", "Low-latency streaming", "checkbox");
-        form.appendChild(lowLatency);
 
         // Create the motion detect game section
         var motionDetectGameLabel = createInput( json.motionDetectGame ? true: false, "motion-detect-game-checkbox", "Motion Detect Game: ", "checkbox");
@@ -5382,7 +5437,6 @@ function displayPowerOptions() {
                 settings: {
                     windowed: input.checked,
                     dedicatedMenuWindow: dedicated.querySelector("input").checked,
-                    lowLatencyScreencast: lowLatency.querySelector("input").checked,
                     motionDetectGame: motionDetectGame
                 }
             }, function() {
@@ -7625,7 +7679,7 @@ function speechInput() {
                 for( var i=0; i<gameEntries.length; i++ ) {
                     if( termsMatch(game, gameEntries[i].game) ) {
                         launchGame( system, gameEntries[i].game, gameEntries[i].parents, function() {
-                            if( doFullscreen ) fullscreenRemoteMedia();
+                            if( doFullscreen ) requestMediaFullscreen(document.querySelector(".modal #remote-media-form .video-container"));
                         } );
                         return true;
                     }

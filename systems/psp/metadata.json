@@ -1,12 +1,12 @@
 {
-  "command": "/home/james/ppsspp/build/PPSSPPQt",
+  "command": "/home/james/src/guystation-emulator-preview/builds/ppsspp/PPSSPPSDL",
   "screenshotsDirFlag": "--screenshotdir",
   "screenshotsDirArgType": "=",
   "extraFlags": ["--fullscreen"],
   "activateCommand": "wmctrl -a 'PPSSPP'",
   "nandPathCommand": "echo \"$(eval echo '~')/.config/ppsspp/PSP/SAVEDATA\"",
   "allGamesShareNand": true,
-  "controllerDbLocation": "/home/james/ppsspp/assets/gamecontrollerdb.txt",
+  "controllerDbLocation": "/home/james/src/guystation-emulator-preview/builds/ppsspp/bin/assets/gamecontrollerdb.txt",
   "config": {
     "files": ["/home/james/.config/ppsspp/PSP/SYSTEM/controls.ini"],
     "controls": {
