@@ -82,6 +82,74 @@ async function checkRepeatedOpen() {
     assert.strictEqual(client.socket.listenerCount("disconnect"), 0);
 }
 
+function loadMotionMenu(search, readSelection) {
+    const client = makeClient("desktop", () => 0);
+    const cameras = [], videos = [];
+    let catalogReady;
+    client.window.location = {search};
+    client.URLSearchParams = URLSearchParams;
+    if( readSelection ) client.window.guystationGetMotionDetectGame = readSelection;
+    client.document.body = {appendChild(video) { videos.push(video); }};
+    client.document.querySelector = selector => selector === ".md-video" ? videos.find(v => v.isConnected) : {};
+    client.document.createElement = tag => tag === "canvas" ? {getContext: () => ({})} : {
+        classList: {add() {}}, isConnected: true, remove() { this.isConnected = false; }
+    };
+    client.navigator.mediaDevices = {getUserMedia: () => new Promise((resolve, reject) => cameras.push({resolve, reject}))};
+    for( const name of ["startRequest", "endRequest", "draw", "enableControls", "resetBubbleScreenshots",
+        "startTime", "setTimeout", "setInterval", "clearInterval", "addDog", "enableSearch", "enableSort"] ) {
+        client[name] = () => {};
+    }
+    client.io = {connect: () => client.socket};
+    client.makeRequest = (method, route, data, ok) => {
+        if( route === "/data" ) catalogReady = () => ok('{"systems":{}}');
+    };
+    client.load();
+    return {client, cameras, videos, catalogReady};
+}
+
+async function checkMotionRestore() {
+    const game = {system: "wii", game: "Sports", parents: []};
+    let reads = 0;
+    const read = async () => { reads++; return game; };
+    for( const search of ["?is_server", "?is_server&app_window=1"] ) {
+        // Each new menu document restores once, after its catalog succeeds.
+        const before = reads;
+        const menu = loadMotionMenu(search, read);
+        assert.strictEqual(reads, before);
+        menu.catalogReady();
+        await new Promise(setImmediate);
+        menu.catalogReady();
+        await new Promise(setImmediate);
+        assert.strictEqual(reads, before + 1);
+        assert.strictEqual(menu.cameras.length, 1);
+    }
+    for( const [search, binding] of [["", read], ["?is_server", undefined]] ) {
+        const remote = loadMotionMenu(search, binding);
+        remote.catalogReady();
+        await new Promise(setImmediate);
+        assert.strictEqual(remote.cameras.length, 0);
+    }
+
+    let restore;
+    const menu = loadMotionMenu("?is_server", () => new Promise(resolve => { restore = resolve; }));
+    menu.catalogReady();
+    menu.client.setMenuMotionDetectGame(null);
+    restore(game);
+    await new Promise(setImmediate);
+    assert.strictEqual(menu.cameras.length, 0);
+
+    menu.client.setMenuMotionDetectGame(game);
+    menu.client.setMenuMotionDetectGame(null);
+    let stopped = 0;
+    menu.cameras[0].resolve({getTracks: () => [{stop() { stopped++; }}]});
+    await new Promise(setImmediate);
+    assert.strictEqual(stopped, 1);
+    menu.client.setMenuMotionDetectGame(game);
+    menu.cameras[1].reject(new Error("Camera denied"));
+    await new Promise(setImmediate);
+    assert.ok(menu.videos.every(video => !video.isConnected));
+}
+
 async function checkInterruptedOpen(interruptBeforeConnect) {
     const client = makeClient("desktop", () => 0);
     const node = { appendChild() {}, setAttribute() {}, cloneNode() { return this; },
@@ -118,6 +186,7 @@ async function checkInterruptedOpen(interruptBeforeConnect) {
 }
 
 (async () => {
+    await checkMotionRestore();
     await checkRepeatedOpen();
     await checkInterruptedOpen(true);
     await checkInterruptedOpen(false);

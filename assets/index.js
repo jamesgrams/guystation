@@ -471,6 +471,7 @@ var lastGamepadAxisRefresh = 0;
 var didRestart = false;
 var didGetStream = false;
 var captureInterval = null;
+var motionSettingApplied = false;
 var motionDetectGameLaunched = false;
 var motionDetectGameStillCounter = 0;
 var screencastAutostarted = false;
@@ -926,6 +927,11 @@ function load() {
         draw(startSystem);
         enableControls();
         endRequest();
+        if( isServer && !motionSettingApplied && typeof window.guystationGetMotionDetectGame === "function" ) {
+            window.guystationGetMotionDetectGame().then(function(selection) {
+                if( !motionSettingApplied ) setMenuMotionDetectGame(selection);
+            }).catch(err => console.error("Could not restore motion detection", err));
+        }
         resetBubbleScreenshots();
         startTime();
         gamepadPollTimeout = setTimeout(manageGamepadInput, GAMEPAD_INTERVAL);
@@ -7727,12 +7733,15 @@ function speechInput() {
     speechRecognition.start();
 }
 
-/**
- * Detect Motion
- * @param {Function} callback - The callback if motion is detected. 
- */
-function detectMotion(callback) {
+function setMenuMotionDetectGame(selection) {
+    motionSettingApplied = true;
     clearInterval( captureInterval );
+    var previous = document.querySelector(".md-video");
+    if( previous ) {
+        if( previous.srcObject ) previous.srcObject.getTracks().forEach(track => track.stop());
+        previous.remove();
+    }
+    if( !selection || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia ) return;
     var video = document.createElement("video");
     video.classList.add("md-video");
     video.autoplay = true;
@@ -7742,6 +7751,10 @@ function detectMotion(callback) {
         width: VIDEO_DETECTION_WIDTH,
         height: VIDEO_DETECTION_HEIGHT
     }}).then( function(stream) {
+        if( !video.isConnected ) {
+            stream.getTracks().forEach(track => track.stop());
+            return;
+        }
         video.srcObject = stream;
         var canvas = document.createElement("canvas");
         canvas.width = VIDEO_DETECTION_WIDTH;
@@ -7752,6 +7765,7 @@ function detectMotion(callback) {
         // check every 500 ms
         var setOnce = false; // need to make at least once capture to diff against
         function capture() {
+            if( video.readyState < 2 ) return;
             context.globalCompositeOperation = 'difference';
             context.drawImage(video, 0, 0, VIDEO_DIFF_WIDTH, VIDEO_DIFF_HEIGHT);
             var imageScore = 0;
@@ -7769,7 +7783,10 @@ function detectMotion(callback) {
             }
             if (imageScore >= IMAGE_SCORE_THRESHOLD) {
                 if( setOnce ) {
-                    callback();
+                    if( !document.hidden && !document.querySelector(".playing") ) {
+                        motionDetectGameLaunched = true;
+                        launchGame(selection.system, selection.game, selection.parents);
+                    }
                     motionDetectGameStillCounter = 0;
                 }
             }
@@ -7783,7 +7800,13 @@ function detectMotion(callback) {
             context.drawImage(video, 0, 0, VIDEO_DIFF_WIDTH, VIDEO_DIFF_HEIGHT);
             setOnce = true;
         }
-    } );
+    }).catch(function(err) {
+        if( video.isConnected ) {
+            if( video.srcObject ) video.srcObject.getTracks().forEach(track => track.stop());
+            video.remove();
+            console.error("Could not start motion detection", err);
+        }
+    });
 }
 
 // Handles mobile input

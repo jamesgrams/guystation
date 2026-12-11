@@ -1365,21 +1365,25 @@ if(!headlessSession && process.argv.indexOf(CHROMIUM_ARG) == -1) {
 
 // START PROGRAM (Launch Browser and Listen)
 expressStatic = staticApp.listen(STATIC_PORT); // Launch the static assets first, so the browser can access them
-getIp().then( (ipAddr) => { IP = ipAddr; getData( true ).then( () => { launchBrowser().then( () => {
-    try {
-        if(process.argv.indexOf(CHROMIUM_ARG) == -1) {
-            setMuteMode(MUTE_MODES.none);
-        }
-    }
-    catch(err) {
-        console.log(err);
-    }
-    socketsServer = server.listen(SOCKETS_PORT); // This is the screencast server
-    expressDynamic = app.listen(PORT);
-    // The headless microphone carries game sound.
-    if( !headlessSession ) detectHotword();
-} ) } ) } );
 process.on(SIGTERM, stopGuystation);
+startGuystation().catch(err => {
+    console.error("GuyStation startup failed", err);
+    return stopGuystation();
+});
+
+async function startGuystation() {
+    IP = await getIp();
+    await getData(true);
+    await launchBrowser();
+    socketsServer = server.listen(SOCKETS_PORT);
+    expressDynamic = app.listen(PORT);
+    if( process.argv.indexOf(CHROMIUM_ARG) === -1 ) setMuteMode(MUTE_MODES.none).catch(console.error);
+    // The headless microphone carries game sound.
+    if( !headlessSession ) {
+        try { detectHotword(); }
+        catch(err) { console.error("Voice input unavailable", err); }
+    }
+}
 
 async function stopGuystation() {
     if( stoppingGuystation ) return;
@@ -1555,7 +1559,7 @@ async function launchBrowser() {
     if( dedicatedMenuWindow ) {
         const target = await browser.waitForTarget(t => t.type() === "page" && t.url() === menuUrl.href);
         menuPage = await target.page();
-        await menuPage.waitForFunction(() => document.readyState === "complete");
+        await menuPage.waitForFunction(url => location.href === url && document.readyState === "complete", {}, menuUrl.href);
     }
     else {
         [menuPage] = await browser.pages();
@@ -1586,9 +1590,6 @@ async function launchBrowser() {
 
     if( !dedicatedMenuWindow ) await menuPage.goto(menuUrl.href);
     ks.sendKey('tab');
-    if( settings.motionDetectGame ) {
-        await setMotionDetectLaunchGame( settings.motionDetectGame.system, settings.motionDetectGame.game, settings.motionDetectGame.parents );
-    }
 
     browser.on("targetdestroyed", async target => {
         if( stoppingGuystation || (target.type() !== "page" && target.type() !== "other") ) return;
@@ -1624,6 +1625,8 @@ async function exposeFunctions() {
     if( dedicatedMenuWindow ) {
         await menuPage.exposeFunction("guystationSetMenuFullscreen", fullscreen => applyBrowserWindowMode(menuPage, fullscreen === true));
     }
+    await menuPage.exposeFunction("guystationGetMotionDetectGame", async () =>
+        getMotionDetectGame((await readSettings()).motionDetectGame));
     await menuPage.exposeFunction("guystationSpeakTranscript", async transcript => {
         await execFile("spd-say", ["--wait", "--", transcript]);
     });
@@ -1643,27 +1646,11 @@ async function exposeFunctions() {
     } );
 }
 
-/**
- * Set a game to launch on motion detect.
- * @param {string} system - The system the game is on.
- * @param {string} game - The game to play.
- * @param {Array<string>} parents - An array of parent directories for the game.
- * @returns {Promise<boolean|string>} A promise containing error message if there is one or false.
- */
-async function setMotionDetectLaunchGame( system, game, parents ) {
-    if( !menuPage || menuPage.isClosed() ) return Promise.resolve(ERROR_MESSAGES.menuPageClosed);
-    let isInvalid = isInvalidGame( system, game, parents );
-    if( isInvalid ) return Promise.resolve(isInvalid);
-    await menuPage.evaluate( (system, game, parents) => {
-        detectMotion( () => {
-            if( !document.hidden && !document.querySelector(".playing") ) {
-                motionDetectGameLaunched = true;
-                motionDetectGameStillCounter = 0;
-                launchGame( system, game, parents );
-            }
-        } );
-    }, system, game, parents );
-    return Promise.resolve(false);
+function getMotionDetectGame(selection) {
+    if( !selection ) return null;
+    const { system, game, parents = [] } = selection;
+    if( !Array.isArray(parents) || isInvalidGame(system, game, parents) ) return null;
+    return { system, game, parents };
 }
 
 /**
@@ -1679,32 +1666,17 @@ async function disableQuitMotionDetectGameOnIdle() {
 }
 
 /**
- * Clear the motion detect game on a page.
- * @returns {Promise<boolean|string>} A promise containing error message if there is one or false.
- */
-async function clearMotionDetectLaunchGame() {
-    if( !menuPage || menuPage.isClosed() ) return Promise.resolve(ERROR_MESSAGES.menuPageClosed);
-    await menuPage.evaluate( () => {
-        clearInterval(captureInterval);
-        var mdVideo = document.querySelector(".md-video");
-        if( mdVideo ) mdVideo.parentElement.removeChild( mdVideo );
-    } );
-    return Promise.resolve(false);
-}
-
-/**
  * Write settings.
  * @param {Object} settings - The settings object to write.
  * @returns {Promise} A promise containing false.
  */
 async function writeSettings( settings ) {
     await fsExtra.writeFile( SETTINGS_PATH, JSON.stringify(settings) );
-    // Need to clear out the current motion detect game immediately
-    if( settings.motionDetectGame ) {
-        await setMotionDetectLaunchGame( settings.motionDetectGame.system, settings.motionDetectGame.game, settings.motionDetectGame.parents );
-    }
-    else {
-        await clearMotionDetectLaunchGame();
+    if( menuPage && !menuPage.isClosed() ) {
+        // A navigating menu reads the saved selection when its new document loads.
+        await menuPage.evaluate(selection => {
+            if( typeof setMenuMotionDetectGame === "function" ) setMenuMotionDetectGame(selection);
+        }, getMotionDetectGame(settings.motionDetectGame)).catch(console.error);
     }
     return Promise.resolve(false);
 }
