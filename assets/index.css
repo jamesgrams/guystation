@@ -85,6 +85,11 @@ h1 {
     z-index: 100;
 }
 
+.system[data-is-recent] img {
+    box-sizing: border-box;
+    padding: 10px;
+}
+
 .system.selected .game:not(.above) {
     cursor: pointer;
 }
@@ -1027,6 +1032,16 @@ h1 {
     font-size: 100%;
 }
 
+.tmdb-credits {
+    font-size: 50%;
+}
+
+.tmdb-credits img {
+    float: none;
+    width: 64px;
+    padding: 0;
+}
+
 .game-preview-release-date {
     font-size: 75%;
 }
@@ -1315,6 +1330,9 @@ h1 {
     }
     .system img {
         width: 125px;
+    }
+    .system[data-is-recent] img {
+        padding: 7px;
     }
     #joypad-config-form .ez-simple-view {
         font-size: 14px;

@@ -20,8 +20,9 @@ async function run() {
         setInterval(callback) { tick = callback; return 1; }, clearInterval() {},
         generateGameMetaDataLocation: location, updateMetadataFile, console
     });
-    for( const name of ["startUpdatePlaytime", "stopUpdatePlaytime", "updateGameMetaData"] ) {
-        vm.runInContext(source.match(new RegExp("^(?:async )?function " + name + "\\([^]*?^\\}", "m"))[0], server);
+    for( const name of ["startUpdatePlaytime", "stopUpdatePlaytime", "updateGameMetaData", "getTotalPlaytime",
+        "recordItemLaunch", "getGameDictEntry", "isInvalidGame"] ) {
+        vm.runInContext(source.match(new RegExp("^ *(?:async )?function " + name + "\\([^]*?^\\}", "m"))[0], server);
     }
 
     try {
@@ -45,9 +46,47 @@ async function run() {
         now = 210;
         const quit = server.stopUpdatePlaytime();
         await Promise.all([start, timer, track, home, launch, quit]);
-        assert.deepStrictEqual(await fs.readJson(first), {rom: "first.nes", sessions: [null, [2, 8], [100, 150]], track: 3});
-        assert.deepStrictEqual(await fs.readJson(second), {rom: "second.iso", sessions: [[200, 210]]});
+        assert.deepStrictEqual(await fs.readJson(first), {rom: "first.nes", sessions: [null, [2, 8], [100, 150]], track: 3, lastLaunched: 8});
+        assert.deepStrictEqual(await fs.readJson(second), {rom: "second.iso", sessions: [[200, 210]], lastLaunched: 0});
         assert.strictEqual((await fs.stat(first)).mode & 0o777, 0o640);
+
+        const routes = {};
+        let launchError = false, response, actionResult;
+        Object.assign(server, {
+            app: {post: (name, fn) => { routes[name] = fn; }}, sambaOn: false, requestLocked: false,
+            launchGame: async () => launchError, getData: async () => {},
+            writeActionResponse: (req, res, error, result) => { response = error; actionResult = result; },
+            MEDIA: "media", BROWSER: "browser", STATUS_DOWNLOADING: "downloading", STATUS_ROM_FAILED: "failed",
+            ERROR_MESSAGES: { noGame: "missing item" }, currentSystem: "nes",
+            systemsDict: {media: {games: {Album: {isPlaylist: true, games: {alias: {rom: "track.mp3"}}}}}}
+        });
+        for( const route of ["/launch", "/recent"] ) {
+            const start = source.indexOf('app.post("' + route + '"');
+            vm.runInContext(source.slice(start, source.indexOf("\n});", start) + 4), server);
+        }
+        const post = (route, system, game, parents) => routes[route]({body: {system, game, parents}}, {});
+        server.currentEmulator = {pid: 1, exitCode: 1};
+        await post("/launch", "nes", "First", ["Folder"]);
+        assert.strictEqual(actionResult.itemLaunched, false);
+        assert.strictEqual((await fs.readJson(first)).lastLaunched, 8);
+        server.currentEmulator.exitCode = null;
+        launchError = "missing ROM";
+        await post("/launch", "nes", "First", ["Folder"]);
+        assert.strictEqual((await fs.readJson(first)).lastLaunched, 8);
+        launchError = false;
+        await post("/launch", "nes", "First", ["Folder"]);
+        assert.strictEqual(actionResult.itemLaunched, true);
+        assert.strictEqual((await fs.readJson(first)).lastLaunched, now);
+
+        // A client's playlist track records the playlist itself. Unknown media is rejected.
+        const album = location("media", "Album", []);
+        await fs.outputJson(album, {isPlaylist: true});
+        await post("/recent", "media", "alias", ["Album"]);
+        assert.strictEqual(response, false);
+        assert.strictEqual((await fs.readJson(album)).lastLaunched, now);
+        await post("/recent", "media", "Missing", []);
+        assert.strictEqual(response, server.ERROR_MESSAGES.noGame);
+        assert.strictEqual(await fs.pathExists(location("media", "Missing", [])), false);
 
         // A catalog reader must always see one complete revision during writes.
         const large = "x".repeat(256 * 1024);

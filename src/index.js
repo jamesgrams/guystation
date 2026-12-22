@@ -10,6 +10,9 @@ const proc = require( 'child_process' );
 const fs = require('fs');
 const fsExtra = require('fs-extra');
 const { findLaunchRom, selectSaveLink, readMetadataFile, updateMetadataFile } = require("./lib/game-files");
+const {createMediaPreviews} = require("./lib/media-previews");
+const {eligibleMediaVideo} = require("./lib/media-video");
+const {gameSearchQuery, gameFallbackQuery, selectGameMatch, preferredGamePlatform} = require("./lib/igdb");
 const util = require('util');
 const exec = util.promisify(proc.exec);
 const execFile = util.promisify(proc.execFile);
@@ -82,6 +85,8 @@ const SEPARATOR = path.sep;
 const PLAYLIST_SEPERATOR = "2wt21ionvmae7ugc10bme9"; // make sure this is the same value as on the frontend - don't let this start with 0
 const METADATA_FILENAME = "metadata.json";
 const SYSTEMS_DIR_FULL = WORKING_DIR + SEPARATOR + SYSTEMS_DIR;
+let catalogPreviewsChanged = false;
+const mediaPreview = createMediaPreviews(path.join(SYSTEMS_DIR_FULL, "media", "previews"), () => { catalogPreviewsChanged = true; });
 const SUCCESS = "success";
 const FAILURE = "failure";
 const SPACE = " ";
@@ -171,11 +176,12 @@ const TWITCH_CATEGORIES_ENDPOINT = "https://api.twitch.tv/helix/search/categorie
 const TWITCH_GAMES_ENDPOINT = "https://api.twitch.tv/helix/games?name=";
 const TWITCH_VALIDATION_ENDPOINT = "https://id.twitch.tv/oauth2/validate";
 const TWITCH_CHANNELS_ENDPOINT = "https://api.twitch.tv/helix/channels";
-const IGBD_API_URL = "https://api.igdb.com/v4/";
-const GAMES_ENDPOINT = IGBD_API_URL + "games";
-const GAMES_FIELDS = "fields cover, name, first_release_date, summary;";
-const COVERS_ENDPOINT = IGBD_API_URL + "covers";
-const COVERS_FIELDS = "fields url, width, height;";
+const GAMES_ENDPOINT = "https://api.igdb.com/v4/games";
+const IGDB_MATCH_VERSION = 2;
+const IGDB_REQUEST_INTERVAL_MS = 270;
+const pendingGamePreviews = new Map();
+const gamePreviewRetryAfter = new Map();
+let gamePreviewQueue = Promise.resolve();
 const IGDB_HEADERS = { 
     'Content-Type': 'text/plain'
 }
@@ -184,8 +190,6 @@ const TWITCH_HEADERS = {
     'Host': 'id.twitch.tv'
 }
 const TWITCH_API_HOST = "api.twitch.tv";
-const THUMB_IMAGE_SIZE = "thumb";
-const COVER_IMAGE_SIZE = "cover_big";
 const COVER_FILENAME = "cover.jpg";
 const USER_DATA_DIR = "../chrome";
 const STATUS_FILE = USER_DATA_DIR + SEPARATOR + "Default" + SEPARATOR + "Preferences";
@@ -573,9 +577,17 @@ app.post("/launch", async function(request, response) {
             // Library edits go to the Samba server. Resolve this launch from its latest catalog.
             if( sambaOn && request.body.game ) await refreshSambaLaunchData();
             let errorMessage = await launchGame( request.body.system, request.body.game, null, request.body.parents );
+            // A native emulator can exit or fail to spawn while its window is being activated.
+            const running = currentEmulator === true || (currentEmulator && currentEmulator.pid &&
+                currentEmulator.exitCode === null && !currentEmulator.signalCode);
+            const itemLaunched = Boolean(!errorMessage && request.body.game && currentSystem === request.body.system && running);
+            if( itemLaunched ) {
+                await recordItemLaunch(request.body.system, request.body.game, request.body.parents)
+                    .catch(err => console.error("Could not save recent launch", err));
+            }
             await getData();
             requestLocked = false;
-            writeActionResponse( request, response, errorMessage );
+            writeActionResponse( request, response, errorMessage, {itemLaunched} );
         }
         catch(err) {
             console.log(err);
@@ -956,6 +968,28 @@ app.post("/screencast/mute", async function(request, response) {
     console.log("app serving /screencast/mute with body: " + JSON.stringify(request.body));
     let errorMessage = await setScreencastMute( request.body.id, request.body.mute );
     writeActionResponse( request, response, errorMessage );
+});
+
+// Local media playback and opening a saved Browser URL do not go through /launch.
+app.post("/recent", async function(request, response) {
+    const {system, game, parents} = request.body;
+    if( ![MEDIA, BROWSER].includes(system) || typeof game !== "string" || !Array.isArray(parents) ||
+        !parents.every(parent => typeof parent === "string") || isInvalidGame(system, game, parents) ) {
+        return writeActionResponse(request, response, ERROR_MESSAGES.noGame);
+    }
+    const entry = getGameDictEntry(system, game, parents);
+    if( entry.status === STATUS_DOWNLOADING || entry.status === STATUS_ROM_FAILED ||
+        (system === BROWSER ? !entry.siteUrl : !(entry.rom || entry.isPlaylist)) ) {
+        return writeActionResponse(request, response, ERROR_MESSAGES.noGame);
+    }
+    try {
+        await recordItemLaunch(system, game, parents);
+        await getData();
+        writeActionResponse(request, response, false);
+    } catch(err) {
+        console.error("Could not save recent launch", err);
+        writeActionResponse(request, response, ERROR_MESSAGES.genericError);
+    }
 });
 
 // Set the seconds played
@@ -1455,13 +1489,14 @@ function isInvalidFileName( file ) {
  * Write a standard response for when an action is taken.
  * @param {Response} response - The response object.
  * @param {string} errorMessage - The error message from running the code.
+ * @param {Object} [result] - Additional fields for a successful action.
  */
-function writeActionResponse( request, response, errorMessage ) {
+function writeActionResponse( request, response, errorMessage, result ) {
     if( errorMessage ) {
         writeResponse( request, response, FAILURE, { "message": errorMessage }, HTTP_SEMANTIC_ERROR );
     }
     else {
-        writeResponse( request, response, SUCCESS );
+        writeResponse( request, response, SUCCESS, result );
     }
 }
 
@@ -2259,7 +2294,8 @@ async function refreshSambaLaunchData() {
  * @param {boolean} [nonessential] - True if it is not essential that we update (saves processing).
  */
 async function getData( startup, noPlaying, nonessential ) {
-    if( nonessential && clientSocketIds.length && Object.keys(systemsDict) ) return systemsDict;
+    if( nonessential && clientSocketIds.length && Object.keys(systemsDict) && !catalogPreviewsChanged ) return systemsDict;
+    catalogPreviewsChanged = false;
     // Reset the data
     let newSystemsDict = {};
 
@@ -2268,6 +2304,7 @@ async function getData( startup, noPlaying, nonessential ) {
         let systemsDictNoPlaytimeInfo = JSON.parse(JSON.stringify(systemsDict));
         for( let system in systemsDictNoPlaytimeInfo ) {
             deleteKeyRecursive(systemsDictNoPlaytimeInfo[system].games, "playtimeInfo");
+            deleteKeyRecursive(systemsDictNoPlaytimeInfo[system].games, "lastLaunched");
             deleteKeyRecursive(systemsDictNoPlaytimeInfo[system].games, "seconds");
             deleteKeyRecursive(systemsDictNoPlaytimeInfo[system].games, "track");
         }
@@ -2427,6 +2464,13 @@ async function generateGames(system, games, parents=[], startup, noPlaying) {
         }
 
         if( metadataFileContents ) {
+            if( system === MEDIA && !sambaOn && Object.prototype.hasOwnProperty.call(metadataFileContents, "mediaSourceUrl") ) {
+                try {
+                    await updateGameMetaData(system, game, curParents, () => ({mediaSourceUrl: null}));
+                } catch(err) {
+                    console.warn("Could not remove old Media source from", gameDir, err.code || err.message);
+                }
+            }
             gameData.rom = metadataFileContents.rom;
             gameData.installer = metadataFileContents.installer;
             gameData.romCandidates = metadataFileContents.romCandidates;
@@ -2434,6 +2478,7 @@ async function generateGames(system, games, parents=[], startup, noPlaying) {
             // gameData.sessions = metadataFileContents.sessions;
             // sessions themselves takes up too much memory, and we only actually need the playtime info
             gameData.playtimeInfo = getTotalPlaytime(metadataFileContents);
+            if( Number.isFinite(metadataFileContents.lastLaunched) ) gameData.lastLaunched = metadataFileContents.lastLaunched;
             if( metadataFileContents.seconds ) gameData.seconds = metadataFileContents.seconds;
             if( metadataFileContents.track ) gameData.track = metadataFileContents.track;
             if( metadataFileContents.siteUrl ) {
@@ -2446,11 +2491,24 @@ async function generateGames(system, games, parents=[], startup, noPlaying) {
             if( metadataFileContents.percent ) gameData.percent = metadataFileContents.percent;
             if( !gameData.isPlaylist ) {
                 try {
-                    if( !sambaOn ) fetchGameData( system, game, curParents, metadataFileContents );
                     if( metadataFileContents.cover ) gameData.cover = metadataFileContents.cover;
                     if( metadataFileContents.releaseDate ) gameData.releaseDate = metadataFileContents.releaseDate;
                     if( metadataFileContents.name ) gameData.name = metadataFileContents.name;
                     if( metadataFileContents.summary ) gameData.summary = metadataFileContents.summary;
+                    const isMedia = system === MEDIA;
+                    if( isMedia || isBrowserOrClone(system) ) {
+                        let canPreview = !gameData.status && (isMedia ? gameData.rom : gameData.siteUrl);
+                        if( canPreview && isMedia ) {
+                            const locateFile = sambaOn ? launchRomLocation : generateRomLocation;
+                            canPreview = await eligibleMediaVideo(locateFile(system, game, gameData.rom, curParents));
+                        }
+                        if( canPreview ) {
+                            // Playlist track keys include an index and the path to the original item.
+                            const itemTitle = isMedia ? game.split(PLAYLIST_SEPERATOR).pop() : game;
+                            const preview = await mediaPreview(isMedia ? null : gameData.siteUrl, itemTitle, !sambaOn && !!process.env.GUYSTATION_TMDB_READ_TOKEN, system);
+                            if( preview ) Object.assign(gameData, preview);
+                        }
+                    } else if( !sambaOn ) fetchGameData( system, game, curParents, metadataFileContents );
                 }
                 catch(err) { /*ok*/ }
             }
@@ -2643,6 +2701,21 @@ function generateGameMetaDataLocation(system, game, parents) {
  */
 function updateGameMetaData(system, game, parents, content) {
     return updateMetadataFile(generateGameMetaDataLocation(system, game, parents), content);
+}
+
+function recordItemLaunch(system, game, parents = []) {
+    if( system === MEDIA && parents.length ) {
+        const parentGame = parents[parents.length - 1];
+        const parentFolders = parents.slice(0, -1);
+        const parent = getGameDictEntry(system, parentGame, parentFolders);
+        if( parent && parent.isPlaylist ) {
+            game = parentGame;
+            parents = parentFolders;
+        }
+    }
+    const lastLaunched = Date.now();
+    // The functional update only writes existing metadata if a launch races with removal.
+    return updateGameMetaData(system, game, parents, () => ({ lastLaunched }));
 }
 
 /**
@@ -3167,10 +3240,16 @@ function startUpdatePlaytime() {
         const end = Date.now();
         return updateGameMetaData(system, game, parents, metadata => {
             const sessions = metadata.sessions || [];
+            const update = { sessions };
+            // Preserve legacy history before playtime advances. A playlist track, internal
+            // refocus, or failed startup can create a session without a successful item launch.
+            if( !Number.isFinite(metadata.lastLaunched) ) {
+                update.lastLaunched = getTotalPlaytime(metadata).mostRecentPlaytime;
+            }
             const session = sessions.find(entry => Array.isArray(entry) && entry[0] === start);
             if( session ) session[1] = Math.max(session[1] || start, start, end);
             else sessions.push([start, Math.max(start, end)]);
-            return { sessions };
+            return update;
         }).catch(err => console.error("Could not save playtime for", system, game, err));
     };
     recordCurrentPlaytime = record;
@@ -3902,7 +3981,7 @@ async function saveUploadedRom( file, system, game, parents ) {
     let romLocation = generateRomLocation(system, game, file.originalname, parents);
     await fsExtra.rename(file.path, romLocation);
 
-    await updateGameMetaData( system, game, parents, {rom: file.originalname, status: null} ); // set status too in case it was set on a failed download
+    await updateGameMetaData( system, game, parents, {rom: file.originalname, status: null} );
     if( (system === SYSTEM_PC || system === SYSTEM_DOS) && !shouldNotExtract(file.originalname) ) { // PC games may be zipped as they require multiple files.
         // copy files
         await fsExtra.rename( romLocation, DOWNLOAD_PC_PREFIX );
@@ -4431,7 +4510,10 @@ async function updateGame( oldSystem, oldGame, oldParents=[], system, game, file
             // Note: an async error will continue unlike a sync error
             // A sync error to get the file - we'll just revert
             // An async error, we'll just have to alert the user that we failed.
-            if( typeof file == STRING_TYPE && file.match(/^\//) ) await updateGameMetaData(system ? system : oldSystem, game ? game : oldGame, parents ? parents : oldParents, {"rom": file});
+            if( typeof file == STRING_TYPE && file.match(/^\//) ) {
+                // The item moves to its new directory after the replacement succeeds.
+                await updateGameMetaData(oldSystem, oldGame, oldParents, {rom: file});
+            }
             else if( typeof file == STRING_TYPE ) errorMessage = await downloadRom( file, system ? system : oldSystem, game ? game : oldGame, parents ? parents : oldParents, runWhenDone, dirsDonePromise, oldSystem, oldGame, oldParents );
             else errorMessage = await saveUploadedRom( file, oldSystem, oldGame, oldParents );
         }
@@ -4470,10 +4552,9 @@ async function updateGame( oldSystem, oldGame, oldParents=[], system, game, file
         }
         // Otherwise, we have to update the symlinks of all the children directories
 
-        try {
+        if( !isFolder && !isPlaylist ) {
             fetchGameData( system ? system : oldSystem, game ? game : oldGame, parents ? parents : oldParents, null, true );
         }
-        catch(err) {/* ok */}
     }
 
     // Delete from playlists if transitioning from media
@@ -5065,91 +5146,92 @@ function sleep(ms) {
 }
 
 /**
- * Fetch game data from IGDB.
- * This function will update the metadata.json files for the game.
- * It will do nothing if data has already been fetched within one week.
- * @param {string} system - The system the game is on.
- * @param {string} game - The game to fetch data for.
- * @param {Array<string>} parents - The parents of the game.
- * @param {Object} currentMetadataContents - The current contents of the metadata file to avoid having to fetch it again.
- * @param {boolean} force - Fetch even if fetched in the past week.
- * @returns {Promise<(boolean|string)>} An error message if there is one, or false if not.
+ * Refresh game previews in the background. Several catalog scans may request the
+ * same game, and IGDB limits how quickly we can rematch an existing library.
  */
-async function fetchGameData( system, game, parents, currentMetadataContents, force ) {
-    // Game may not be fully downloaded yet
-    //let isInvalid = isInvalidGame( system, game, parents );
-    //if( isInvalid ) return isInvalid;
+function fetchGameData(system, game, parents, currentMetadata, force) {
+    const platforms = PLATFORM_LOOKUP[system];
+    if( sambaOn || !platforms || !IGDB_CLIENT_ID || !IGDB_CLIENT_SECRET || pcUnpacking ) return;
+    if( currentMetadata && (currentMetadata.status || (!force && gamePreviewIsFresh(currentMetadata))) ) return;
+    const filename = generateGameMetaDataLocation(system, game, parents);
+    if( pendingGamePreviews.has(filename) ) return pendingGamePreviews.get(filename);
+    if( !force && gamePreviewRetryAfter.get(filename) > Date.now() ) return;
+    gamePreviewRetryAfter.delete(filename);
 
-    if( system == MEDIA || isBrowserOrClone(system) ) {
-        return Promise.resolve(ERROR_MESSAGES.noGamesForMediaOrBrowser);
-    }
-    let headers = await getIgdbHeaders();
-    if( typeof headers === STRING_TYPE ) return Promise.resolve(headers); // An error ocurred
+    const job = gamePreviewQueue.then(async () => {
+        const metadata = await readMetadataFile(filename);
+        if( metadata.status || metadata.isPlaylist || (!force && gamePreviewIsFresh(metadata)) ) return;
+        await refreshGamePreview(system, game, parents, platforms, metadata);
+    }).catch(err => {
+        if( err.code !== "ENOENT" ) gamePreviewRetryAfter.set(filename, Date.now() + 5 * 60 * 1000);
+    }).finally(() => pendingGamePreviews.delete(filename));
+    pendingGamePreviews.set(filename, job);
+    gamePreviewQueue = job.then(() => sleep(IGDB_REQUEST_INTERVAL_MS));
+    return job;
+}
 
-    let metaDataLocation = generateGameMetaDataLocation(system, game, parents);
-    if( !currentMetadataContents ) currentMetadataContents = await readMetadataFile(metaDataLocation);
-    let currentTime = new Date().getTime();
-    
-    if( !force && currentMetadataContents.lastFetched && parseInt(currentMetadataContents.lastFetched) > currentTime - ONE_WEEK_MILLISECONDS ) {
-        return Promise.resolve(ERROR_MESSAGES.alreadyFetchedWithinWeek);
-    }
-    if( currentMetadataContents && currentMetadataContents.status === STATUS_DOWNLOADING ) {
-        return Promise.resolve(ERROR_MESSAGES.romNotYetDownloaded);
-    }
-    if( pcUnpacking ) {
-        return Promise.resolve(ERROR_MESSAGES.pcStillLoading);
-    }
+function gamePreviewIsFresh(metadata) {
+    return metadata.igdbMatchVersion === IGDB_MATCH_VERSION && metadata.lastFetched > Date.now() - ONE_WEEK_MILLISECONDS;
+}
 
-    let newContent = {
-        summary: null,
-        releaseDate: null,
-        name: null,
-        cover: null
-    };
-
-    let payload = GAMES_FIELDS + 'search "' + game + '";' + 'where platforms=(' + PLATFORM_LOOKUP[system].join() + ");";
-    
-    let gameInfo = await axios.post( GAMES_ENDPOINT, payload, { headers: headers } );
-    if( gameInfo.data.length ) {
-        gameInfo = gameInfo.data[0];
-        if( gameInfo.first_release_date ) newContent.releaseDate = gameInfo.first_release_date;
-        if( gameInfo.name ) newContent.name = gameInfo.name;
-        if( gameInfo.summary ) newContent.summary = gameInfo.summary;
-        if( gameInfo.cover ) {
-            let coverPayload = "where id=" + gameInfo.cover + ";" + COVERS_FIELDS;
-            let coverInfo = await axios.post( COVERS_ENDPOINT, coverPayload, { headers: headers } );
-            if( coverInfo.data.length ) {
-                coverInfo = coverInfo.data[0];
-                if( coverInfo.width && coverInfo.height && coverInfo.url ) {
-                    delete coverInfo.id;
-                    let url = "https:" + coverInfo.url.replace(THUMB_IMAGE_SIZE, COVER_IMAGE_SIZE);
-                    let saveLocation = generateGameDir( system, game, parents ) + SEPARATOR + COVER_FILENAME;
-                    // async is probably ok here
-                    axios( { method: "GET", url: url, responseType: "stream" } ).then(function (response) {
-                        response.data.pipe(fs.createWriteStream(saveLocation));
-                    }).catch( function(err) {
-                        // ok - too many requests
-                        console.log("could not save image for " + game);
-                    });
-                    coverInfo.url = saveLocation.replace( WORKING_DIR, '' ); //remove the working dir
-                    newContent.cover = coverInfo;
+async function refreshGamePreview(system, game, parents, platforms, metadata) {
+    const query = gameSearchQuery(game, platforms);
+    if( !query ) return;
+    const headers = await getIgdbHeaders();
+    if( typeof headers === "string" ) throw new Error("IGDB authentication unavailable");
+    async function candidatesFor(payload) {
+        const {data} = await axios.post(GAMES_ENDPOINT, payload, {headers, timeout: 10000});
+        if( !Array.isArray(data) ) throw new Error("Invalid IGDB response");
+        return data;
+    }
+    const candidates = await candidatesFor(query);
+    const preferredPlatform = preferredGamePlatform(system, metadata.rom);
+    let match = selectGameMatch(game, platforms, candidates, preferredPlatform);
+    if( !match ) {
+        const fallback = gameFallbackQuery(game, platforms);
+        if( fallback ) {
+            await sleep(IGDB_REQUEST_INTERVAL_MS);
+            const additional = await candidatesFor(fallback);
+            match = selectGameMatch(game, platforms, candidates.concat(additional), preferredPlatform);
+        }
+    }
+    let cover = null;
+    if( match && match.cover ) {
+        const {image_id, width, height} = match.cover;
+        if( typeof image_id === "string" && /^[\w-]+$/.test(image_id) &&
+            Number.isInteger(width) && width > 0 && Number.isInteger(height) && height > 0 ) {
+            const filename = path.join(generateGameDir(system, game, parents), COVER_FILENAME);
+            const url = "/" + path.relative(WORKING_DIR, filename).split(path.sep).map(encodeURIComponent).join("/") + "?image=" + image_id;
+            cover = {url, width, height};
+            if( !metadata.cover || metadata.cover.url !== url || !await fsExtra.pathExists(filename) ) {
+                const image = await axios.get("https://images.igdb.com/igdb/image/upload/t_cover_big/" + image_id + ".jpg", {
+                    responseType: "arraybuffer", timeout: 10000, maxContentLength: 4 * 1024 * 1024
+                });
+                const bytes = image.data;
+                if( !Buffer.isBuffer(bytes) || bytes[0] !== 0xff || bytes[1] !== 0xd8 ) throw new Error("Invalid IGDB artwork");
+                const temporary = filename + "." + process.pid + ".tmp";
+                try {
+                    await fsExtra.writeFile(temporary, bytes);
+                    await fsExtra.rename(temporary, filename);
+                } finally {
+                    await fsExtra.remove(temporary);
                 }
             }
-            newContent.lastFetched = currentTime; // update the time fetched
-            await updateGameMetaData( system, game, parents, newContent );
-            return Promise.resolve(false);
-        }
-        else {
-            newContent.lastFetched = currentTime; // update the time fetched
-            await updateGameMetaData( system, game, parents, newContent );
-            return Promise.resolve(false);
         }
     }
-    else {
-        newContent.lastFetched = currentTime; // update the time fetched
-        await updateGameMetaData( system, game, parents, newContent );
-        return Promise.resolve(ERROR_MESSAGES.noGameInfo);
-    }
+    await updateGameMetaData(system, game, parents, current => {
+        if( current.rom !== metadata.rom || current.status || current.isPlaylist ) return {};
+        return {
+            igdbMatchVersion: IGDB_MATCH_VERSION,
+            igdbGameId: match && match.id,
+            lastFetched: Date.now(),
+            name: match && match.name,
+            summary: (match && match.summary) || null,
+            releaseDate: (match && match.first_release_date) || null,
+            cover
+        };
+    });
+    catalogPreviewsChanged = true;
 }
 
 /**
@@ -5178,7 +5260,7 @@ async function getIgdbHeaders() {
 
     if( needsFetch ) {
         try {
-            let fetched = await axios.post( IGDB_TWITCH_OAUTH_URL );
+            let fetched = await axios.post( IGDB_TWITCH_OAUTH_URL, null, {timeout: 10000} );
             if( fetched.data ) {
                 igdbContent = fetched.data;
                 igdbContent.expires = igdbContent.expires_in + timeSeconds;

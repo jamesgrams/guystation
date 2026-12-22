@@ -4,11 +4,25 @@ const path = require("path");
 const vm = require("vm");
 const EventEmitter = require("events");
 
+function rowElement() {
+    const attrs = new Map();
+    return {
+        classList: {add() {}}, appendChild() {},
+        setAttribute(name, value) { attrs.set(name, String(value)); },
+        getAttribute(name) { return attrs.has(name) ? attrs.get(name) : null; },
+        hasAttribute(name) { return attrs.has(name); }
+    };
+}
+
 function makeClient(device, clock) {
+    const windowEvents = new EventEmitter();
     const client = vm.createContext({
-        window: { addEventListener() {}, localStorage: {}, matchMedia: () => ({ matches: false }) },
+        window: { addEventListener: windowEvents.on.bind(windowEvents), removeEventListener: windowEvents.removeListener.bind(windowEvents),
+            dispatchEvent: event => windowEvents.emit(event.type, event),
+            localStorage: {}, location: new URL("https://station.example.test:8080/menu"),
+            matchMedia: () => ({ matches: false }) },
         navigator: { userAgent: device === "kaios" ? "KAIOS" : "" },
-        document: { addEventListener() {}, querySelector() { return null; } },
+        URL, document: { addEventListener() {}, querySelector() { return null; }, createElement: rowElement },
         Element: class {}, CharacterData: class {}, DocumentType: class {},
         performance: { now: clock }
     });
@@ -19,15 +33,18 @@ function makeClient(device, clock) {
     return client;
 }
 
-async function checkGesture(responseBeforeSecondTap, succeeds, savedView, device = "desktop") {
+async function checkGesture(responseBeforeSecondTap, succeeds, savedView, device = "desktop", fromRecent = false) {
     let time = 0;
     const client = makeClient(device, () => time);
     if( savedView ) client.window.localStorage.guystationScreencastView = savedView;
-    const system = {getAttribute: () => "snes"};
+    client.systemsDict = {snes: {games: {Folder: {game: "Folder", isFolder: true, games: {One: {game: "One"}}}}}};
+    const system = {getAttribute: () => fromRecent ? "recent" : "snes"};
     function gameElement() {
+        const attributes = {"data-game": "One", "data-parents": "Folder"};
+        if( fromRecent ) attributes["data-source-system"] = "snes";
         return {
-            closest: () => system, hasAttribute: () => false,
-            getAttribute: name => name === "data-game" ? "One" : "Folder"
+            closest: () => system, hasAttribute: name => name in attributes,
+            getAttribute: name => attributes[name] || null
         };
     }
     const requests = [];
@@ -37,6 +54,9 @@ async function checkGesture(responseBeforeSecondTap, succeeds, savedView, device
     client.standardSuccess = client.standardFailure = () => { client.makingRequest = false; };
     client.makeRequest = (method, route, params, ok, fail) => {
         assert.strictEqual(route, "/launch");
+        assert.strictEqual(params.system, "snes");
+        assert.strictEqual(params.game, "One");
+        assert.deepStrictEqual(Array.from(params.parents), ["Folder"]);
         requests.push(succeeds ? ok : fail);
     };
     client.displayScreencast = (fullscreen, fit, ready) => {
@@ -57,11 +77,519 @@ async function checkGesture(responseBeforeSecondTap, succeeds, savedView, device
     if( !responseBeforeSecondTap ) requests[0]("{}");
     await second.launch;
     assert.strictEqual(opened, succeeds ? 1 : 0);
+    assert.strictEqual(client.getLocalRecentGames(client.systemsDict).length, succeeds ? 1 : 0);
 
     // A hold following the double tap must not start a second screencast.
     client.requestMenuScreencast(first);
     await first.launch;
     assert.strictEqual(opened, succeeds ? 1 : 0);
+}
+
+function checkRecentGames() {
+    const client = makeClient("desktop", () => 0);
+    const played = (game, time) => ({game, playtimeInfo: {mostRecentPlaytime: time}});
+    const games = {};
+    for( let i = 1; i <= 22; i++ ) games[i] = played(String(i), i);
+    const sharedTitle = "Same title";
+    const folder = {game: "Folder", isFolder: true, games: {[sharedTitle]: played(sharedTitle, 30)}};
+    const playlist = {game: "Mix", isPlaylist: true, lastLaunched: 28, games: {alias: played("alias", 100)}};
+    const catalog = {
+        snes: {games: Object.assign(games, {Folder: folder, Never: {game: "Never"}})},
+        media: {games: {Mix: playlist, [sharedTitle]: played(sharedTitle, 29),
+            Track: Object.assign(played("Track", 100), {lastLaunched: 0})}}
+    };
+    const read = () => Array.from(client.getRecentGames(catalog),
+        entry => [entry.system, ...entry.parents, entry.game.game]);
+    const list = read();
+    assert.strictEqual(list.length, 20);
+    assert.deepStrictEqual(list.slice(0, 4), [
+        ["snes", "Folder", sharedTitle], ["media", sharedTitle], ["media", "Mix"], ["snes", "22"]
+    ]);
+    assert.deepStrictEqual(list[19], ["snes", "6"]);
+    games["6"].lastLaunched = 35;
+    assert.deepStrictEqual(read()[0], ["snes", "6"]);
+    delete games["6"];
+    assert.deepStrictEqual(read()[19], ["snes", "5"]);
+    assert.strictEqual(client.getRecentGames({}).length, 0);
+}
+
+function checkSelectedPreviewRefresh() {
+    const client = makeClient("desktop", () => 0);
+    const selected = rowElement();
+    selected.setAttribute("data-game", "Film");
+    selected.setAttribute("data-parents", "");
+    selected.setAttribute("data-source-system", "media");
+    const cards = [];
+    client.document.createElement = () => {
+        const element = rowElement(), classes = new Set();
+        element.classList = {add: name => classes.add(name), remove: name => classes.delete(name), contains: name => classes.has(name)};
+        element.children = [];
+        element.appendChild = child => element.children.push(child);
+        return element;
+    };
+    client.document.body = {appendChild: card => cards.push(card)};
+    const activeCard = () => cards.find(card => !card.classList.contains("game-preview-dying"));
+    client.document.querySelector = selector => selector === ".system.selected .game.selected" ? selected : activeCard();
+    client.setTimeout = client.clearTimeout = () => {};
+    const item = {name: "Film", cover: {url: "/old.jpg"}};
+    client.systemsDict = {media: {games: {Film: item}}};
+    client.displayGamePreview();
+    assert.strictEqual(activeCard().children[0].getAttribute("src"), "/old.jpg");
+    item.lastLaunched = 100;
+    client.displayGamePreview();
+    assert.strictEqual(cards.length, 1);
+    item.cover.url = "/new.jpg";
+    client.displayGamePreview();
+    assert.strictEqual(activeCard().children[0].getAttribute("src"), "/new.jpg");
+    delete item.cover;
+    client.displayGamePreview();
+    assert.strictEqual(activeCard(), undefined);
+}
+
+function checkLocalRecentGames() {
+    const client = makeClient("desktop", () => 0);
+    const other = makeClient("touch", () => 0);
+    const games = {};
+    for( let i = 1; i <= 22; i++ ) games[i] = {game: String(i)};
+    const catalog = {
+        nes: {games},
+        media: {games: {Mix: {game: "Mix", isPlaylist: true, games: {track: {game: "track"}}},
+            Folder: {game: "Folder", isFolder: true, games: {"3": {game: "3"}}}}}
+    };
+    const launch = (system, game, parents = []) => client.rememberLocalLaunch(catalog, system, game, parents);
+    const list = (browser = client) => Array.from(browser.getLocalRecentGames(catalog),
+        item => [item.system, ...item.parents, item.game.game]);
+    const storage = client.window.localStorage;
+    storage.guystationLocalRecent = "{";
+    for( let game of Object.keys(games) ) launch("nes", game);
+    assert.strictEqual(list().length, 20);
+    assert.deepStrictEqual(list()[19], ["nes", "3"]);
+    launch("nes", "3");
+    launch("media", "3", ["Folder"]);
+    launch("media", "track", ["Mix"]);
+    launch("media", "Mix");
+    launch("nes", "missing");
+    launch("media", "Folder");
+    assert.deepStrictEqual(list().slice(0, 3), [["media", "Mix"], ["media", "Folder", "3"], ["nes", "3"]]);
+    assert.strictEqual(list().length, JSON.parse(storage.guystationLocalRecent).length);
+    assert.strictEqual(list().length, 20);
+    assert.deepStrictEqual(list(other), []);
+    const reopened = makeClient("desktop", () => 0);
+    reopened.window.localStorage = storage;
+    assert.deepStrictEqual(list(reopened), list());
+    reopened.isServer = true;
+    reopened.rememberLocalLaunch(catalog, "nes", "20", []);
+    assert.deepStrictEqual(list()[0], ["media", "Mix"]);
+
+    const folder = catalog.media.games.Folder;
+    catalog.media.games.Moved = folder;
+    delete catalog.media.games.Folder;
+    client.updateLocalRecentPaths(["media", "Folder"], ["media", "Moved"]);
+    assert.deepStrictEqual(list()[1], ["media", "Moved", "3"]);
+    client.updateLocalRecentPaths(["media", "Moved"], null);
+    delete catalog.nes.games["3"];
+    assert.deepStrictEqual(list()[1], ["nes", "22"]);
+
+    // Playback still works when the browser disallows persistent writes.
+    Object.defineProperty(other.window.localStorage, "guystationLocalRecent", {
+        set() { throw new Error("storage unavailable"); }
+    });
+    other.rememberLocalLaunch(catalog, "nes", "22", []);
+    assert.deepStrictEqual(list(other), [["nes", "22"]]);
+}
+
+function mockMenuSelection(client) {
+    const buttons = {};
+    client.document.getElementById = id => {
+        if( !buttons[id] ) buttons[id] = {
+            classList: {add() {}, remove() {}},
+            click() { if( this.onclick ) this.onclick({stopPropagation() {}}); }
+        };
+        return buttons[id];
+    };
+    client.messaging = client.document.getElementById("messaging");
+    return function select(system, game, parents, displayedSystem = client.isServer ? system : "local-recent") {
+        const entry = client.getGamesInFolder(parents, system, true)[game];
+        const recent = displayedSystem !== system;
+        const row = client.createGameElement(system, entry, parents, recent ? [system, ...parents] : parents);
+        if( recent ) row.setAttribute("data-source-system", system);
+        const systemElement = {getAttribute: () => displayedSystem, querySelector: () => row,
+            hasAttribute: name => recent && name === "data-is-recent"};
+        row.closest = () => systemElement;
+        client.document.querySelector = selector => {
+            if( selector === ".system.selected" ) return systemElement;
+            if( selector.startsWith(".system.selected .game.selected") ) return row;
+            if( selector.startsWith("#") ) return buttons[selector.slice(1)] || null;
+            return null;
+        };
+        client.toggleButtons();
+        return row;
+    };
+}
+
+function checkLocalCdLaunches() {
+    const client = makeClient("desktop", () => 0);
+    const site = {game: "News", siteUrl: "https://example.test/"};
+    const track = {game: "Song", rom: "song.mp3"};
+    client.systemsDict = {
+        browser: {games: {TV: {isFolder: true, game: "TV", games: {News: site}}}},
+        media: {games: {Mix: {isPlaylist: true, game: "Mix", games: {Song: track}}, Song: track}}
+    };
+    const recent = () => JSON.parse(client.window.localStorage.guystationLocalRecent || "[]");
+    const browserPath = ["browser", "TV", "News"], playlistPath = ["media", "Mix"];
+    const requests = [];
+    let shown = [], video, modal, popup;
+    client.redraw = () => { shown = recent(); };
+    client.makeRequest = (method, route, data) => {
+        assert.strictEqual(method, "POST");
+        assert.strictEqual(route, "/recent");
+        requests.push([data.system, ...data.parents, data.game]); // Leave the response pending.
+    };
+    client.window.open = url => { assert.strictEqual(url, site.siteUrl); return popup; };
+
+    const select = mockMenuSelection(client);
+    function clickCd(system, game, parents) {
+        select(system, game, parents);
+        client.document.getElementById("remote-media").click();
+    }
+
+    clickCd("browser", "News", ["TV"]);
+    assert.deepStrictEqual(requests, []);
+    assert.deepStrictEqual(recent(), []);
+    popup = {};
+    clickCd("browser", "News", ["TV"]);
+    assert.deepStrictEqual(requests, [browserPath]);
+    assert.deepStrictEqual(shown, [browserPath]);
+
+    let windowFill = 0, native = 0;
+    const node = () => Object.assign(rowElement(), {
+        addEventListener() {}, querySelector() { return {}; },
+        setWindowFullscreen(value) { if( value ) windowFill++; },
+        closest() { return this === modal ? modal : null; }
+    });
+    client.document.createElement = node;
+    client.createButton = client.createFormTitle = client.createPositionIndicator = node;
+    client.wrapVideoControls = element => { video = element; return node(); };
+    client.clearInterval = () => {};
+    client.launchModal = form => { modal = form; };
+    client.mediaStartsFullscreen = () => false;
+    clickCd("media", "Mix", []);
+    assert.ok(modal);
+    assert.strictEqual(modal.remoteModeHome, undefined);
+    assert.deepStrictEqual(shown, [playlistPath, browserPath]);
+    assert.deepStrictEqual(requests, [browserPath]);
+
+    // A delayed playing event must leave a newer local launch in first place.
+    const startPlayback = video.onplaying;
+    clickCd("browser", "News", ["TV"]);
+    assert.deepStrictEqual(shown, [browserPath, playlistPath]);
+    startPlayback();
+    assert.deepStrictEqual(requests, [browserPath, browserPath, ["media", "Mix", "Song"]]);
+    assert.deepStrictEqual(recent(), [browserPath, playlistPath]);
+
+    client.displayRemoteMedia("media", "Song", [], true);
+    assert.deepStrictEqual(recent(), [browserPath, playlistPath]);
+    assert.strictEqual(modal.remoteModeHome, undefined);
+    client.requestMediaFullscreen = () => { native++; };
+    client.mediaStartsFullscreen = () => true;
+    client.displayRemoteMedia("media", "Song", [], false, true);
+    assert.strictEqual(typeof modal.remoteModeHome, "function");
+    assert.deepStrictEqual([native, windowFill], [1, 0], "regular desktop opens native fullscreen");
+    client.window.matchMedia = () => ({matches: true});
+    client.displayRemoteMedia("media", "Song", [], false, true);
+    assert.deepStrictEqual([native, windowFill], [1, 1], "kiosk fills its existing fullscreen window");
+    client.displayRemoteMedia("media", "Song", [], true);
+    assert.deepStrictEqual([native, windowFill], [2, 1], "server launch keeps the original fullscreen policy");
+    client.mediaStartsFullscreen = () => false;
+    client.displayRemoteMedia("media", "Song", [], false, true);
+    assert.deepStrictEqual([native, windowFill], [2, 1], "mobile starts in its regular player");
+}
+
+function checkLocalBrowserAddresses() {
+    const client = makeClient("desktop", () => 0);
+    const local = [
+        "/assets/stream.html", "https://station.example.test:8080/watch",
+        "http://127.5.4.3/", "http://10.255.255.255/", "http://192.168.0.1/",
+        "http://172.16.0.0/", "http://172.31.255.255/", "http://[::1]/",
+        "http://[fd12::1]/", "http://[fe80::1]/"
+    ];
+    const external = [
+        "https://localhost.example.test/", "https://localhost@public.example.test/",
+        "http://127.0.0.1.example.test/", "http://172.15.255.255/", "http://172.32.0.0/",
+        "http://192.169.0.1/", "https://[2606:4700::1111]/"
+    ];
+    for( const url of local ) assert.strictEqual(client.isLocalBrowserLink(url), true, url);
+    for( const url of external ) assert.strictEqual(client.isLocalBrowserLink(url), false, url);
+}
+
+async function checkRemoteModeControls(device, remoteMode, isServer) {
+    let time = 0;
+    const client = makeClient(device, () => time);
+    client.isServer = isServer;
+    client.window.localStorage.guystationRemoteMode = String(remoteMode);
+    client.systemsDict = {
+        browser: {games: {Stream: {game: "Stream", siteUrl: "http://localhost/assets/stream.html"},
+            TV: {isFolder: true, game: "TV", games: {
+            "Stream Remote": {game: "Stream Remote", siteUrl: "http://10.0.5.18"},
+            "Local news": {game: "Local news", siteUrl: "https://example.test/watch?source=localhost"}
+        }}}},
+        media: {games: {Shows: {isFolder: true, game: "Shows", games: {Clip: {game: "Clip", rom: "clip.mp4"}}}}}
+    };
+    const select = mockMenuSelection(client);
+    const actions = [];
+    const holds = new Set();
+    let connect, fail;
+    client.openRemoteMediaBrowser = (system, fromRemoteMode) => actions.push(fromRemoteMode ? "remote mode browser" : "local browser");
+    client.displayRemoteMedia = (system, game, parents, serverLaunched, fromRemoteMode) => {
+        actions.push(fromRemoteMode ? "remote mode media" : "local media");
+    };
+    client.displayPreferredScreencast = (ready, failed) => {
+        actions.push("cast");
+        connect = ready;
+        fail = failed;
+    };
+    client.autoloadEzProfiles = ready => ready();
+    client.startRequest = client.standardSuccess = () => {};
+    client.makeRequest = (method, route, item, ok) => {
+        assert.strictEqual(method, "POST");
+        assert.strictEqual(route, "/launch");
+        actions.push([item.system, ...item.parents, item.game]);
+        ok("{}");
+    };
+    client.setTimeout = fn => { holds.add(fn); return fn; };
+    client.clearTimeout = fn => holds.delete(fn);
+    client.document.activeElement = {};
+    client.enableControls();
+    const space = {key: " ", keyCode: 32, preventDefault() {}};
+    const enter = {key: "Enter", keyCode: 13, preventDefault() {}};
+    const browser = select("browser", "Local news", ["TV"]);
+    const localPrimary = remoteMode && !isServer;
+    client.activateMenuItem("pointer", browser, false, 1); // Highlight only.
+    assert.deepStrictEqual(actions, []);
+    client.activateMenuItem("pointer", browser, true, 2);
+    await new Promise(setImmediate);
+    const expected = localPrimary ? ["remote mode browser"] : [["browser", "TV", "Local news"]];
+    if( !localPrimary && !isServer ) expected.push("cast");
+    assert.deepStrictEqual(actions.splice(0), expected);
+    if( localPrimary ) {
+        time += 1000;
+        client.activateMenuItem("pointer", browser, true, 1);
+        client.window.dispatchEvent({type: "blur"}); // A new tab can take focus between clicks.
+        client.activateMenuItem("pointer", browser, true, 2);
+        await new Promise(setImmediate);
+        assert.deepStrictEqual(actions.splice(0), ["remote mode browser"]);
+        client.document.getElementById("remote-media").click();
+        assert.deepStrictEqual(actions.splice(0), ["local browser"]);
+        client.document.getElementById("launch-game").click();
+        assert.deepStrictEqual(actions.splice(0), ["cast"]);
+        connect();
+        await new Promise(setImmediate);
+        assert.deepStrictEqual(actions.splice(0), [["browser", "TV", "Local news"]]);
+
+        for( const [game, parents, displayedSystem] of [
+            ["Stream", [], "browser"], ["Stream Remote", ["TV"], "recent"], ["Stream", [], "local-recent"]
+        ] ) {
+            const row = select("browser", game, parents, displayedSystem);
+            for( const input of ["click", "Enter"] ) {
+                time += 1000;
+                if( input === "click" ) client.activateMenuItem("pointer", row, true, 1);
+                else {
+                    client.document.onkeydown(enter);
+                    client.document.onkeyup(enter);
+                }
+                if( device === "desktop" ) {
+                    assert.deepStrictEqual(actions.splice(0), ["cast"]);
+                    connect();
+                }
+                await new Promise(setImmediate);
+                assert.deepStrictEqual(actions.splice(0), [["browser", ...parents, game]]);
+            }
+            client.document.onkeydown(space);
+            client.document.onkeyup(space);
+            assert.deepStrictEqual(actions.splice(0), ["local browser"]);
+            client.document.getElementById("remote-media").click();
+            assert.deepStrictEqual(actions.splice(0), ["local browser"]);
+        }
+    }
+
+    select("media", "Clip", ["Shows"]);
+    client.document.onkeydown(enter);
+    if( localPrimary ) {
+        for( const hold of holds ) hold();
+        await new Promise(setImmediate);
+    }
+    client.document.onkeyup(enter);
+    assert.deepStrictEqual(actions.splice(0), localPrimary ? ["remote mode media"] : [["media", "Shows", "Clip"]]);
+
+    client.document.activeElement = client.document.getElementById("search");
+    client.document.onkeydown(space);
+    client.document.onkeyup(space);
+    assert.deepStrictEqual(actions, []);
+    client.document.activeElement = {};
+    client.document.onkeydown(space);
+    client.document.onkeydown(space); // Key repeat while the connection is pending.
+    client.document.onkeyup(space);
+    assert.deepStrictEqual(actions.splice(0), localPrimary ? ["cast"] : ["local media"]);
+    if( localPrimary ) {
+        fail();
+        await new Promise(setImmediate);
+        assert.deepStrictEqual(actions, []);
+        client.document.onkeydown(space);
+        assert.deepStrictEqual(actions.splice(0), ["cast"]);
+        connect();
+        await new Promise(setImmediate);
+        assert.deepStrictEqual(actions.splice(0), [["media", "Shows", "Clip"]]);
+
+        // The viewer took focus while the Space that opened it was still down.
+        client.disableMenuControls = client.enableModalControls = true;
+        client.document.querySelector = selector => selector.includes("#remote-screencast-form video") ? {} : null;
+        client.sendRTCMessage = message => actions.push([message.body.down, ...message.body.buttons]);
+        client.document.onkeydown(space); // OS repeat after focus changed.
+        client.document.onkeyup(space);
+        assert.deepStrictEqual(actions, []);
+        client.document.onkeydown(space);
+        client.document.onkeyup(space);
+        assert.deepStrictEqual(actions, [[true, 32], [false, 32]]);
+    }
+}
+
+function checkRemoteMediaHome() {
+    let now = 0, opened, stop, paused = 0, exited = 0, closed = 0;
+    const timers = new Set();
+    const client = makeClient("desktop", () => now);
+    const pads = ["standard", "standard", ""].map((mapping, index) =>
+        ({mapping, index, connected: true, buttons: Array(17).fill(0), axes: []}));
+    const video = {pause() { paused++; }};
+    const formEvents = new EventEmitter();
+    const form = {closest: selector => opened && selector === ".modal" ? form : null,
+        addEventListener: formEvents.on.bind(formEvents), removeEventListener: formEvents.removeListener.bind(formEvents),
+        contains: el => el === video, querySelector: () => video};
+    client.document.hasFocus = () => true;
+    client.document.querySelector = selector => opened && selector === ".modal #remote-media-form" ? form : null;
+    client.document.exitFullscreen = () => { client.document.fullscreenElement = null; exited++; };
+    client.navigator.getGamepads = () => pads;
+    client.setTimeout = (fn, delay) => {
+        const timer = {fn, due: now + delay};
+        if( fn !== client.manageGamepadInput ) timers.add(timer);
+        return timer;
+    };
+    client.clearTimeout = timer => timers.delete(timer);
+    client.closeModal = force => {
+        assert.strictEqual(force, true);
+        opened = false;
+        closed++;
+        stop();
+    };
+    client.enableControls();
+    function open() {
+        opened = true;
+        client.enableModalControls = client.disableMenuControls = true;
+        client.document.fullscreenElement = video;
+        stop = client.enableRemoteMediaHome(form, video);
+    }
+    function advance(ms) {
+        now += ms;
+        for( const timer of timers ) if( now >= timer.due ) {
+            timers.delete(timer);
+            timer.fn();
+        }
+    }
+    function home(slot, down) {
+        pads[slot].buttons[16] = Number(down);
+        client.manageGamepadInput();
+    }
+    function escape(down, repeat) {
+        const event = {key: "Escape", keyCode: 27, repeat, isTrusted: true, preventDefault() {}};
+        if( down ) client.document.onkeydown(event);
+        else client.document.onkeyup(event);
+    }
+
+    open();
+    home(2, true); home(2, false); home(2, true); // Raw button 16 may be D-pad Right.
+    advance(2600);
+    home(0, true); home(0, false);
+    home(1, true); home(1, false);
+    escape(true); escape(false); // A gamepad can also emit an Escape for the same press.
+    assert.strictEqual(closed, 0);
+    advance(500);
+    home(0, true);
+    assert.deepStrictEqual([closed, paused, exited], [1, 1, 1]);
+    home(0, false);
+
+    open();
+    escape(true); escape(true, true);
+    advance(2499);
+    assert.strictEqual(closed, 1);
+    advance(1);
+    assert.deepStrictEqual([closed, paused, exited], [2, 2, 2]);
+    client.disableMenuControls = client.enableModalControls = false;
+    escape(true, true); // Held Escape cannot start the server's quit timer on returning.
+    escape(false);
+    assert.strictEqual(timers.size, 0);
+
+    open();
+    home(0, true);
+    client.window.dispatchEvent({type: "gamepaddisconnected", gamepad: pads[0]});
+    advance(2600);
+    home(0, false);
+    escape(true);
+    client.window.dispatchEvent({type: "blur"});
+    advance(2600);
+    escape(false);
+    assert.strictEqual(closed, 2);
+    home(1, true);
+    advance(2500);
+    assert.deepStrictEqual([closed, paused, exited], [3, 3, 3]);
+
+    open();
+    escape(true); escape(false);
+    advance(501);
+    escape(true); escape(false);
+    assert.strictEqual(closed, 3);
+    advance(100);
+    escape(true); escape(false);
+    assert.deepStrictEqual([closed, paused, exited], [4, 4, 4]);
+
+    open();
+    client.document.fullscreenElement = null;
+    formEvents.emit("fullscreenchange");
+    advance(100);
+    escape(true); escape(false); // An exit through the fullscreen UI alone cannot arm a double tap.
+    assert.strictEqual(closed, 4);
+    formEvents.emit("fullscreenchange");
+    advance(650);
+    escape(true, true); // Chromium consumed the initial keydown, and now delivers trusted repeats.
+    advance(1849);
+    assert.strictEqual(closed, 4);
+    advance(1);
+    assert.deepStrictEqual([closed, paused, exited], [5, 5, 4]);
+}
+
+async function checkRemoteModeViewerClose(alreadyOpen) {
+    const client = makeClient("desktop", () => 0);
+    client.window.localStorage.guystationRemoteMode = "true";
+    let viewer = alreadyOpen ? {} : null, playing = false, acknowledge;
+    client.document.querySelector = selector => {
+        if( selector === ".modal #remote-screencast-form" ) return viewer;
+        if( selector === ".system.playing, .game.playing" && playing ) return {};
+        return null;
+    };
+    client.displayPreferredScreencast = ready => { viewer = viewer || {}; ready(); };
+    client.autoloadEzProfiles = ready => ready();
+    client.startRequest = () => {};
+    client.makeRequest = (method, route, data, ok) => { acknowledge = ok; };
+    client.standardSuccess = () => client.handleRemoteMode();
+    client.closeModal = () => { viewer = null; };
+    const launch = client.launchGame("media", "Clip", []);
+    client.handleRemoteMode(); // Idle catalog update before /launch has returned.
+    assert.ok(viewer);
+    playing = true;
+    acknowledge("{}");
+    await launch;
+    assert.ok(viewer);
+    playing = false;
+    client.handleRemoteMode();
+    assert.strictEqual(Boolean(viewer), alreadyOpen);
 }
 
 async function checkRepeatedOpen() {
@@ -190,6 +718,18 @@ async function checkInterruptedOpen(interruptBeforeConnect) {
 }
 
 (async () => {
+    checkRecentGames();
+    checkSelectedPreviewRefresh();
+    checkLocalRecentGames();
+    checkLocalCdLaunches();
+    checkRemoteMediaHome();
+    checkLocalBrowserAddresses();
+    await checkRemoteModeControls("desktop", true, false);
+    await checkRemoteModeControls("touch", true, false);
+    await checkRemoteModeControls("desktop", false, false);
+    await checkRemoteModeControls("desktop", true, true);
+    await checkRemoteModeViewerClose(false);
+    await checkRemoteModeViewerClose(true);
     await checkMotionRestore();
     await checkRepeatedOpen();
     await checkInterruptedOpen(true);
@@ -197,6 +737,7 @@ async function checkInterruptedOpen(interruptBeforeConnect) {
     for( const fast of [true, false] ) {
         await checkGesture(fast, true);
         await checkGesture(fast, true, "fit");
+        await checkGesture(fast, true, "fit", "desktop", true);
         await checkGesture(fast, true, "fit", "touch");
         await checkGesture(fast, true, "fit", "kaios");
         await checkGesture(fast, true, "fullscreen");

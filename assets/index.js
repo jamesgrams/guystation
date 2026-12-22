@@ -44,6 +44,9 @@ var RTMP_STATUS_INTERVAL = 1000;
 var CONTENT_HINT = "motion";
 var SORT_PLAYTIME = "totalPlaytime";
 var SORT_RECENT = "mostRecentPlaytime";
+var RECENT_SYSTEM = "recent";
+var LOCAL_RECENT_KEY = "guystationLocalRecent";
+var RECENT_LIMIT = 20;
 var KEY_BUTTON_EXTRA = 20; // the extra size in pixels of a key button to a regular button
 var MIN_STREAM_SEARCH_LENGTH = 3;
 var DOUBLE_TAP_TIME = 500;
@@ -418,6 +421,7 @@ var MOTION_DETECT_STILL_QUIT_THRESHOLD = 1000*60*5 / CAPTURE_INTERVAL;
 var expandCountLeft; // We always need to have a complete list of systems, repeated however many times we want, so the loop works properly
 var expandCountRight;
 var systemsDict;
+var localRecentFallback;
 var systemsDictHash;
 var systemsDictHashNoPlaytimeInfo;
 var profilesDict;
@@ -448,7 +452,6 @@ var headerMarqueeTimeout;
 var socket;
 var isServer = false;
 var resetCancelStreamingInterval;
-var showPreviewTimeout;
 var scrollVerticalTotal = 0;
 var scrollHorizontalTotal = 0;
 var touchResetTimeout;
@@ -476,7 +479,7 @@ var captureInterval = null;
 var motionSettingApplied = false;
 var motionDetectGameLaunched = false;
 var motionDetectGameStillCounter = 0;
-var screencastAutostarted = false;
+var remoteModeViewer = null;
 var pendingScreencastOpen = null;
 
 // at the root level keyed by controller number, then 
@@ -496,6 +499,7 @@ var escapeDown = null;
 var slDown = null;
 // Hold enter for 5 seconds to start streaming in fullscreen
 var enterDown = null;
+var menuSpaceStartingCast = false;
 // Track the launch associated with a held controller button.
 var heldMenuLaunches = [];
 var menuLaunchTaps = new Map();
@@ -543,7 +547,7 @@ function bubbleScreenshots() {
     var currentSystemElement = document.querySelector(".system.selected");
     var currentGameElement = currentSystemElement.querySelector(".game.selected");
     if( currentGameElement ) {
-        var currentSystem = currentSystemElement.getAttribute("data-system");
+        var currentSystem = gameSourceSystem(currentGameElement);
         if( nonSaveSystems.includes(currentSystem) ) return;
         
         var screenshots = getAllScreenshots( currentSystem, decodeURIComponent(currentGameElement.getAttribute("data-game")), parentsStringToArray(currentGameElement.getAttribute("data-parents")) );
@@ -566,40 +570,33 @@ function bubbleScreenshots() {
  * Display a preview of the game.
  */
 function displayGamePreview() {
-    var currentSystemElement = document.querySelector(".system.selected");
-    var currentGameElement = currentSystemElement.querySelector(".game.selected");
-
+    var currentGameElement = document.querySelector(".system.selected .game.selected");
     var currentPreview = document.querySelector(".game-preview:not(.game-preview-dying)");
-    if( currentGameElement && currentPreview && currentGameElement.getAttribute("data-game") == currentPreview.getAttribute("data-game") && currentGameElement.getAttribute("data-parents") == currentPreview.getAttribute("data-parents") && currentSystemElement.getAttribute("data-system") == currentSystemElement.getAttribute("data-system") ) {
-        return;
-    }
-    if( currentPreview ) {
-        clearTimeout( showPreviewTimeout );
-        currentPreview.classList.remove("game-preview-shown");
-        currentPreview.classList.add("game-preview-dying");
-        setTimeout( function() {
-            currentPreview.parentElement.removeChild(currentPreview)
-        }, PREVIEW_ANIMATION_TIME ); // make sure this matches the css
-    }
-
     if( currentGameElement ) {
-        var currentSystem = currentSystemElement.getAttribute("data-system");
-        var currentGame = decodeURIComponent( currentGameElement.getAttribute("data-game") );
-        var currentParents = parentsStringToArray( currentGameElement.getAttribute("data-parents") );
-        var gameDictEntry = getGamesInFolder( currentParents, currentSystem )[currentGame];
-        if( gameDictEntry.cover && gameDictEntry.name ) {
+        var currentSystem = gameSourceSystem(currentGameElement);
+        var currentGame = decodeURIComponent(currentGameElement.getAttribute("data-game"));
+        var currentParents = parentsStringToArray(currentGameElement.getAttribute("data-parents"));
+        var games = getGamesInFolder(currentParents, currentSystem);
+        var gameDictEntry = games && games[currentGame];
+        if( gameDictEntry && gameDictEntry.name && gameDictEntry.cover && gameDictEntry.cover.url ) {
+            var cover = gameDictEntry.cover;
+            var previewKey = JSON.stringify([currentSystem, currentParents, currentGame, cover.url, cover.width, cover.height,
+                gameDictEntry.name, gameDictEntry.releaseDate, gameDictEntry.summary, !!gameDictEntry.tmdb]);
+            if( currentPreview && currentPreview.previewKey === previewKey ) return;
+
             var previewElement = document.createElement("div");
+            previewElement.previewKey = previewKey;
             previewElement.classList.add("game-preview");
             previewElement.setAttribute("data-game", currentGameElement.getAttribute("data-game"));
-            previewElement.setAttribute("data-system", currentSystemElement.getAttribute("data-system"));
+            previewElement.setAttribute("data-system", currentSystem);
             previewElement.setAttribute("data-parents", currentGameElement.getAttribute("data-parents"));
-            previewElement.onclick = function(e) { 
+            previewElement.onclick = function(e) {
                 if( !disableMenuControls ) {
                     if( this.classList.contains("game-preview-clicked") ) {
                         this.classList.remove("game-preview-clicked");
                     }
                     else {
-                        this.classList.add("game-preview-clicked"); 
+                        this.classList.add("game-preview-clicked");
                     }
                     e.stopPropagation();
                 }
@@ -619,6 +616,21 @@ function displayGamePreview() {
             previewTitle.innerText = gameDictEntry.name;
             previewInfo.appendChild(previewTitle);
 
+            if( gameDictEntry.tmdb ) {
+                var credits = document.createElement("details");
+                credits.className = "tmdb-credits";
+                var label = document.createElement("summary");
+                label.innerText = "Artwork credits";
+                var logo = document.createElement("img");
+                logo.src = "/assets/tmdb.svg";
+                logo.alt = "The Movie Database";
+                credits.appendChild(label);
+                credits.appendChild(logo);
+                credits.appendChild(document.createTextNode(" This product uses the TMDB API but is not endorsed or certified by TMDB."));
+                credits.onclick = function(e) { e.stopPropagation(); };
+                previewInfo.appendChild(credits);
+            }
+
             var previewReleaseDate;
             if( gameDictEntry.releaseDate ) {
                 previewReleaseDate = document.createElement("div");
@@ -633,7 +645,7 @@ function displayGamePreview() {
             document.body.appendChild(previewElement);
 
             // set timeout to force draw prior
-            showPreviewTimeout = setTimeout( function() { 
+            previewElement.showTimeout = setTimeout( function() {
                 previewElement.classList.add("game-preview-shown");
                 if( gameDictEntry.summary ) {
                     var previewSummary = document.createElement("div");
@@ -646,6 +658,14 @@ function displayGamePreview() {
                 }
             }, SHOW_PREVIEW_TIMEOUT );
         }
+    }
+    if( currentPreview ) {
+        clearTimeout( currentPreview.showTimeout );
+        currentPreview.classList.remove("game-preview-shown");
+        currentPreview.classList.add("game-preview-dying");
+        setTimeout( function() {
+            currentPreview.parentElement.removeChild(currentPreview)
+        }, PREVIEW_ANIMATION_TIME ); // make sure this matches the css
     }
 }
 
@@ -701,7 +721,7 @@ function getAllScreenshots(system, game, parents) {
                     var currentParents = gameDictEntry.parents;
                     var screenshots = gameDictEntry.saves[currentSave].screenshots;
                     for( var j=0; j<screenshots.length; j++ ) {
-                        urls.push( ["systems", encodeURIComponent(system), "games"].concat(currentParents).concat([encodeURIComponent(currentGame), "saves", encodeURIComponent(currentSave), "screenshots", encodeURIComponent(screenshots[j])]).join("/") );
+                        urls.push( ["systems", system, "games"].concat(currentParents, currentGame, "saves", currentSave, "screenshots", screenshots[j]).map(encodeURIComponent).join("/") );
                     }
 
                 }
@@ -861,12 +881,19 @@ window.addEventListener("blur", function() {
     pendingDpadAxis = null;
     keyboardMenuRepeat = {};
     gamepadMenuRepeats.length = 0;
+    // Opening a local Browser item can blur the menu between the two clicks of a double-click.
+    var pointerTap = menuLaunchTaps.get("pointer");
     menuLaunchTaps.clear();
+    if( pointerTap && pointerTap.openedLocally ) menuLaunchTaps.set("pointer", pointerTap);
     heldMenuLaunches.length = 0;
     if( enterDown !== null ) {
         clearTimeout(enterDown);
         enterDown = null;
         buttonsUp.keyboard["13"] = true;
+    }
+    if( menuSpaceStartingCast ) {
+        menuSpaceStartingCast = false;
+        buttonsUp.keyboard["32"] = true;
     }
 });
 
@@ -892,6 +919,11 @@ function load() {
     if( urlParams.has("smb") ) {
         sambaUrl = urlParams.get("smb");
     }
+    if( !isServer ) window.addEventListener("storage", function(event) {
+        if( (event.key === LOCAL_RECENT_KEY || event.key === null) && systemsDict ) {
+            redraw(null, null, null, null, null, null, true);
+        }
+    });
 
     // register service worker
     if ('serviceWorker' in navigator) {
@@ -948,23 +980,10 @@ function load() {
         // Check for changes every 10 seconds
         setInterval( function() {
             if( !makingRequest ) {
-                makeRequest( "GET", "/data", { "systemsDictHash": systemsDictHash, "nonessential": true }, function(responseText) {
-                    var response = JSON.parse(responseText);
-                    if( response.systems ) {
-                        if( response.systemsDictHashNoPlaytimeInfo !== systemsDictHashNoPlaytimeInfo ) {
-                            createToast( CHANGES_DETECTED );
-                        }
-                        systemsDict = response.systems;
-                        systemsDictHash = response.systemsDictHash;
-                        systemsDictHashNoPlaytimeInfo = response.systemsDictHashNoPlaytimeInfo;
-                        redraw(null, null, null, null, null, null, true);
-                    }
-                    else if(response.fullscreenPip !== fullscreenPip) {
-                        createToast( CHANGES_DETECTED );
-                        fullscreenPip = response.fullscreenPip;
-                        toggleButtons();
-                    }
-                } );
+                var requestedHash = systemsDictHash;
+                makeRequest("GET", "/data", { nonessential: true }, function(responseText) {
+                    refreshMenuCatalog(responseText, requestedHash);
+                });
             }
         }, REDRAW_INTERVAL );
         makeRequest( "GET", "/samba", {}, function(responseText) {
@@ -1057,6 +1076,26 @@ function load() {
     }
 }
 
+// Polls and successful local playback can both return a new catalog.
+function refreshMenuCatalog(responseText, requestedHash) {
+    if( requestedHash !== systemsDictHash ) return;
+    var response = JSON.parse(responseText);
+    if( response.systems ) {
+        if( response.systemsDictHashNoPlaytimeInfo !== systemsDictHashNoPlaytimeInfo ) {
+            createToast( CHANGES_DETECTED );
+        }
+        systemsDict = response.systems;
+        systemsDictHash = response.systemsDictHash;
+        systemsDictHashNoPlaytimeInfo = response.systemsDictHashNoPlaytimeInfo;
+        redraw(null, null, null, null, null, null, true);
+    }
+    else if(response.fullscreenPip !== fullscreenPip) {
+        createToast( CHANGES_DETECTED );
+        fullscreenPip = response.fullscreenPip;
+        toggleButtons();
+    }
+}
+
 /**
  * Enable sorting.
  */
@@ -1141,6 +1180,22 @@ function closeMenu() {
  */
 function enableControls() {
     document.onkeydown = function(event) {
+        if( event.key === "Escape" || event.keyCode === 27 ) {
+            var player = document.querySelector(".modal #remote-media-form");
+            if( player && player.remoteModeHome ) {
+                if( (!event.repeat || event.isTrusted) && player.remoteModeHome("Escape", true, event.repeat) ) {
+                    event.preventDefault();
+                    return;
+                }
+            } else if( event.repeat && !disableMenuControls ) {
+                // The media player may have closed while the mapped Home key is still down.
+                return;
+            }
+        }
+        if( event.keyCode === 32 && menuSpaceStartingCast ) {
+            event.preventDefault();
+            return;
+        }
         if( event.key === "Escape" && document.querySelector(".modal.media-expanded #remote-media-form") ) {
             fullscreenRemoteMedia();
             event.preventDefault();
@@ -1177,9 +1232,14 @@ function enableControls() {
                     break;
                 // Enter
                 case 13:
+                    var row = document.querySelector(".system.selected .game.selected");
+                    if( remoteModeOpensItemLocally(row) ) {
+                        if( document.activeElement && document.activeElement.tagName === "BUTTON" ) break;
+                        event.preventDefault();
+                    }
                     if( buttonsUp.keyboard["13"] ) {
-                        var tap = activateMenuItem("keyboard", document.querySelector(".system.selected .game.selected"), true);
                         buttonsUp.keyboard["13"] = false;
+                        var tap = activateMenuItem("keyboard", row, true);
                         if( tap ) {
                             enterDown = setTimeout(function() { requestMenuScreencast(tap); }, SCREENCAST_TIME);
                         }
@@ -1201,11 +1261,17 @@ function enableControls() {
                     break;
                 // Spacebar
                 case 32:
-                    // we know there is not a modal already open since disableMenuControls is false
-                    if( buttonsUp.keyboard["32"] ) {
-                        if( document.querySelector("#search") != document.activeElement ) document.querySelector("#remote-media").click();
-                    }
+                    if( document.querySelector("#search") === document.activeElement ) break;
+                    var selectedRow = document.querySelector(".system.selected .game.selected");
+                    var launchOnServer = remoteModeOpensItemLocally(selectedRow);
+                    if( launchOnServer ) event.preventDefault();
+                    if( !buttonsUp.keyboard["32"] ) break;
                     buttonsUp.keyboard["32"] = false;
+                    if( launchOnServer ) {
+                        menuSpaceStartingCast = true;
+                        launchMenuGameOnServer(selectedRow);
+                    }
+                    else document.querySelector("#remote-media").click();
                     break;
             }
         }
@@ -1272,6 +1338,17 @@ function enableControls() {
         }
     }
     document.onkeyup = function(event) {
+        if( event.key === "Escape" || event.keyCode === 27 ) {
+            var player = document.querySelector(".modal #remote-media-form");
+            if( player && player.remoteModeHome ) player.remoteModeHome("Escape", false);
+        }
+        // The menu consumed this press, even if its viewer took focus before the release.
+        if( event.keyCode === 32 && menuSpaceStartingCast ) {
+            menuSpaceStartingCast = false;
+            buttonsUp.keyboard["32"] = true;
+            event.preventDefault();
+            return;
+        }
         if( keyboardMenuRepeat.direction === event.keyCode ) keyboardMenuRepeat.direction = null;
         if( event.keyCode === 13 && enterDown !== null ) {
             clearTimeout(enterDown);
@@ -1331,7 +1408,8 @@ function enableControls() {
  * Go to the game currently being played.
  */
 function goToPlayingGame() {
-    var currentPlayingGameElement = document.querySelector(".system .game.playing");
+    if( document.querySelector(".system.selected .game.selected.playing[data-source-system]") ) return;
+    var currentPlayingGameElement = document.querySelector(".system .game.playing:not([data-source-system])");
     if( currentPlayingGameElement ) {
         var startSystem = generateStartSystem();
         var currentPlayingGame = decodeURIComponent(currentPlayingGameElement.getAttribute("data-game"));
@@ -1346,6 +1424,103 @@ function goToPlayingGame() {
     }
 }
 
+// Build shortcuts from the real catalog so renames, moves and deletions are reflected on redraw.
+function getRecentGames(catalog) {
+    var recent = [];
+    function visit(system, games, parents) {
+        for( var game of Object.values(games) ) {
+            if( game.isFolder ) {
+                visit(system, game.games, parents.concat(game.game));
+            } else {
+                // Playlist children are aliases of tracks already in the catalog.
+                var time = Number.isFinite(game.lastLaunched) ? game.lastLaunched : game.playtimeInfo && game.playtimeInfo.mostRecentPlaytime;
+                if( time > 0 && !game.status ) recent.push({system, game, parents, time});
+            }
+        }
+    }
+    for( var system of Object.keys(catalog) ) visit(system, catalog[system].games, []);
+    return recent.sort((a, b) => b.time - a.time).slice(0, RECENT_LIMIT);
+}
+
+// Store only catalog paths. Titles, artwork and launch actions come from the current library.
+function readLocalRecentPaths() {
+    if( localRecentFallback ) return localRecentFallback;
+    try {
+        var paths = JSON.parse(window.localStorage[LOCAL_RECENT_KEY] || "[]");
+        if( Array.isArray(paths) ) return paths.filter(path => Array.isArray(path) &&
+            path.length >= 2 && path.every(part => typeof part === "string" && part.length));
+    } catch(err) {}
+    return [];
+}
+
+function saveLocalRecentPaths(paths) {
+    var seen = new Set();
+    var recent = [];
+    for( var path of paths ) {
+        var key = JSON.stringify(path);
+        if( seen.has(key) ) continue;
+        seen.add(key);
+        recent.push(path);
+        if( recent.length === RECENT_LIMIT ) break;
+    }
+    try {
+        window.localStorage[LOCAL_RECENT_KEY] = JSON.stringify(recent);
+        localRecentFallback = null;
+    } catch(err) {
+        localRecentFallback = recent;
+    }
+}
+
+function resolveLocalRecentPath(catalog, path) {
+    var system = path[0];
+    if( !catalog || !Object.prototype.hasOwnProperty.call(catalog, system) ) return;
+    var games = catalog[system].games;
+    for( var i = 1; i < path.length; i++ ) {
+        if( !games || !Object.prototype.hasOwnProperty.call(games, path[i]) ) return;
+        var entry = games[path[i]];
+        // The player reports a playlist's current track. Its launchable shortcut is the playlist.
+        if( entry.isPlaylist || i === path.length - 1 ) {
+            if( !entry.isFolder && !entry.status ) return {system, game: entry, parents: path.slice(1, i)};
+            return;
+        }
+        games = entry.games;
+    }
+}
+
+function getLocalRecentGames(catalog) {
+    return readLocalRecentPaths().map(path => resolveLocalRecentPath(catalog, path)).filter(Boolean).slice(0, RECENT_LIMIT);
+}
+
+function rememberLocalLaunch(catalog, system, game, parents) {
+    if( isServer || !game ) return;
+    var item = resolveLocalRecentPath(catalog, [system].concat(parents || [], game));
+    if( !item ) return;
+    var path = [system].concat(item.parents, item.game.game);
+    var existing = readLocalRecentPaths();
+    if( JSON.stringify(existing[0]) === JSON.stringify(path) ) return;
+    saveLocalRecentPaths([path].concat(existing.filter(previous => resolveLocalRecentPath(catalog, previous))));
+    return true;
+}
+
+// Apply this browser's successful library edit to shortcuts, including games inside a moved folder.
+function updateLocalRecentPaths(oldPath, newPath) {
+    if( isServer ) return;
+    var paths = readLocalRecentPaths();
+    var matches = path => oldPath.every((part, i) => path[i] === part);
+    if( paths.some(matches) ) {
+        var updated = [];
+        for( var path of paths ) {
+            if( !matches(path) ) updated.push(path);
+            else if( newPath ) updated.push(newPath.concat(path.slice(oldPath.length)));
+        }
+        saveLocalRecentPaths(updated);
+    }
+}
+
+function gameSourceSystem(element) {
+    return element.hasAttribute("data-source-system") ? element.getAttribute("data-source-system") : element.closest(".system").getAttribute("data-system");
+}
+
 /**
  * Draw the page.
  * @param {Object} startSystem - An object with a system key for the system to start on and an array of objects with system keys and games for games to start on.
@@ -1355,28 +1530,56 @@ function goToPlayingGame() {
  */
 function draw( startSystem ) {
     var systemKeys = Object.keys(systemsDict);
+    var recentSystems = new Map();
+    if( !currentSearch ) {
+        function addRecentSystem(id, title, entries) {
+            // A leading slash keeps the shortcut list distinct from a real system with the same name.
+            var systemKey = systemKeys.includes(id) ? "/" + id : id;
+            recentSystems.set(systemKey, {title, icon: "/assets/" + id + ".png", entries});
+        }
+        addRecentSystem(RECENT_SYSTEM, "Recent", getRecentGames(systemsDict));
+        if( !isServer ) addRecentSystem("local-recent", "Local Recent", getLocalRecentGames(systemsDict));
+        var recentIndex = systemKeys.findIndex(key => key > RECENT_SYSTEM);
+        systemKeys.splice(recentIndex < 0 ? systemKeys.length : recentIndex, 0, ...recentSystems.keys());
+    }
     var systemElements = [];
 
     // Create all the elements that we need
     for(var i=0; i<systemKeys.length; i++) {
-        var system = systemsDict[ systemKeys[i] ];
+        var systemKey = systemKeys[i];
+        var system = systemsDict[systemKey];
+        var recentSystem = recentSystems.get(systemKey);
 
         // Create the element for the system
         var systemElement = document.createElement("div");
         systemElement.classList.add("system");
-        systemElement.setAttribute("data-system", system.system);
-        if( system.playing ) systemElement.classList.add("playing");
+        systemElement.setAttribute("data-system", systemKey);
+        if( recentSystem ) systemElement.setAttribute("data-is-recent", "");
+        if( system && system.playing ) systemElement.classList.add("playing");
 
         // Get the icon
-        var icon = "/systems/" + system.system + "/icon.png";
+        var icon = recentSystem ? recentSystem.icon : "/systems/" + systemKey + "/icon.png";
         var img = document.createElement("img");
         img.setAttribute("src", icon);
+        img.alt = recentSystem ? recentSystem.title : systemKey;
         systemElement.appendChild(img);
 
         // Create the element for the list of games
         var gamesElement = document.createElement("div");
         gamesElement.classList.add("games");
-        populateGames( system.system, system.games, startSystem, gamesElement, false, [] );
+        if( recentSystem ) {
+            var selection = startSystem && startSystem.games && startSystem.games[systemKey];
+            for( var entry of recentSystem.entries ) {
+                var shortcut = createGameElement(entry.system, entry.game, entry.parents, [entry.system].concat(entry.parents));
+                shortcut.setAttribute("data-source-system", entry.system);
+                if( selection && selection.sourceSystem === entry.system && selection.game === entry.game.game && selection.parents === shortcut.getAttribute("data-parents") ) {
+                    shortcut.classList.add("selected");
+                }
+                gamesElement.appendChild(shortcut);
+            }
+        } else {
+            populateGames(systemKey, system.games, startSystem, gamesElement, false, []);
+        }
         var selectedGameElement = gamesElement.querySelector(".game.selected");
         // no selected games, element, create one if possible
         if( !selectedGameElement ) {
@@ -1414,7 +1617,7 @@ function draw( startSystem ) {
 
     // Draw the menu
     // The menu will basically be a loop
-    var startIndex = startSystem && startSystem.system ? Array.from(systemElements).map( (el) => el.getAttribute("data-system") ).indexOf(startSystem.system) : 0; // Start at 0 by default on draw
+    var startIndex = Math.max(0, startSystem ? systemKeys.indexOf(startSystem.system) : -1);
     // Calculate the appropriate expand counts on each side
     expandCountLeft = Math.ceil(EXPAND_COUNT/systemElements.length) * systemElements.length;
     expandCountRight = expandCountLeft - 1;
@@ -1448,7 +1651,8 @@ function draw( startSystem ) {
     var clickToMoveOrLaunch = function(e) {
         if( !disableMenuControls ) {
             var spacesMoved = clickToMove(this);
-            activateMenuItem("pointer", this, !spacesMoved, e.detail);
+            var target = remoteModeAppliesToSystem(gameSourceSystem(this)) ? this.closest(".system").querySelector(".game.selected") : this;
+            activateMenuItem("pointer", target, !spacesMoved, e.detail);
             e.stopPropagation();
         }
     }
@@ -1502,14 +1706,84 @@ function draw( startSystem ) {
 /**
  * Handle when remote mode is set to automatically show/hide screencasts.
  */
- function handleRemoteMode() {
-    if( screencastAutostarted && window.localStorage.guystationRemoteMode === 'true' ) {
-        screencastAutostarted = false;
-        var scForm = document.querySelector(".modal #remote-screencast-form");
-        var playing = document.querySelector(".system.playing, .game.playing");
-        if( scForm && !playing ) closeModal();
-        //else if( allowStart && !scForm && playing ) displayPreferredScreencast();
+function handleRemoteMode() {
+    if( !remoteModeViewer ) return;
+    if( document.querySelector(".modal #remote-screencast-form") !== remoteModeViewer || window.localStorage.guystationRemoteMode !== "true" ) {
+        remoteModeViewer = null;
+    } else if( !document.querySelector(".system.playing, .game.playing") ) {
+        remoteModeViewer = null;
+        closeModal(true);
     }
+}
+
+function createGameElement(system, game, parents, labelParents) {
+    // Create an element for the game
+    var gameElement = document.createElement("div");
+    gameElement.classList.add("game");
+    gameElement.setAttribute("data-game", encodeURIComponent(game.game));
+    gameElement.setAttribute("data-parents", parentsArrayToString( parents ) );
+    if( system === "browser" && isLocalBrowserLink(game.siteUrl) ) gameElement.setAttribute("data-local-link", "");
+
+    if( labelParents.length ) {
+        var folderText = labelParents.join(" > ");
+        var folderElement = document.createElement("div");
+        folderElement.classList.add("game-folder");
+        folderElement.innerText = folderText + " >";
+        gameElement.appendChild(folderElement);
+    }
+    var gameTitleDiv = document.createElement("div");
+    gameTitleDiv.classList.add("game-title");
+    gameTitleDiv.innerText = game.game;
+    gameElement.appendChild(gameTitleDiv);
+
+    if(game.percent) {
+        var gamePercentage = document.createElement("canvas");
+        gamePercentage.setAttribute("width", 20);
+        gamePercentage.setAttribute("height", 20);
+        var context = gamePercentage.getContext("2d");
+        context.fillStyle = "#FFFFFF";
+        gameTitleDiv.appendChild(gamePercentage);
+        context.beginPath();
+        var radius = 10;
+        var x = radius;
+        var y = radius;
+        context.moveTo(x, y);
+        context.arc(x, y, radius, 0, 2 * Math.PI * game.percent /100);
+        context.fill();
+    }
+
+    if( game.playing ) {
+        gameElement.classList.add("playing");
+    }
+
+    // Create an element for the current save
+    if( !game.isFolder && !nonSaveSystems.includes(system) ) {
+        var currentSaveDiv = document.createElement("div");
+        currentSaveDiv.classList.add("current-save");
+        currentSaveDiv.innerText = game.currentSave;
+
+        // Append the game element to the list of elements
+        gameElement.appendChild(currentSaveDiv);
+    }
+    if( game.playtimeInfo && game.playtimeInfo.totalSessions ) {
+        var playtimeDiv = document.createElement("div");
+        playtimeDiv.classList.add("playtime");
+        playtimeDiv.innerText = timeConversion(game.playtimeInfo.totalPlaytime);
+        gameElement.appendChild(playtimeDiv);
+    }
+    if( game.isFolder ) {
+        gameElement.setAttribute("data-is-folder", "true");
+    }
+    if( game.isPlaylist ) {
+        gameElement.setAttribute("data-is-playlist", "true");
+    }
+    if( game.status ) {
+        gameElement.setAttribute("data-status", game.status);
+    }
+    if( game.percent ) {
+        gameElement.setAttribute("data-percent", game.percent);
+    }
+    return gameElement;
 }
 
 /**
@@ -1557,11 +1831,7 @@ function populateGames(system, games, startSystem, gamesElement, hidden, parents
         // Get the game object
         var game = games[gamesKeys[j]];
 
-        // Create an element for the game
-        var gameElement = document.createElement("div");
-        gameElement.classList.add("game");
-        gameElement.setAttribute("data-game", encodeURIComponent(game.game));
-        gameElement.setAttribute("data-parents", parentsArrayToString( curParents ) );
+        var gameElement = createGameElement(system, game, curParents, curParents);
 
         /* Begin Search Override */
         // see if there is a search, if so, check if this element matches
@@ -1597,70 +1867,6 @@ function populateGames(system, games, startSystem, gamesElement, hidden, parents
         }
         else  {
             gameElement.classList.add("hidden");
-        }
-        if( curParents.length ) {
-            var folderText = curParents.join(" > ");
-            var folderElement = document.createElement("div");
-            folderElement.classList.add("game-folder");
-            folderElement.innerText = folderText + " >";
-            gameElement.appendChild(folderElement);
-        }
-        var gameTitleDiv = document.createElement("div");
-        gameTitleDiv.classList.add("game-title");
-        gameTitleDiv.innerText = game.game;
-        gameElement.appendChild(gameTitleDiv);
-
-        if(game.percent) {
-            var gamePercentage = document.createElement("canvas");
-            gamePercentage.setAttribute("width", 20);
-            gamePercentage.setAttribute("height", 20);
-            var context = gamePercentage.getContext("2d");
-            context.fillStyle = "#FFFFFF";
-            gameTitleDiv.appendChild(gamePercentage);
-            context.beginPath();
-            var radius = 10;
-            var x = radius;
-            var y = radius;
-            context.moveTo(x, y);
-            context.arc(x, y, radius, 0, 2 * Math.PI * game.percent /100);
-            context.fill();
-        }
-
-        if( game.playing ) {
-            gameElement.classList.add("playing");
-        }
-
-        // Create an element for the current save
-        if( !game.isFolder && !nonSaveSystems.includes(system) ) {
-            var currentSaveDiv = document.createElement("div");
-            currentSaveDiv.classList.add("current-save");
-            currentSaveDiv.innerText = game.currentSave;
-
-            // Append the game element to the list of elements
-            gameElement.appendChild(currentSaveDiv);
-        }
-         // Create an element for the play time
-         if( game.playtimeInfo || game.isFolder ) {
-            if( game.playtimeInfo.totalSessions ) {
-                var playtimeDiv = document.createElement("div");
-                playtimeDiv.classList.add("playtime");
-                playtimeDiv.innerText = timeConversion(game.playtimeInfo.totalPlaytime);
-
-                // Append the game element to the list of elements
-                gameElement.appendChild(playtimeDiv);
-            }
-        }
-        if( game.isFolder ) {
-            gameElement.setAttribute("data-is-folder", "true");
-        }
-        if( game.isPlaylist ) {
-            gameElement.setAttribute("data-is-playlist", "true");
-        }
-        if( game.status ) {
-            gameElement.setAttribute("data-status", game.status);
-        }
-        if( game.percent ) {
-            gameElement.setAttribute("data-percent", game.percent);
         }
         gamesElement.appendChild(gameElement);
 
@@ -1864,6 +2070,7 @@ function toggleButtons() {
 
     var selectedSystem = document.querySelector(".system.selected");
     var selectedGame = selectedSystem.querySelector(".game.selected:not([data-status])");
+    var sourceSystem = selectedGame ? gameSourceSystem(selectedGame) : selectedSystem.getAttribute("data-system");
     var launchGameButton = document.getElementById("launch-game");
     // Only allow a game to be launched if one is selected
     if( !selectedGame ) {
@@ -1920,7 +2127,7 @@ function toggleButtons() {
                     saveMenuPosition(); // Save what folders are now open/closed
                 }
                 else {
-                    launchGame( document.querySelector(".system.selected").getAttribute( "data-system" ), decodeURIComponent( selectedGameElement.getAttribute( "data-game" ) ), parentsStringToArray( selectedGameElement.getAttribute( "data-parents" ) ) );
+                    launchMenuGameOnServer(selectedGameElement);
                 }
             }
         };
@@ -1964,65 +2171,15 @@ function toggleButtons() {
 
     // Only allow media if we are "on" a playable file
     var remoteMediaButton = document.getElementById("remote-media");
-    if( selectedSystem.getAttribute("data-system") == "media" && selectedGame && !selectedGame.hasAttribute("data-is-folder") && !selectedGame.hasAttribute("data-is-playlist") && !selectedGame.hasAttribute("data-status") ) {
-        remoteMediaButton.onclick = function(e) { e.stopPropagation(); if( !document.querySelector("#remote-media-form") ) { autoplayMedia = false; displayRemoteMedia(); } };
-        remoteMediaButton.classList.remove("inactive");
-    }
-    // folder
-    else if( selectedSystem.getAttribute("data-system") == "media" && selectedGame && selectedGame.hasAttribute("data-is-folder") ) {
-        var parents = selectedGame.getAttribute("data-parents");
-        var game = decodeURIComponent(selectedGame.getAttribute("data-game"));
-        parents = parentsStringToArray( parents );
-        // If we have some pure media that are not playlists, downloading, subfolders, etc.
-        var folderEntries = removeNotDownloaded(removePlaylists(filterGameTypes( getGamesInFolder( parents, selectedSystem.getAttribute("data-system") )[game].games, false)));
-        if( Object.keys(folderEntries).length ) {
-
-            remoteMediaButton.onclick = function(e) { 
-                e.stopPropagation(); 
-                if( !document.querySelector("#remote-media-form") ) {
-                    var parents = selectedGame.getAttribute("data-parents");
-                    var game = decodeURIComponent(selectedGame.getAttribute("data-game"));
-                    parents = parentsStringToArray( parents );
-                    // play the pure media only (note this is what playNextMedia does too)
-                    var folderEntries = removeNotDownloaded(removePlaylists(filterGameTypes( getGamesInFolder( parents, selectedSystem.getAttribute("data-system") )[game].games, false)));
-                    parents.push( game );
-                    autoplayMedia = true;
-                    displayRemoteMedia( selectedSystem.getAttribute("data-system"), folderEntries[ Object.keys(folderEntries)[0] ].game, parents ); 
-                }
-            };
-            remoteMediaButton.classList.remove("inactive");
-
-        }
-        else {
-            remoteMediaButton.onclick = null;
-            remoteMediaButton.classList.add("inactive");
-        }
-    }
-    // playlist
-    else if( selectedSystem.getAttribute("data-system") == "media" && selectedGame && selectedGame.hasAttribute("data-is-playlist") ) {
-        remoteMediaButton.onclick = function(e) { 
-            e.stopPropagation(); 
-            if( !document.querySelector("#remote-media-form") ) {
-                var parents = selectedGame.getAttribute("data-parents");
-                var game = decodeURIComponent(selectedGame.getAttribute("data-game"));
-                parents = parentsStringToArray( parents );
-                var playlistEntry = getGamesInFolder( parents, selectedSystem.getAttribute("data-system"), true )[game];
-                parents.push( game );
-                autoplayMedia = true;
-                displayRemoteMedia( selectedSystem.getAttribute("data-system"), playlistEntry.games[ Object.keys(playlistEntry.games)[0] ].game, parents ); 
-            }
-        };
+    var openLocally = localMenuItemLauncher(selectedGame, sourceSystem);
+    if( openLocally ) {
+        remoteMediaButton.onclick = function(e) { e.stopPropagation(); openLocally(false); };
         remoteMediaButton.classList.remove("inactive");
     }
     // screenshots
-    else if( nonSaveSystems.indexOf(selectedSystem.getAttribute("data-system")) == -1 && selectedGame 
-        && getAllScreenshots(selectedSystem.getAttribute("data-system"), decodeURIComponent(selectedGame.getAttribute("data-game")), parentsStringToArray(selectedGame.getAttribute("data-parents")) ).length > 0 ) {
+    else if( nonSaveSystems.indexOf(sourceSystem) == -1 && selectedGame
+        && getAllScreenshots(sourceSystem, decodeURIComponent(selectedGame.getAttribute("data-game")), parentsStringToArray(selectedGame.getAttribute("data-parents")) ).length > 0 ) {
         remoteMediaButton.onclick = function(e) { e.stopPropagation(); if( !document.querySelector("#remote-media-form-screenshots") ) displayRemoteMediaScreenshots(); };
-        remoteMediaButton.classList.remove("inactive");
-    }
-    // browser
-    else if( ["browser"].indexOf(selectedSystem.getAttribute("data-system")) != -1 && selectedGame ) {
-        remoteMediaButton.onclick = function(e) { e.stopPropagation(); openRemoteMediaBrowser( selectedSystem.getAttribute("data-system") ); };
         remoteMediaButton.classList.remove("inactive");
     }
     else {
@@ -2218,6 +2375,25 @@ function generateStartSystem( oldSystemName, newSystemName, oldGameName, newGame
 
     for(var i=0; i<systems.length; i++) {
         var selectedGameElement = systems[i].querySelector(".game.selected"); // guaranteed since takes place before redraw
+        if( systems[i].hasAttribute("data-is-recent") ) {
+            // On first entering Recent after a game launch, start at the newest item.
+            // Keep the full identity during redraws while the player is browsing Recent.
+            if( selectedGameElement && currentSystem === systems[i].getAttribute("data-system") ) {
+                var selectedRecent = {
+                    sourceSystem: gameSourceSystem(selectedGameElement),
+                    game: decodeURIComponent(selectedGameElement.getAttribute("data-game")),
+                    parents: selectedGameElement.getAttribute("data-parents")
+                };
+                if( selectedRecent.sourceSystem === oldSystemName && selectedRecent.game === oldGameName &&
+                    oldParents && selectedRecent.parents === parentsArrayToString(oldParents) && newGameName ) {
+                    selectedRecent.sourceSystem = newSystemName;
+                    selectedRecent.game = newGameName;
+                    if( newParents ) selectedRecent.parents = parentsArrayToString(newParents);
+                }
+                games[currentSystem] = selectedRecent;
+            }
+            continue;
+        }
         var selectedGame = null;
         var selectedParents = null;
         var useNewParents = false;
@@ -2451,6 +2627,8 @@ function getSelectedValues(systemSaveAllowedOnly, noFolders, onlyWithLeafNodes, 
     var highlighted = false;
 
     var currentGameElement = document.querySelector(".system.selected .game.selected");
+    if( currentGameElement ) currentSystem = gameSourceSystem(currentGameElement);
+    else if( currentSystemElement.hasAttribute("data-is-recent") ) currentSystem = Object.keys(systemsDict)[0];
     var gameElementParentsString;
     if( currentGameElement ) gameElementParentsString = currentGameElement.getAttribute("data-parents");
     var excludeArray = systemSaveAllowedOnly ? nonSaveSystems : nonGameSystems;
@@ -2504,13 +2682,13 @@ function getSelectedValues(systemSaveAllowedOnly, noFolders, onlyWithLeafNodes, 
     else {
         // We'll have to use a different system
         var nots = excludeArray.map( el => { return ":not([data-system='" + el + "'])"} ).join("");
-        var selector = ".system" + nots + " .game.selected";
+        var selector = ".system:not([data-is-recent])" + nots + " .game.selected";
         if( noFolders ) {
             selector += ":not([data-is-folder])";
         }
         var anySelectedGameElements = Array.prototype.slice.call(document.querySelectorAll(selector));
         if( onlyWithLeafNodes ) {
-            anySelectedGameElements = anySelectedGameElements.filter( (el) => isLeafElement(el, currentSystem) );
+            anySelectedGameElements = anySelectedGameElements.filter( (el) => isLeafElement(el, gameSourceSystem(el)) );
         }
         var anySelectedGameElement = anySelectedGameElements[0];
         if( anySelectedGameElement ) {
@@ -2534,16 +2712,35 @@ function getSelectedValues(systemSaveAllowedOnly, noFolders, onlyWithLeafNodes, 
  * Open a browser link remotely.
  * @param {string} system - The browser system.
  */
-function openRemoteMediaBrowser( system ) {
+function openRemoteMediaBrowser( system, fromRemoteMode ) {
     var selected = getSelectedValues( null, null, null, true );
     var data = getGamesInFolder( selected.parents, system )[selected.game];
+    if( !data || !data.siteUrl ) return;
     // They may have the GuyStation remote chrome extension installed which allows us to run scripts remotely.
     if( typeof gsExtensionRunScript !== 'undefined' ) {
-        gsExtensionRunScript( data.siteUrl, data.script );
+        gsExtensionRunScript( data.siteUrl, data.script, { returnToGuyStation: !isServer && fromRemoteMode === true } );
     }
     else {
-        window.open(data.siteUrl, "_blank", isServer && new URLSearchParams(window.location.search).has("app_window") ? "noopener" : "");
+        var appWindow = isServer && new URLSearchParams(window.location.search).has("app_window");
+        // With noopener Chrome returns null even after successfully opening the tab.
+        var opened = window.open(data.siteUrl, "_blank", appWindow ? "noopener" : "");
+        if( !opened && !appWindow ) return;
     }
+    recordLocalMediaLaunch(system, selected.game, selected.parents);
+    recordSharedRecentItem(system, selected.game, selected.parents);
+}
+
+function recordLocalMediaLaunch(system, game, parents) {
+    if( rememberLocalLaunch(systemsDict, system, game, parents) ) {
+        redraw(null, null, null, null, null, null, true);
+    }
+}
+
+function recordSharedRecentItem(system, game, parents) {
+    var requestedHash = systemsDictHash;
+    makeRequest("POST", "/recent", { system, game, parents }, function(responseText) {
+        refreshMenuCatalog(responseText, requestedHash);
+    });
 }
 
 /**
@@ -3107,14 +3304,19 @@ function wrapVideoControls(video, title, subtitle, next, previous) {
     return videoContainer;
 }
 
+function getMediaTracks(system, parents) {
+    return removeNotDownloaded(removePlaylists(filterGameTypes(getGamesInFolder(parents, system, true), false)));
+}
+
 /**
  * Display remote media controls.
  * @param {string} [system] - The system to look at instead of the selected system.
  * @param {string} [game] - The game to look at instead of the selected game.
  * @param {Array<string>} [parents] - The parents to look at instead of the selected parents.
  * @param {boolean} [serverLaunched] - True if the modal was launched by the server (will call quitGame when modal closed).
+ * @param {boolean} [fromRemoteMode] - Enable the Home shortcut for a primary local Remote Mode launch.
  */
-function displayRemoteMedia(system, game, parents, serverLaunched) {
+function displayRemoteMedia(system, game, parents, serverLaunched, fromRemoteMode) {
     if( makingRequest && !serverLaunched ) return;
     var selected = getSelectedValues();
     if( system ) selected.system = system;
@@ -3127,10 +3329,7 @@ function displayRemoteMedia(system, game, parents, serverLaunched) {
         return;
     }
 
-    function getTracks() {
-        return removeNotDownloaded(removePlaylists(filterGameTypes(getGamesInFolder(selected.parents, selected.system, true), false)));
-    }
-    var entries = getTracks();
+    var entries = getMediaTracks(selected.system, selected.parents);
     var tracks = Object.keys(entries);
     var isPlaylistMedia = !getGamesInFolder(selected.parents, selected.system, false);
     if( isPlaylistMedia && !isServer ) {
@@ -3182,10 +3381,11 @@ function displayRemoteMedia(system, game, parents, serverLaunched) {
     form.stopTracking = function() {
         clearInterval(watchTimer);
         videoElement.onloadeddata = null;
+        videoElement.onplaying = null;
     };
-    form.playTrack = function(track, entries) {
+    form.playTrack = function(track, entries, openingPlayer) {
         // Keep the video and its controls attached across tracks, including in fullscreen and PiP.
-        entries = entries || getTracks();
+        entries = entries || getMediaTracks(selected.system, selected.parents);
         var entry = entries[track];
         if( !entry ) return;
         form.stopTracking();
@@ -3196,6 +3396,14 @@ function displayRemoteMedia(system, game, parents, serverLaunched) {
         form.querySelector(".current-position").innerText = tracks.indexOf(track) + 1;
         form.querySelector(".max-position").innerText = tracks.length;
         videoElement.setAttribute("data-game", encodeURIComponent(track));
+        if( !serverLaunched ) {
+            videoElement.onplaying = function() {
+                videoElement.onplaying = null;
+                // The CD button already recorded the opening track. Count later tracks when they play.
+                if( !openingPlayer ) recordLocalMediaLaunch(selected.system, track, selected.parents);
+                recordSharedRecentItem(selected.system, track, selected.parents);
+            };
+        }
         videoElement.onloadeddata = function() {
             if( entry.seconds && videoElement.duration - Number(entry.seconds) > SECONDS_ENDED ) videoElement.currentTime = Number(entry.seconds);
             if( videoElement.duration > MIN_VIDEO_DURATION_FOR_TIMESTAMP ) {
@@ -3210,15 +3418,97 @@ function displayRemoteMedia(system, game, parents, serverLaunched) {
         };
         videoElement.src = ["systems", selected.system, "games"].concat(selected.parents, track, entry.rom).map(encodeURIComponent).join("/");
     };
-    form.playTrack(selected.game, entries);
+    form.playTrack(selected.game, entries, true);
  
+    var stopHomeControls;
     launchModal( form, function() { 
+        if( stopHomeControls ) stopHomeControls();
         form.stopTracking();
         if(serverLaunched) { 
             quitGame(); 
         } 
     }, serverLaunched ? true : false );
-    if( form.closest(".modal") && mediaStartsFullscreen() ) requestMediaFullscreen(wrappedVideo);
+    if( form.closest(".modal") ) {
+        if( fromRemoteMode && !serverLaunched && !isServer ) stopHomeControls = enableRemoteMediaHome(form, videoElement);
+        if( mediaStartsFullscreen() && !document.pictureInPictureElement ) {
+            var menuFillsScreen = window.matchMedia("(display-mode: fullscreen)").matches ||
+                (window.screen && window.innerWidth === window.screen.width && window.innerHeight === window.screen.height);
+            // A kiosk already fills the screen. Nesting native fullscreen would swallow the first Escape.
+            if( stopHomeControls && menuFillsScreen ) wrappedVideo.setWindowFullscreen(true);
+            else requestMediaFullscreen(wrappedVideo);
+        }
+        if( !serverLaunched ) recordLocalMediaLaunch(selected.system, selected.game, selected.parents);
+    }
+}
+
+function enableRemoteMediaHome(form, video) {
+    var presses = new Map();
+    var nativeExitTime = null;
+    function fullscreenChanged() {
+        nativeExitTime = document.fullscreenElement || document.webkitFullscreenElement ? null : performance.now();
+    }
+    function forget(source) {
+        var press = presses.get(source);
+        if( press ) clearTimeout(press.timer);
+        presses.delete(source);
+    }
+    function reset() {
+        nativeExitTime = null;
+        presses.forEach(function(press, source) { forget(source); });
+    }
+    function disconnected(event) { forget(event.gamepad.index); }
+    function closePlayer() {
+        if( !document.hasFocus() || !form.closest(".modal") ) return false;
+        video.pause();
+        if( document.pictureInPictureElement === video ) document.exitPictureInPicture().catch(function() {});
+        if( mediaIsFullscreen(form) ) fullscreenRemoteMedia();
+        closeModal(true);
+        return true;
+    }
+    form.remoteModeHome = function(source, down, repeat) {
+        var press = presses.get(source);
+        var now = performance.now();
+        var started = now;
+        if( source === "Escape" ) {
+            if( repeat ) {
+                // Chromium can consume the keydown that ended native fullscreen. A real repeat
+                // confirms that Escape is still being held. An exit alone never counts as a tap.
+                if( nativeExitTime === null || now - nativeExitTime >= QUIT_TIME ) return false;
+                started = nativeExitTime;
+            }
+            nativeExitTime = null;
+        }
+        if( !down ) {
+            if( press && press.down ) {
+                clearTimeout(press.timer);
+                press.down = false;
+            }
+            return false;
+        }
+        if( press && press.down ) return false;
+        if( !repeat && press && press.tapTime !== null && now - press.tapTime <= DOUBLE_TAP_TIME ) return closePlayer();
+        var timer = setTimeout(function() {
+            if( source !== "Escape" ) {
+                var pad = getClientGamepads()[source];
+                if( !pad || pad.connected === false || pad.mapping !== "standard" || !buttonPressed(pad.buttons[16]) ) return;
+            }
+            closePlayer();
+        }, QUIT_TIME - (now - started));
+        presses.set(source, {tapTime: repeat ? null : now, down: true, timer: timer});
+        return false;
+    };
+    window.addEventListener("blur", reset);
+    window.addEventListener("gamepaddisconnected", disconnected);
+    form.addEventListener("fullscreenchange", fullscreenChanged);
+    form.addEventListener("webkitfullscreenchange", fullscreenChanged);
+    return function() {
+        reset();
+        window.removeEventListener("blur", reset);
+        window.removeEventListener("gamepaddisconnected", disconnected);
+        form.removeEventListener("fullscreenchange", fullscreenChanged);
+        form.removeEventListener("webkitfullscreenchange", fullscreenChanged);
+        delete form.remoteModeHome;
+    };
 }
 
 /**
@@ -3248,7 +3538,7 @@ function playNextMedia(offset) {
         var system = video.getAttribute("data-system");
         var game = decodeURIComponent(video.getAttribute("data-game"));
         var parents = parentsStringToArray(video.getAttribute("data-parents"));
-        var parentGameDictEntryGamesKeys = Object.keys(removeNotDownloaded(removePlaylists(filterGameTypes(getGamesInFolder(parents, system, true), false))));
+        var parentGameDictEntryGamesKeys = Object.keys(getMediaTracks(system, parents));
         var elementIndex = parentGameDictEntryGamesKeys.indexOf( game );
         var newIndex = getIndex( elementIndex, parentGameDictEntryGamesKeys, offset );
         var newGame = parentGameDictEntryGamesKeys[newIndex];
@@ -5514,9 +5804,9 @@ function displayPictureInPicture() {
     var selectedSystem = document.querySelector(".system.selected");
     var selectedGame = selectedSystem.querySelector(".game.selected:not([data-status])");
     var addButtonBreak = false;
-    if( selectedSystem && selectedGame && selectedSystem.getAttribute("data-system") == "media" ) {
+    if( selectedSystem && selectedGame && gameSourceSystem(selectedGame) == "media" ) {
         var selected = getSelectedValues();
-        var path = window.location.protocol + "//localhost/" + ["systems", encodeURIComponent(selected.system), "games"].concat(selected.parents).concat([encodeURIComponent(selected.game), encodeURIComponent(getGamesInFolder(selected.parents, selected.system, true)[selected.game].rom)]).join("/");
+        var path = window.location.protocol + "//localhost/" + ["systems", selected.system, "games"].concat(selected.parents, selected.game, getGamesInFolder(selected.parents, selected.system, true)[selected.game].rom).map(encodeURIComponent).join("/");
         form.appendChild( createButton("Use Media", function() {
             pipUrlInput.querySelector("input").value = path;
             pipScript = null;
@@ -5890,17 +6180,14 @@ function translateSymlinks(gameDictEntry, system) {
  */
 function displayAddGame() {
     var form = document.createElement("div");
-    // We don't use selected because we don't need a game for addgame
-    //var selected = getSelectedValues();
+    var selectedSystemElement = document.querySelector(".system.selected");
+    var selectedGameElement = selectedSystemElement.querySelector(".game.selected");
+    var selectedSystem = selectedGameElement ? gameSourceSystem(selectedGameElement) : selectedSystemElement.getAttribute("data-system");
     form.setAttribute("id", "add-game-form");
     form.appendChild( createFormTitle("Add Game") );
-    // the system may be invalid (e.g. browser)
-    var systemMenu = createSystemMenu( document.querySelector(".system.selected").getAttribute("data-system"), false, true, false, false, false );
-    form.appendChild( systemMenu );
-    var selectedSystemElement = systemMenu.querySelector("select");
-    var selectedSystem = selectedSystemElement.options[selectedSystemElement.selectedIndex].value;
-
-    var selectedGameElement = document.querySelector(".system[data-system='"+selectedSystem+"'] .game.selected");
+    var systemMenu = createSystemMenu(selectedSystem, false, true, false, false, false);
+    form.appendChild(systemMenu);
+    selectedSystem = systemMenu.querySelector("select").value;
     var selectedParents = selectedGameElement ? parentsStringToArray(selectedGameElement.getAttribute("data-parents")) : [];
     form.appendChild( createFolderMenu( selectedParents, selectedSystem, false, false, false, false) );
     var gameInput = createGameInput(null, true);
@@ -6951,6 +7238,69 @@ function createToast(message, type, html) {
     }, 0 ); // Set timeout to add the opacity transition
 }
 
+function remoteModeAppliesToSystem(system) {
+    return !isServer && (system === "browser" || system === "media") && window.localStorage.guystationRemoteMode === "true";
+}
+
+function isLocalBrowserLink(siteUrl) {
+    if( !siteUrl ) return false;
+    var url;
+    try { url = new URL(siteUrl, window.location.href); } catch(err) { return false; }
+    if( url.protocol === "file:" ) return true;
+    if( url.protocol !== "http:" && url.protocol !== "https:" ) return false;
+
+    var host = url.hostname.replace(/\.$/, "");
+    if( host === window.location.hostname.replace(/\.$/, "") ) return true;
+    if( host.startsWith("[") ) {
+        return host === "[::1]" || /^\[(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):/.test(host);
+    }
+    if( !host.includes(".") || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".home.arpa") ) return true;
+    // URL normalizes IPv4 literals before we check loopback, private and link-local ranges.
+    if( !/^\d+\.\d+\.\d+\.\d+$/.test(host) ) return false;
+    var octets = host.split(".").map(Number);
+    return host === "0.0.0.0" || octets[0] === 127 || octets[0] === 10 ||
+        (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) ||
+        (octets[0] === 192 && octets[1] === 168) || (octets[0] === 169 && octets[1] === 254);
+}
+
+function remoteModeOpensItemLocally(row) {
+    return !!row && !row.hasAttribute("data-local-link") && remoteModeAppliesToSystem(gameSourceSystem(row));
+}
+
+function localMenuItemLauncher(row, system) {
+    if( !row ) return;
+    if( system === "browser" && !row.hasAttribute("data-is-folder") ) {
+        return function(fromRemoteMode) { openRemoteMediaBrowser(system, fromRemoteMode); };
+    }
+    if( system !== "media" ) return;
+    var game = decodeURIComponent(row.getAttribute("data-game"));
+    var parents = parentsStringToArray(row.getAttribute("data-parents"));
+    var playGroup = row.hasAttribute("data-is-folder") || row.hasAttribute("data-is-playlist");
+    if( playGroup ) {
+        parents.push(game);
+        game = Object.keys(getMediaTracks(system, parents))[0];
+    }
+    if( game ) return function(fromRemoteMode) {
+        if( document.querySelector("#remote-media-form") ) return;
+        autoplayMedia = playGroup;
+        displayRemoteMedia(system, game, parents, false, fromRemoteMode);
+    };
+}
+
+function launchMenuGameOnServer(row) {
+    if( row.hasAttribute("data-status") ) return;
+    var system = gameSourceSystem(row);
+    var game = decodeURIComponent(row.getAttribute("data-game"));
+    var parents = parentsStringToArray(row.getAttribute("data-parents"));
+    if( row.hasAttribute("data-is-folder") ) {
+        if( system !== "media" ) return;
+        parents.push(game);
+        game = Object.keys(getMediaTracks(system, parents))[0];
+        if( !game ) return;
+    }
+    launchGame(system, game, parents, null, remoteModeAppliesToSystem(system));
+}
+
 // A successful launch redraws the menu, so match taps by game path across DOM replacements.
 function activateMenuItem(source, element, selected, clickCount) {
     if( !element || element.hasAttribute("data-status") || element.hasAttribute("data-is-folder") ) {
@@ -6958,10 +7308,10 @@ function activateMenuItem(source, element, selected, clickCount) {
         if( selected && element && element.hasAttribute("data-is-folder") ) document.querySelector("#launch-game").click();
         return;
     }
-    var system = element.closest(".system").getAttribute("data-system");
+    var system = gameSourceSystem(element);
     var game = element.getAttribute("data-game");
     var parents = parentsStringToArray(element.getAttribute("data-parents") || "");
-    if( !game && system === "media" ) {
+    if( !game && (system === "media" || element.closest(".system").hasAttribute("data-is-recent")) ) {
         menuLaunchTaps.delete(source);
         return;
     }
@@ -6975,6 +7325,16 @@ function activateMenuItem(source, element, selected, clickCount) {
     } else {
         tap = { target: target, time: now };
         menuLaunchTaps.set(source, tap);
+    }
+    if( game && remoteModeOpensItemLocally(element) ) {
+        if( selected && !tap.openedLocally && !makingRequest ) {
+            var openLocally = localMenuItemLauncher(element, system);
+            if( openLocally ) {
+                tap.openedLocally = true;
+                openLocally(true);
+            }
+        }
+        return tap;
     }
     if( selected && !tap.launch ) tap.launch = launchGame(system, game, parents);
     if( doubleTap ) requestMenuScreencast(tap);
@@ -6995,17 +7355,24 @@ function requestMenuScreencast(tap) {
  * @param {string} game - The game to launch.
  * @param {Array<string>} parents - The parents of the game to launch.
  * @param {Function} [callback] - The optional callback function.
+ * @param {boolean} [withScreencast] - Open the viewer for an explicit server launch, including on touch clients.
  * @returns {Promise<boolean>} Whether the requested game launched successfully.
  */
-function launchGame( system, game, parents, callback ) {
+function launchGame( system, game, parents, callback, withScreencast ) {
     if( makingRequest ) return Promise.resolve(false);
     return new Promise(function(resolve) {
+        var openedViewer;
         function complete() {
+            if( makingRequest ) { resolve(false); return; }
             startRequest(); // Most other functions do this prior since they need to do other things
             var doLaunch = function() {
                 makeRequest( "POST", "/launch", { "system": system, "game": game, "parents": parents },
                 function( responseText ) {
-                    standardSuccess(responseText, "Game launched", null, null, null, null, null, null, true);
+                    var response = JSON.parse(responseText);
+                    if( response.itemLaunched !== false ) rememberLocalLaunch(response.systems || systemsDict, system, game, parents);
+                    // An idle catalog poll while the viewer is connecting must not close it before launch.
+                    if( openedViewer ) remoteModeViewer = openedViewer;
+                    standardSuccess(response, "Game launched", null, null, null, null, null, null, true);
                     resolve(true);
                     if( callback ) callback();
                 },
@@ -7020,9 +7387,12 @@ function launchGame( system, game, parents, callback ) {
                 autoloadEzProfiles( doLaunch );
             }
         }
-        if( !isServer && window.localStorage.guystationRemoteMode === "true" && !isTouch() ) {
-            screencastAutostarted = true;
-            displayPreferredScreencast(complete, function() { resolve(false); });
+        if( !isServer && (withScreencast || (window.localStorage.guystationRemoteMode === "true" && !isTouch())) ) {
+            var existingViewer = document.querySelector(".modal #remote-screencast-form");
+            displayPreferredScreencast(function() {
+                if( !existingViewer ) openedViewer = document.querySelector(".modal #remote-screencast-form");
+                complete();
+            }, function() { resolve(false); });
         }
         else complete();
     });
@@ -7101,7 +7471,12 @@ function addGame( system, game, file, parents, isFolder, isPlaylist, playlistIte
  */
 function updateGame( oldSystem, oldGame, oldParents, system, game, file, parents, isFolder, isPlaylist, playlistItems, romCandidate, uploadButton ) {
     makeRequest( "PUT", "/game", { "oldSystem": oldSystem, "oldGame": oldGame, "oldParents": JSON.stringify(oldParents), "system": system, "game": game, "file": file ? file : "", "parents": JSON.stringify(parents), "isFolder": isFolder ? isFolder : "", "isPlaylist": isPlaylist ? isPlaylist : "", "playlistItems": JSON.stringify(playlistItems), "romCandidate": romCandidate ? romCandidate : "" }, 
-    function( responseText ) { standardSuccess(responseText, "Game successfully updated", oldSystem, system ? system : oldSystem, oldGame, game ? game: oldGame, oldParents, parents) },
+    function( responseText ) {
+        var newSystem = system || oldSystem;
+        var newGame = game || oldGame;
+        updateLocalRecentPaths([oldSystem].concat(oldParents, oldGame), [newSystem].concat(parents, newGame));
+        standardSuccess(responseText, "Game successfully updated", oldSystem, newSystem, oldGame, newGame, oldParents, parents);
+    },
     function( responseText ) { standardFailure( responseText ) }, true, true, false, uploadButton );
 }
 
@@ -7113,7 +7488,10 @@ function updateGame( oldSystem, oldGame, oldParents, system, game, file, parents
  */
 function deleteGame( system, game, parents ) {
     makeRequest( "DELETE", "/game", { "system": system, "game": game, "parents": parents }, 
-    function( responseText ) { standardSuccess(responseText, "Game successfully deleted", system, null, game, null, parents, null) },
+    function( responseText ) {
+        updateLocalRecentPaths([system].concat(parents, game), null);
+        standardSuccess(responseText, "Game successfully deleted", system, null, game, null, parents, null);
+    },
     function( responseText ) { standardFailure( responseText ) }, false, true );
 }
 
@@ -7172,7 +7550,7 @@ function deleteSave( system, game, save, parents ) {
 
 /**
  * Standard success function for a request.
- * @param {string} responseText - the response from the server - should include the systemsDict from the server.
+ * @param {string|Object} response - The server response, as JSON text or an already parsed object.
  * @param {string} [message] - the message to display.
  * @param {string} [oldSystemName] - the old name of the system if it changed.
  * @param {string} [newSystemName] - the new name of the system if it changed (null if it was deleted).
@@ -7182,8 +7560,8 @@ function deleteSave( system, game, save, parents ) {
  * @param {Array} [newParents] - the new parents if it changed.
  * @param {boolean} [preventModalClose] - true if the modal should not close.
  */
-function standardSuccess( responseText, message, oldSystemName, newSystemName, oldGameName, newGameName, oldParents, newParents, preventModalClose ) {
-    var response = JSON.parse(responseText);
+function standardSuccess( response, message, oldSystemName, newSystemName, oldGameName, newGameName, oldParents, newParents, preventModalClose ) {
+    if( typeof response === "string" ) response = JSON.parse(response);
     if( response.systems ) {
         systemsDict = response.systems;
         systemsDictHash = response.systemsDictHash;
@@ -7611,6 +7989,11 @@ function manageGamepadInput() {
             }
             // Check if we are controlling media
             else if( isMedia ) {
+                if( isMedia.remoteModeHome && gp.mapping === "standard" ) {
+                    // On raw controllers this index can be a D-pad direction.
+                    if( gamepadButtonsPressed[i][16] && isMedia.remoteModeHome(i, true) ) break;
+                    if( !gamepadButtonsDown[i][16] ) isMedia.remoteModeHome(i, false);
+                }
                 // A or Start - will pause/play
                 if( (joyMapping["A"] && joyMapping["A"].filter(el => gamepadButtonsPressed[i][el]).length) || (joyMapping["Start"] && joyMapping["Start"].filter(el => gamepadButtonsPressed[i][el]).length) ) {
                     var video = document.querySelector(".modal #remote-media-form video");
@@ -7735,8 +8118,8 @@ function speechInput() {
                 currentSearch = "";
                 var tempDict = JSON.parse(responseText).systems;
                 var currentSystem = tempDict[document.querySelector(".system.selected").getAttribute("data-system")];
-                getGamesInFolderRecursive( currentSystem.games, arr, [] );
-                var found = lookForMatch( arr, currentSystem.system );
+                if( currentSystem ) getGamesInFolderRecursive(currentSystem.games, arr, []);
+                var found = currentSystem && lookForMatch(arr, currentSystem.system);
                 if( !found ) {
                     var keys = Object.keys(systemsDict);
                     for( var i=0; i<keys.length; i++ ) {

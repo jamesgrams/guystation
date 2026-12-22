@@ -4,7 +4,7 @@ const path = require("path");
 const vm = require("vm");
 const os = require("os");
 const fsExtra = require("fs-extra");
-const { readMetadataFile, selectSaveLink } = require("../src/lib/game-files");
+const { readMetadataFile, selectSaveLink, updateMetadataFile } = require("../src/lib/game-files");
 
 const source = fs.readFileSync(path.join(__dirname, "../src/index.js"), "utf8");
 const games = { Example: { rom: "replacement.sfc" } };
@@ -110,11 +110,12 @@ async function checkLocalCatalog() {
     const deleted = [], warnings = [];
     const catalog = vm.createContext({
         fsExtra, readMetadataFile, generateGameDir: directory, sambaOn: false, MEDIA: "media", METADATA_FILENAME: "metadata.json",
+        SEPARATOR: path.sep, desktopHome: root, eligibleMediaVideo: async () => false,
         generateGameMetaDataLocation: (...args) => path.join(directory(...args), "metadata.json"),
         console: {warn: (...args) => warnings.push(args)}, fetchGameData() {},
         generateSaves: async () => ({savesDict: {}}), deleteGame: async (system, game) => deleted.push(game)
     });
-    for( const name of ["generateGames", "getTotalPlaytime", "launchGame"] ) {
+    for( const name of ["generateGames", "getTotalPlaytime", "launchGame", "generateRomLocation", "launchRomLocation"] ) {
         vm.runInContext(source.match(new RegExp("^ *(?:async )?function " + name + "\\([^]*?^\\}", "m"))[0], catalog);
     }
     try {
@@ -122,7 +123,7 @@ async function checkLocalCatalog() {
         await fsExtra.outputFile(meta("Broken"), "{");
         await fsExtra.outputFile(meta("Wrong format"), "null");
         await fsExtra.outputFile(path.join(root, "Folder", "notes.txt"), "notes");
-        await fsExtra.outputJson(meta("Folder", "Good"), {rom: "good.mp3", sessions: [null, ["100", "120"]]});
+        await fsExtra.outputJson(meta("Folder", "Good"), {rom: "good.mp3", sessions: [null, ["100", "120"]], lastLaunched: 0});
         for( const playlist of ["Mixed", "Unavailable", "Empty"] ) await fsExtra.outputJson(meta(playlist), {isPlaylist: true});
         await fsExtra.symlink("../Folder/Good", path.join(root, "Mixed", "1"));
         await fsExtra.symlink("../Broken", path.join(root, "Mixed", "2"));
@@ -132,6 +133,7 @@ async function checkLocalCatalog() {
         assert.deepStrictEqual(Object.keys(games), ["Folder", "Mixed"]);
         assert.deepStrictEqual(Object.keys(games.Folder.games), ["Good"]);
         assert.strictEqual(games.Folder.playtimeInfo.totalPlaytime, 20);
+        assert.strictEqual(games.Folder.games.Good.lastLaunched, 0);
         assert.deepStrictEqual(Object.keys(games.Mixed.games), ["1"]);
         assert.deepStrictEqual(deleted, ["Empty"]);
         assert.ok(warnings.some(args => args.includes(path.join(root, "Broken"))));
@@ -147,6 +149,73 @@ async function checkLocalCatalog() {
         assert.strictEqual(await launchPlaylist("media", "Mixed"), "1");
         await fsExtra.outputJson(meta("Missing"), {rom: "back.mp3"});
         assert.strictEqual((await scan()).Unavailable.games["1"].rom, "back.mp3");
+
+        const previews = [], probed = [];
+        const separator = "__playlist__";
+        const folder = "Local files", title = "Film (1987)", playlist = "My playlist";
+        const feature = path.join(root, folder, title, "recording");
+        const external = path.join(root, "External movie.mp4");
+        await fsExtra.outputFile(feature, "");
+        await fsExtra.outputFile(external, "");
+        Object.assign(catalog, {
+            PLAYLIST_SEPERATOR: separator, isBrowserOrClone: system => system === "browser",
+            process: {env: {GUYSTATION_TMDB_READ_TOKEN: "test"}},
+            eligibleMediaVideo: async filename => {
+                probed.push(filename);
+                const actual = await fsExtra.realpath(filename).catch(() => null);
+                return actual === feature || actual === external;
+            },
+            updateGameMetaData: (system, game, parents, changes) => updateMetadataFile(meta(...parents, game), changes),
+            mediaPreview: async (url, title, fetch, system) => {
+                previews.push([url, title, fetch, system]);
+                return {tmdb: true, name: title};
+            }
+        });
+        const mediaMetadata = {rom: "recording", seconds: 10, sessions: [[100, 120]]};
+        const previousSource = "https://www.youtube.com/results?search_query=Another+Film";
+        await fsExtra.outputJson(meta(folder, title), {...mediaMetadata, mediaSourceUrl: previousSource});
+        await fsExtra.outputJson(meta("Other item"), {rom: "track.mp3"});
+        await fsExtra.outputJson(meta("Clips", title), {rom: "short.mp4"});
+        await fsExtra.outputJson(meta("External"), {rom: external});
+        await fsExtra.outputJson(meta("In progress"), {rom: "incomplete.mp4", status: "downloading"});
+        await fsExtra.outputJson(meta(playlist), {isPlaylist: true});
+        const alias = ["1", folder, title].join(separator);
+        await fsExtra.symlink(path.join(root, folder, title), path.join(root, playlist, alias));
+        const media = await catalog.generateGames("media", [folder, playlist, "Other item", "Clips", "External", "In progress"], [], false, true);
+        assert.deepStrictEqual(previews.splice(0), [
+            [null, title, true, "media"], [null, title, true, "media"], [null, "External", true, "media"]
+        ]);
+        assert.deepStrictEqual(probed.splice(0), [
+            feature, path.join(root, playlist, alias, "recording"), path.join(root, "Other item", "track.mp3"),
+            path.join(root, "Clips", title, "short.mp4"), external
+        ]);
+        assert.strictEqual(media[folder].games[title].rom, "recording");
+        assert.strictEqual(media[playlist].games[alias].name, title);
+        assert.strictEqual(media.Clips.games[title].tmdb, undefined);
+        assert.strictEqual(media["Other item"].tmdb, undefined);
+        assert.deepStrictEqual(await fsExtra.readJson(meta(folder, title)), mediaMetadata);
+
+        const siteUrl = "https://www.netflix.com/title/80057281";
+        await fsExtra.outputJson(meta("Browser bookmark"), {siteUrl});
+        await catalog.generateGames("browser", ["Browser bookmark", "Other item"], [], false, true);
+        assert.deepStrictEqual(previews.splice(0), [[siteUrl, "Browser bookmark", true, "browser"]]);
+        assert.deepStrictEqual(probed, []);
+        assert.deepStrictEqual(await fsExtra.readJson(meta("Browser bookmark")), {siteUrl});
+
+        const sharedRom = "/home/other/External movie.mp4";
+        await fsExtra.outputJson(meta("Read only"), {rom: sharedRom, mediaSourceUrl: previousSource});
+        catalog.sambaOn = true;
+        let shared = await catalog.generateGames("media", ["Read only"], [], false, true);
+        assert.strictEqual(shared["Read only"].rom, sharedRom);
+        assert.deepStrictEqual(probed.splice(0), [external]);
+        assert.deepStrictEqual(previews.splice(0), [[null, "Read only", false, "media"]]);
+        assert.strictEqual((await fsExtra.readJson(meta("Read only"))).mediaSourceUrl, previousSource);
+
+        catalog.sambaOn = false;
+        catalog.updateGameMetaData = async () => { throw new Error("Permission denied"); };
+        shared = await catalog.generateGames("media", ["Read only"], [], false, true);
+        assert.strictEqual(shared["Read only"].rom, sharedRom);
+        assert.ok(warnings.some(args => args.includes(path.join(root, "Read only"))));
     } finally {
         await fsExtra.remove(root);
     }
