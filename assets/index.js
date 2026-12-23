@@ -737,11 +737,13 @@ function resetBubbleScreenshots() {
 function setMarquee() {
     // Just to be safe
     removeMarquee();
+    document.querySelectorAll(".game-folder button[tabindex='0']").forEach(button => button.tabIndex = -1);
     var selectedGame = document.querySelector(".system.selected .game.selected");
     if( selectedGame ) {
         var selectedFolder = selectedGame.querySelector(".game-folder");
         // marquee for the folder
         if( selectedFolder ) {
+            selectedFolder.querySelectorAll("button").forEach(button => button.tabIndex = 0);
             if( selectedFolder.offsetWidth < selectedFolder.scrollWidth ) {
                 marqueeTimeoutFolder = setTimeout( function() {
                     addMarquee( selectedFolder, selectedGame );
@@ -1620,7 +1622,6 @@ function prepareBookshelf(shelf, track, system, title) {
         var context = (shortcutSystem ? [shelfNames[shortcutSystem] || shortcutSystem] : []).concat(folders).join(" › ");
         row.setAttribute("aria-label", (entry.isFolder ? "Folder, " : "") + name + (context ? ", " + context : "") +
             (entry.playing ? ", Now playing" : ""));
-        row.shelfContext = context;
         if( entry.isFolder ) addBookshelfFolder(row, entry);
         else addBookshelfCover(row, entry);
         if( folders.length && !currentSearch && !shortcutSystem ) {
@@ -1761,11 +1762,19 @@ function showBookshelfSelection(shelf) {
     if( card ) {
         var name = document.createElement("span");
         name.className = "bookshelf-name";
-        name.textContent = card.querySelector(".game-title").textContent;
-        if( card.shelfContext ) {
+        var title = document.createElement("button");
+        title.type = "button";
+        title.className = "bookshelf-title-button";
+        if( card.hasAttribute("data-is-folder") ) title.classList.add("folder-title");
+        title.textContent = card.querySelector(".game-title").textContent;
+        name.appendChild(title);
+        var source = card.getAttribute("data-source-system");
+        var parents = parentsStringToArray(card.dataset.parents);
+        if( source || parents.length ) {
+            name.classList.add("with-path");
             var context = document.createElement("span");
             context.className = "bookshelf-context";
-            context.textContent = " " + card.shelfContext;
+            appendFolderPath(context, source || shelf.dataset.system, parents, shelfNames[source] || source, " › ");
             name.appendChild(context);
         }
         caption.appendChild(name);
@@ -1869,6 +1878,9 @@ function clickBookshelf(event) {
     if( disableMenuControls ) return;
     var root = event.currentTarget;
     var control = event.target.closest(".bookshelf-game, .bookshelf-heading button");
+    if( event.target.closest(".bookshelf-title-button") ) {
+        control = event.target.closest(".system").querySelector(".bookshelf-game.selected");
+    }
     var previous = root.shelfFocusTap;
     root.shelfFocusTap = null;
     // Follow a moving shelf on a double-click. On a settled shelf the next cover
@@ -1958,7 +1970,7 @@ function draw( startSystem ) {
         if( recentSystem ) {
             var selection = startSystem && startSystem.games && startSystem.games[systemKey];
             for( var entry of recentSystem.entries ) {
-                var shortcut = createGameElement(entry.system, entry.game, entry.parents, [entry.system].concat(entry.parents));
+                var shortcut = createGameElement(entry.system, entry.game, entry.parents, entry.system);
                 shortcut.setAttribute("data-source-system", entry.system);
                 if( selection && selection.sourceSystem === entry.system && selection.game === entry.game.game && selection.parents === shortcut.getAttribute("data-parents") ) {
                     shortcut.classList.add("selected");
@@ -2010,6 +2022,8 @@ function draw( startSystem ) {
     var startIndex = Math.max(0, startSystem ? systemKeys.indexOf(startSystem.system) : -1);
     if( bookshelf ) drawBookshelves(systemElements, startIndex);
     else drawCarousel(systemElements, startIndex);
+    // Classic rows handle their own clicks and the carousel clones them. Catch folder links first.
+    document.getElementById("systems").addEventListener("click", goToTitleFolder, true);
 
     document.querySelector("#ip").innerText = ip;
     toggleButtons();
@@ -2045,6 +2059,7 @@ function enableBookshelfScrolling(root) {
         if( disableMenuControls || event.ctrlKey ) return;
         root.pannedTrack = null;
         if( event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY) ) {
+            if( event.target.closest(".bookshelf-context") ) return;
             var track = event.target.closest(".bookshelf-track");
             interruptScroll(track);
             // At a row boundary a diagonal wheel can pass its Y delta to the library.
@@ -2119,7 +2134,7 @@ function enableBookshelfScrolling(root) {
                 root.pannedTrack = swipe.track;
             } else interruptScroll();
         }
-        if( swipe.axis === "x" && root.pannedTrack ) return; // Native pan, including fling velocity.
+        if( swipe.axis === "x" && (root.pannedTrack || event.target.closest(".bookshelf-context")) ) return; // Native pan, including fling velocity.
         if( event.cancelable ) event.preventDefault();
         if( swipe.axis === "y" && !swipe.moved && Math.abs(dy) >= TOUCH_NEEDED ) {
             swipe.moved = true;
@@ -2281,6 +2296,10 @@ function drawCarousel(systemElements, startIndex) {
     selectCarouselSystem(systemElements[startIndex], true);
 
     systemsElementNew.onkeydown = function(event) {
+        if( event.target.closest(".folder-link") && (event.key === "Enter" || event.key === " ") ) {
+            event.stopPropagation();
+            return;
+        }
         if( disableMenuControls || !event.target.matches(".system.selected > img[role='button']") ) return;
         if( event.key === "Enter" || event.key === " " ) {
             event.preventDefault();
@@ -2308,7 +2327,43 @@ function handleRemoteMode() {
     }
 }
 
-function createGameElement(system, game, parents, labelParents) {
+function appendFolderPath(container, system, parents, sourceLabel, separator) {
+    if( sourceLabel ) container.append(sourceLabel);
+    var path = [system];
+    parents.forEach(function(folder, index) {
+        if( sourceLabel || index ) container.append(separator);
+        var button = document.createElement("button");
+        button.type = "button";
+        button.className = "folder-link";
+        path.push(folder);
+        button.dataset.folderPath = parentsArrayToString(path);
+        button.textContent = folder;
+        if( container.classList.contains("game-folder") ) button.tabIndex = -1;
+        container.appendChild(button);
+    });
+}
+
+function goToTitleFolder(event) {
+    var link = event.target.closest(".folder-link");
+    if( !link ) return;
+    event.stopPropagation();
+    if( disableMenuControls || !link.closest(".system.selected") || link.closest(".game.above") ) return;
+    var path = parentsStringToArray(link.dataset.folderPath);
+    var system = path.shift();
+    var folder = path.pop();
+    var start = generateStartSystem();
+    start.system = system;
+    start.games[system] = {game: folder, parents: parentsArrayToString(path)};
+    start.openFolders[system].push({game: folder, parents: path});
+    clearSearch();
+    menuLaunchTaps.clear();
+    draw(start);
+    var target = document.querySelector(".system.selected .game.selected");
+    if( !target.hasAttribute("tabindex") ) target.tabIndex = -1;
+    target.focus({preventScroll: true});
+}
+
+function createGameElement(system, game, parents, sourceLabel) {
     // Create an element for the game
     var gameElement = document.createElement("div");
     gameElement.classList.add("game");
@@ -2316,11 +2371,11 @@ function createGameElement(system, game, parents, labelParents) {
     gameElement.setAttribute("data-parents", parentsArrayToString( parents ) );
     if( system === "browser" && isLocalBrowserLink(game.siteUrl) ) gameElement.setAttribute("data-local-link", "");
 
-    if( labelParents.length ) {
-        var folderText = labelParents.join(" > ");
+    if( !isBookshelfView() && (sourceLabel || parents.length) ) {
         var folderElement = document.createElement("div");
         folderElement.classList.add("game-folder");
-        folderElement.innerText = folderText + " >";
+        appendFolderPath(folderElement, system, parents, sourceLabel, " > ");
+        folderElement.append(" >");
         gameElement.appendChild(folderElement);
     }
     var gameTitleDiv = document.createElement("div");
@@ -2420,7 +2475,7 @@ function populateGames(system, games, startSystem, gamesElement, hidden, parents
         // Get the game object
         var game = games[gamesKeys[j]];
 
-        var gameElement = createGameElement(system, game, curParents, curParents);
+        var gameElement = createGameElement(system, game, curParents);
 
         var rowHidden = currentSearch ? !termsMatch(currentSearch, menuGameTitle(game)) : hidden;
         var tempHidden = true;

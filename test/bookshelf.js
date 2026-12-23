@@ -106,6 +106,114 @@ async function checkBookshelfHeader(page) {
     }
 }
 
+async function checkTitleNavigation(page, launches) {
+    const parent = "Archive & Shows > 1";
+    const path = ["Folder", parent];
+    const originalLaunches = launches.length;
+    for (const [view, shortcut] of [["bookshelf", "local-recent"], ["classic", "recent"]]) {
+        await page.evaluate(({view, shortcut, path}) => {
+            // The same folder name exists in two branches. Its punctuation is part of the name.
+            for (const branch of ["Folder", "Folder Plus"]) {
+                systemsDict.nes.games[branch].games[path[1]] = {game: path[1], isFolder: true, games: {}};
+            }
+            systemsDict.nes.games.Folder.games[path[1]].games.Feature = {game: "Feature", lastLaunched: Date.now()};
+            rememberLocalLaunch(systemsDict, "nes", "Feature", path);
+            clearSearch();
+            localStorage.guystationMenuView = view;
+            const start = generateStartSystem();
+            start.system = shortcut;
+            start.games[shortcut] = {sourceSystem: "nes", game: "Feature", parents: parentsArrayToString(path)};
+            start.openFolders.nes = [{game: "Folder Plus", parents: []}];
+            draw(start);
+        }, {view, shortcut, path});
+        const area = ".system.selected " + (view === "bookshelf" ? ".bookshelf-title .bookshelf-context" : ".game.selected .game-folder");
+        const buttons = area + " button";
+        assert.deepStrictEqual(await page.$$eval(buttons, els => els.map(el => el.textContent)), path);
+        const links = await page.$$(buttons);
+        await links[1].focus();
+        await page.keyboard.press(view === "bookshelf" ? "Enter" : "Space");
+        async function expectFolder(name, parents) {
+            await page.waitForFunction((name, parents) => {
+                const row = document.querySelector(".system.selected[data-system='nes'] .game.selected");
+                return row && row.classList.contains("children-showing") && decodeURIComponent(row.dataset.game) === name &&
+                    row.dataset.parents === parentsArrayToString(parents);
+            }, {}, name, parents);
+            assert(await page.$(".system.selected [data-game='Folder%20Plus'].children-showing"));
+        }
+        await expectFolder(parent, ["Folder"]);
+        assert(await page.evaluate(() => document.activeElement.matches(".system.selected .game.selected")));
+        if (view === "bookshelf") {
+            await page.hover(".system.selected .bookshelf-name > button");
+            assert.strictEqual(await page.$eval(".system.selected .bookshelf-name > button", el => getComputedStyle(el).textDecorationLine), "none");
+            await page.click(".system.selected .bookshelf-name > button");
+            assert.strictEqual(await page.$(".system.selected .game.selected.children-showing"), null);
+        }
+        await page.click(buttons);
+        await expectFolder("Folder", []);
+        // Click each ancestor directly from the same game's path.
+        for (const [index, folder] of path.entries()) {
+            await page.type("#search", "Feature");
+            await page.waitForSelector(".system.selected .game.selected[data-game='Feature']");
+            const link = buttons + ":nth-of-type(" + (index + 1) + ")";
+            await page.hover(link);
+            assert.strictEqual(await page.$eval(link, el => getComputedStyle(el).textDecorationLine), "none");
+            await page.click(link);
+            await expectFolder(folder, path.slice(0, index));
+            assert.strictEqual(await page.$eval("#search", input => input.value), "");
+        }
+        assert.strictEqual(launches.length, originalLaunches);
+    }
+    await page.evaluate(path => {
+        localStorage.guystationMenuView = "bookshelf";
+        const start = generateStartSystem();
+        start.system = "nes";
+        start.games.nes = {game: "Feature", parents: parentsArrayToString(path)};
+        draw(start);
+    }, path);
+    await page.click(".system.selected .bookshelf-name > button");
+    await page.waitForFunction(() => !makingRequest);
+    assert.deepStrictEqual(launches.slice(originalLaunches), [{system: "nes", game: "Feature", parents: path}]);
+}
+
+async function checkNarrowTitle(page, swipe) {
+    await page.setViewport({width: 375, height: 667, isMobile: true, hasTouch: true});
+    await page.waitForSelector(".system.selected");
+    const folders = ["Adventure Collection", "Original Episodes", "Season One"];
+    await page.evaluate(({folders, title}) => {
+        localStorage.guystationMenuView = "bookshelf";
+        const start = generateStartSystem();
+        start.system = "nes";
+        start.games.nes = {game: title, parents: parentsArrayToString(folders)};
+        start.openFolders.nes = [];
+        let entries = systemsDict.nes.games;
+        for (const [index, name] of folders.entries()) {
+            entries[name] = {game: name, isFolder: true, games: {}};
+            start.openFolders.nes.push({game: name, parents: folders.slice(0, index)});
+            entries = entries[name].games;
+        }
+        entries[title] = {game: title};
+        draw(start);
+    }, {folders, title: longTitle});
+    const trail = ".system.selected .bookshelf-context";
+    const bounds = await page.$eval(trail, el => {
+        el.scrollIntoView({block: "center"});
+        const rect = el.getBoundingClientRect(), title = el.parentElement.querySelector(".bookshelf-title-button");
+        return {x: rect.right - 6, y: rect.top + rect.height / 2, width: rect.width, overflow: el.scrollWidth - el.clientWidth,
+            titleWidth: title.getBoundingClientRect().width};
+    });
+    assert(bounds.width > 30 && bounds.titleWidth > 30 && bounds.overflow > 0, "Both the long title and scrollable path should be visible");
+    for (let i = 0; i < 8; i++) {
+        if (await page.$eval(trail, el => el.scrollLeft + el.clientWidth >= el.scrollWidth - 1)) break;
+        await swipe({x: bounds.x, y: bounds.y}, 12 - bounds.width, 0);
+    }
+    await page.waitForFunction(selector => {
+        const el = document.querySelector(selector);
+        return el.scrollLeft > 0 && el.scrollLeft + el.clientWidth >= el.scrollWidth - 1;
+    }, {}, trail);
+    await page.tap(trail + " button:last-of-type");
+    await page.waitForSelector(".system.selected .game.selected.children-showing[data-game='Season%20One']");
+}
+
 async function run() {
     const launches = [];
     const stationSettings = {windowed: false, dedicatedMenuWindow: false, motionDetectGame: null};
@@ -1348,6 +1456,8 @@ async function run() {
         await page.focus(classicSteamHeading);
         await page.keyboard.press("Enter");
         await checkLaunch(steamLibrary);
+        await checkTitleNavigation(page, launches);
+        await checkNarrowTitle(page, swipe);
         assert.deepStrictEqual(errors, []);
     } finally {
         if (browser) await browser.close();

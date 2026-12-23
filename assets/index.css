@@ -214,6 +214,25 @@ h1 {
     font-size: 40%;
 }
 
+.folder-link, .bookshelf-title-button {
+    display: inline;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    font: inherit;
+    color: inherit;
+    text-align: inherit;
+    cursor: pointer;
+}
+
+.system:not(.selected) .game-folder, .game.above .game-folder {
+    pointer-events: none;
+}
+
+.bookshelf-title-button:not(.folder-title):hover, .bookshelf-title-button:not(.folder-title):focus-visible {
+    text-decoration: underline;
+}
+
 .game-folder + .game-title {
     font-size: 75%;
 }
@@ -1768,13 +1787,27 @@ body {
     opacity: 1;
     visibility: visible;
 }
-.bookshelf-name {
+.bookshelf-name { display: block; }
+.bookshelf-title-button {
     display: -webkit-box;
     -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
+    -webkit-line-clamp: var(--shelf-title-lines, 2);
+    max-width: 100%;
+    min-width: 0;
     overflow: hidden;
 }
-.bookshelf-context { margin-left: 0.65em; color: #c1bab2; font-size: 0.8em; }
+.bookshelf-name.with-path { display: flex; align-items: baseline; }
+.bookshelf-context {
+    flex: none;
+    max-width: 55%;
+    margin-left: 0.65em;
+    color: #c1bab2;
+    font-size: 0.8em;
+    white-space: nowrap;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: thin;
+}
 .bookshelf-details {
     display: flex;
     gap: 1em;
@@ -1838,7 +1871,7 @@ body {
 @media (max-height: 350px) and (orientation: landscape) {
     .bookshelf-mode { --shelf-caption-height: calc(2.25 * var(--shelf-caption-size) + 2px); }
     .bookshelf-shelf.selected .bookshelf-title:not(:empty) { margin-top: 3px; }
-    .bookshelf-name { -webkit-line-clamp: 1; }
+    .bookshelf-name { --shelf-title-lines: 1; }
 }
 
 @media (prefers-reduced-motion: no-preference) {

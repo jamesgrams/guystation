@@ -211,7 +211,7 @@ function mockMenuSelection(client) {
     return function select(system, game, parents, displayedSystem = client.isServer ? system : "local-recent") {
         const entry = client.getGamesInFolder(parents, system, true)[game];
         const recent = displayedSystem !== system;
-        const row = client.createGameElement(system, entry, parents, recent ? [system, ...parents] : parents);
+        const row = client.createGameElement(system, entry, parents, recent ? system : null);
         if( recent ) row.setAttribute("data-source-system", system);
         const systemElement = {getAttribute: () => displayedSystem, querySelector: () => row,
             hasAttribute: name => recent && name === "data-is-recent"};
