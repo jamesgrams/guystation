@@ -1,0 +1,211 @@
+const assert = require("assert");
+const {EventEmitter} = require("events");
+const os = require("os");
+const path = require("path");
+const vm = require("vm");
+const axios = require("axios");
+const express = require("express");
+const fs = require("fs-extra");
+const multer = require("multer");
+const {readMetadataFile, updateMetadataFile} = require("../src/lib/game-files");
+const {launchSteamSession, launchSteamLibrary} = require("../src/lib/steam-session");
+
+const source = fs.readFileSync(path.join(__dirname, "../src/index.js"), "utf8");
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function until(check) {
+    const deadline = Date.now() + 1500;
+    while (!await check()) {
+        if (Date.now() > deadline) throw new Error("Timed out waiting for the server state");
+        await wait(10);
+    }
+}
+
+// Run the production Express routes without starting the station's desktop, input devices or network services.
+function loadServer(context) {
+    for (const name of [
+        "getData", "deleteKeyRecursive", "getTotalPlaytime", "updateGameMetaData", "recordItemLaunch",
+        "writeResponse", "writeActionResponse", "writeLockedResponse", "manualQuitConflict", "isBeingPlayed",
+        "isBrowserOrClone", "getGameDictEntry", "launchGame", "launchSteam", "quitGame", "blankCurrentGame",
+        "startUpdatePlaytime", "stopUpdatePlaytime", "goHome", "pauseGame", "rejectSteamEdit",
+        "setMultipleControls", "setControls"
+    ]) {
+        const match = source.match(new RegExp("^ *(?:async )?function " + name + "\\([^]*?^\\}", "m"));
+        assert(match, name);
+        vm.runInContext(match[0], context);
+    }
+    const routes = /^app\.(get|post|put|patch|delete|use)\("(\/[^"]+)"/gm;
+    let match;
+    while ((match = routes.exec(source))) {
+        if (!["/data", "/launch/check", "/launch", "/quit", "/home", "/game", "/save", "/controls", "/controls-multiple", "/recent"].includes(match[2])) continue;
+        const end = match[1] === "use" ? source.indexOf(";", match.index) + 1 : source.indexOf("\n});", match.index) + 4;
+        vm.runInContext(source.slice(match.index, end), context);
+    }
+}
+
+async function run() {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "guystation-steam-api-"));
+    const games = ["10", "20"].map(appId => ({appId, name: "Title " + appId, launcher: "native", steamRoot: dir}));
+    const windows = new Set(), dispatched = [], focused = [];
+    let allowClose = true, rejectDispatch = false, menuFocus = 0;
+    const platform = {
+        readAccount: async name => ({name, uid: 1000}),
+        async inspectGame(id) {
+            return {alive: windows.has(id), windows: windows.has(id) ? [{id}] : []};
+        },
+        async inspectLibrary() {
+            return {alive: windows.has("library"), windows: windows.has("library") ? [{id: "library"}] : []};
+        },
+        async dispatch(account, launcher, id) {
+            assert.deepStrictEqual([account.name, launcher], ["player", "native"]);
+            if (rejectDispatch) throw new Error("Steam needs sign-in");
+            dispatched.push(id);
+            windows.add(id === null ? "library" : id);
+            return new EventEmitter();
+        },
+        close: async id => { if (allowClose) windows.delete(id); },
+        minimize: async id => windows.delete(id),
+        activate: async id => focused.push(id),
+        sleep: wait, startupTimeout: 100, quitTimeout: 35, pollInterval: 5
+    };
+    const app = express();
+    app.use(express.json());
+    const uploads = path.join(dir, "uploads");
+    const systems = path.join(dir, "systems");
+    const history = path.join(dir, "steam-history.json");
+    const noop = () => {};
+    const state = vm.createContext({
+        app, fs, fsExtra: fs, upload: multer({dest: uploads}), steamHistoryPath: history, SYSTEMS_DIR_FULL: systems,
+        steamLibrary: {scan: async () => games, getClient: async () => ({launcher: "native", steamRoot: dir})},
+        launchSteamSession: options => launchSteamSession(options, platform),
+        launchSteamLibrary: options => launchSteamLibrary(options, platform),
+        readMetadataFile, updateMetadataFile, desktopAccount: {username: "player"}, desktopHome: dir,
+        setInterval, clearInterval, setTimeout, pcChangeLoop: null, WATCH_FOLDERS_INTERVAL: 1, UPDATE_PLAYTIME_INTERVAL: 2000,
+        currentEmulator: null, currentGame: null, currentSystem: null, currentParentsString: null, currentGameStart: null,
+        currentPlaytimeInterval: null, recordCurrentPlaytime: null, steamCatalogRevision: null, systemsDict: {},
+        catalogPreviewsChanged: false, clientSocketIds: [], hash: require("object-hash"), requestLocked: false,
+        sambaOn: false, SEPARATOR: "/", MEDIA: "media", BROWSER: "browser", properResolution: true, dedicatedMenuWindow: true,
+        fullscreenPip: false, pipWindowParent: null, IP: "127.0.0.1", SUCCESS: "success", FAILURE: "failure",
+        HTTP_OK: 200, HTTP_SEMANTIC_ERROR: 422, HTTP_TEMPORARILY_UNAVAILABLE: 503,
+        ERROR_MESSAGES: {gameBeingPlayed: "Quit first", genericError: "Unexpected failure", noGame: "Unknown game"},
+        menuPage: {isClosed: () => false, bringToFront: async () => menuFocus++}, menuPageIsActive: () => false,
+        stopFullscreenChecks: noop, saveCurrentResolution: noop, ensurePipNotFullscreen: noop, updateTwitchStream: noop, updateMute: noop,
+        syncPipWindow: noop, disableQuitMotionDetectGameOnIdle: noop, ensureProperResolution: noop,
+        blankOnboardInstance: noop, pauseRemoteMedia: noop,
+        console: {log: noop, warn: noop, error: console.error}
+    });
+    let server;
+    try {
+        await fs.ensureDir(systems);
+        loadServer(state);
+        server = app.listen(0, "127.0.0.1");
+        await new Promise((resolve, reject) => server.once("listening", resolve).once("error", reject));
+        const api = axios.create({baseURL: "http://127.0.0.1:" + server.address().port, proxy: false,
+            validateStatus: () => true});
+        async function request(method, url, data, status = 200, headers) {
+            const result = await api.request({method, url, data, headers});
+            assert.strictEqual(result.status, status, method + " " + url + ": " + JSON.stringify(result.data));
+            if (status === 422) {
+                assert(result.data.message && result.data.message !== state.ERROR_MESSAGES.genericError, url);
+                if (url === "/save" || url === "/game") assert(/Manage Steam games and saves/.test(result.data.message));
+                if (url.startsWith("/controls")) assert(/Steam Input/.test(result.data.message));
+            }
+            return result.data;
+        }
+        const first = {system: "steam", game: "10", parents: []};
+        const second = {...first, game: "20"};
+        const catalog = (await request("get", "/data")).systems;
+        assert(catalog.steam.readOnly);
+        assert.strictEqual(catalog.steam.games["10"].title, "Title 10");
+        for (const game of ["", 10, "10/restart", "30"]) {
+            await request("post", "/launch", {...first, game}, 422);
+        }
+        await request("post", "/launch", {...first, parents: ["folder"]}, 422);
+        assert.deepStrictEqual(dispatched, []);
+
+        const started = await request("post", "/launch", first);
+        assert.strictEqual(started.itemLaunched, true);
+        const item = started.systems.steam.games["10"];
+        assert(item.playing && item.lastLaunched && item.playtimeInfo.totalSessions === 1);
+        await request("post", "/launch/check", second, 422);
+        await request("post", "/launch", {...second, requireManualQuit: true}, 422);
+        await request("post", "/launch", {system: "steam", game: null, parents: [], requireManualQuit: true}, 422);
+        assert.deepStrictEqual(dispatched, ["10"]);
+        assert((await request("post", "/home", {})).didPause);
+        assert.strictEqual(menuFocus, 1);
+        assert(windows.has("10"));
+        await request("post", "/launch/check", first);
+        const resumed = await request("post", "/launch", {...first, requireManualQuit: true});
+        assert.strictEqual(resumed.systems.steam.games["10"].playtimeInfo.totalSessions, 2);
+        assert.deepStrictEqual(dispatched, ["10"]);
+        assert.deepStrictEqual(focused, ["10", "10"]);
+
+        allowClose = false;
+        await request("post", "/quit", {}, 422);
+        await request("post", "/launch", second, 422);
+        assert.deepStrictEqual(dispatched, ["10"]);
+        assert(state.currentEmulator.running);
+        allowClose = true;
+        const switched = await request("post", "/launch", second);
+        assert.strictEqual(switched.systems.steam.games["10"].playing, undefined);
+        assert(switched.systems.steam.games["20"].playing);
+        assert.deepStrictEqual([...windows], ["20"]);
+        const stopped = await request("post", "/quit", {});
+        assert.strictEqual(stopped.systems.steam.games["20"].playing, undefined);
+        assert.strictEqual(state.currentEmulator, null);
+        assert.deepStrictEqual([...windows], []);
+        rejectDispatch = true;
+        const launchHistory = await fs.readJson(history);
+        await request("post", "/launch", first, 422);
+        assert.deepStrictEqual(await fs.readJson(history), launchHistory);
+        rejectDispatch = false;
+        await request("post", "/launch", first);
+        const focusBeforeExit = menuFocus;
+        windows.delete("10"); // The game exits from its own menu.
+        await until(() => menuFocus > focusBeforeExit);
+        assert.strictEqual(state.currentEmulator, null);
+        assert(!(await request("get", "/data")).systems.steam.games["10"].playing);
+
+        const beforeEdit = await fs.readJson(history);
+        for (const method of ["post", "put", "patch", "delete"]) {
+            await request(method, "/save", first, 422);
+        }
+        for (const method of ["post", "put", "delete"]) {
+            await request(method, "/game", first, 422);
+        }
+        await request("put", "/game", {...first, oldSystem: "steam", system: "nes"}, 422);
+        await request("put", "/game", {...first, oldSystem: "nes"}, 422);
+        const body = "--upload\r\nContent-Disposition: form-data; name=\"system\"\r\n\r\nsteam\r\n" +
+            "--upload\r\nContent-Disposition: form-data; name=\"file\"; filename=\"ignored.bin\"\r\n\r\ndata\r\n--upload--\r\n";
+        await request("post", "/game", body, 422, {"Content-Type": "multipart/form-data; boundary=upload"});
+        await until(async () => (await fs.readdir(uploads)).length === 0);
+        await request("post", "/controls", {systems: ["steam"], values: {}}, 422);
+        await request("post", "/controls-multiple", {controllers: [{systems: ["steam"], values: {}, controller: 0}]}, 422);
+        await request("post", "/recent", first, 422);
+        assert.deepStrictEqual(await fs.readJson(history), beforeEdit);
+        assert.deepStrictEqual(await fs.readdir(systems), []);
+
+        // The system heading opens the desktop Library even with an empty shelf.
+        const library = {system: "steam", game: null, parents: []};
+        state.steamLibrary.scan = async () => [];
+        const opened = await request("post", "/launch", library);
+        assert.strictEqual(opened.itemLaunched, false);
+        assert.strictEqual(opened.systems.steam.playing, true);
+        assert.deepStrictEqual(opened.systems.steam.games, {});
+        assert.strictEqual(state.currentGameStart, null);
+        await request("post", "/home", {});
+        await request("post", "/launch", {...library, requireManualQuit: true});
+        assert.strictEqual(focused[focused.length - 1], "library");
+        const closed = await request("post", "/quit", {});
+        assert(!closed.systems.steam.playing);
+        assert.deepStrictEqual(await fs.readJson(history), beforeEdit);
+        state.steamLibrary.getClient = async () => null;
+        await request("post", "/launch", library, 422);
+    } finally {
+        clearInterval(state.currentPlaytimeInterval);
+        if (server) await new Promise(resolve => server.close(resolve));
+        await fs.remove(dir);
+    }
+}
+
+run().catch(err => { console.error(err); process.exitCode = 1; });

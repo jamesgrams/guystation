@@ -117,7 +117,7 @@ async function writeExistingMetadata(target, content) {
 // read/modify/write operation ordered, including updates through those aliases.
 let lastMetadataWrite = Promise.resolve();
 
-function updateMetadataFile(filename, changes) {
+function updateMetadataFile(filename, changes, createIfMissing = false) {
     const operation = lastMetadataWrite.then(async () => {
         let existing = true;
         let metadata = {};
@@ -126,7 +126,7 @@ function updateMetadataFile(filename, changes) {
         } catch(err) {
             if( err.code !== "ENOENT" ) throw err;
             // A playtime tick must not recreate a game that was removed.
-            if( typeof changes === "function" ) return false;
+            if( typeof changes === "function" && !createIfMissing ) return false;
             existing = false;
         }
         Object.assign(metadata, typeof changes === "function" ? changes(metadata) : changes);

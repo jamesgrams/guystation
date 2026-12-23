@@ -9,6 +9,7 @@ igdb.json
 twitch.json
 twitch-stream.json
 settings.json
+steam-history.json
 browser-gamepad.json
 systems/stream/stream-info.json
 systems_tmp/*

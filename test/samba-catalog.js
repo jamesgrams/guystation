@@ -21,7 +21,8 @@ const server = vm.createContext({
         snes: { config: { files: ["/srv/storage/.config/snes9x/snes9x.conf"] }, games },
         ps2: { command: "/srv/storage/pcsx2/bin/PCSX2", games: {} }
     } } }) },
-    currentSystem: null, systemsDict: {}, hash: JSON.stringify
+    currentSystem: null, systemsDict: {}, hash: JSON.stringify,
+    steamLibrary: {scan: async () => null}, steamCatalogRevision: undefined
 });
 for( const name of ["getData", "readSystemMetadata", "deleteKeyRecursive", "getGameDictEntry", "generateSaves", "getCurrentSave"] ) {
     const fn = source.match(new RegExp("^(?:async )?function " + name + "\\([^]*?^\\}", "m"));
@@ -35,6 +36,26 @@ async function run() {
     assert.strictEqual(server.systemsDict.snes.games.Example.rom, "replacement.sfc");
     assert.deepStrictEqual(Object.keys(server.systemsDict), ["snes", "ps2"]);
     assert.strictEqual(server.sambaCatalogHash, "server-revision");
+
+    // The storage machine's Steam games must never appear on a different player.
+    const remoteCatalog = server.axios.get;
+    server.axios.get = async () => {
+        const result = await remoteCatalog();
+        result.data.systems.steam = {readOnly: true, games: {"100": {game: "100", title: "Storage only"}}};
+        return result;
+    };
+    server.steamLibrary.scan = async () => [{appId: "101", name: "Installed here", launcher: "snap", coverPath: "/private/cache/art.jpg"}];
+    Object.assign(server, {readMetadataFile: async () => ({"101": {lastLaunched: 789}}), steamHistoryPath: "history",
+        getTotalPlaytime: () => ({}), isBeingPlayed: () => false});
+    await server.getData();
+    assert.strictEqual(server.systemsDict.steam.readOnly, true);
+    assert.deepStrictEqual(Object.keys(server.systemsDict.steam.games), ["101"]);
+    const installed = server.systemsDict.steam.games["101"];
+    assert.strictEqual(installed.title, "Installed here");
+    assert.strictEqual(installed.lastLaunched, 789);
+    assert.strictEqual(installed.cover.url, "/steam/art/101");
+    assert(!JSON.stringify(installed).includes("/private/"));
+    server.steamLibrary.scan = async () => null;
 
     // The storage station can rename or remove the current game between refreshes.
     server.fsExtra.readFile = () => { throw new Error("Unchanged metadata was read again"); };

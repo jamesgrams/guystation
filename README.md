@@ -31,6 +31,8 @@ GuyStation is designed to run on Ubuntu (working on version 18.04) and to basica
 7. Connect and setup any controllers or other devices that you want to use to control the emulators. 
 8. Add games and have fun! You should be able to access the GuyStation frontend on any device within the same network by going to the IP that GuyStation displays in your browser.
 
+Both setup methods install Steam. To play Steam games, [sign in once on the GuyStation](#steam).
+
 With the server menu focused, press **F11** to enter or leave fullscreen. In the dedicated menu window, open **More → Power** and choose **Enter fullscreen** or **Exit fullscreen**.
 
 ## Supported Systems
@@ -50,6 +52,7 @@ With the server menu focused, press **F11** to enter or leave fullscreen. In the
 * PSP
 * Sega Genesis
 * SNES
+* Steam (installed games and demos)
 
 ## Extras
 
@@ -117,6 +120,7 @@ With the server menu focused, press **F11** to enter or leave fullscreen. In the
     * The same unpack feature with candidates in `Update Game` takes place for DOS games, but there is no installer to watch for those.
 * Picture-in-Picture Mode
     * You can play an online video (e.g. YouTube) while you use GuyStation. Simply click the PIP Button under "More" in the menu and enter the URL of the page containing the video and click Apply. You can also choose whether to mute the game or the video in PIP mode. Once you are done, use the Stop button to leave PIP mode. You can switch between the video and the game being muted by selecting one and clicking Apply without entering a value for the URL field.
+    * For Prime Video, sign in using GuyStation’s browser and paste the movie or episode link into PiP. If the title page asks you to press **Play** or **Resume**, do that in the browser window that opens. GuyStation waits up to 30 seconds for the player. The title and browser must support Picture-in-Picture.
     * While not the most intuitive way, you can also mute the game without playing a video in PIP mode by leaving the URL blank, having "Mute Game" selected, and clicking "Apply". You can then unmute everything by clicking "Stop". This is helpful if you want to listen to something not controlled by GuyStation and play a game - perhaps you have multiple monitors to do this.
 * Messaging
     * You can send messages between users of GuyStation through the messaging interface. This feature is available by opening the menu and clicking the envelope icon under "More".
@@ -239,6 +243,18 @@ Additionally, if you change the screenshot key, it will always include the Ctrl 
 ### Sega Genesis (BlastEm)
 This version of BlastEm changes the default screenshot key to S. Additionally, it removes the default mapping of escape to quitting the emulator.
 
+### Steam
+
+On an existing GuyStation, run `bash scripts/install-steam.sh` from the GuyStation folder to add Steam. Quick and Full Build run this step for you. GuyStation supports the native Linux client and Canonical’s Steam Snap. [Steam for Linux requirements](https://github.com/ValveSoftware/steam-for-linux#hardware-and-software-requirements)
+
+1. On the GuyStation that will run the games, open **Steam** from Ubuntu’s applications menu as your usual desktop user. For the Snap, you can also run `snap run steam` in a desktop terminal. Let Steam finish its first update.
+2. Sign in to your Steam account and complete Steam Guard if prompted. Select **Remember me** if you want Steam to stay signed in after a reboot.
+3. In Steam’s **Library**, choose a game and click **Install**. When the download finishes, return to GuyStation. The game appears on its Steam shelf automatically.
+
+On older Ubuntu 18.04 stations, Steam’s first update may report “Couldn't set up the Steam Runtime.” Close the error, run `bash scripts/install-steam.sh` again from the GuyStation folder, then reopen Steam.
+
+The read-only shelf includes games and demos installed in any Steam library on that station. Select a cover to play, or click the selected Steam system icon to open the desktop Library. Manage installations in Steam. Steam and the game handle controllers and saves. **Home** returns to GuyStation and stops counting playtime. The game may keep running until you choose **Quit**.
+
 ## Backwards Compatibility
 Some emulators have Backwards compability. From what I understand, VisualBoyAdvance-M supports Game Boy Color and Game Boy Games (like the Game Boy Advance). Use the PlayStation 1 menu for PCSX-Reloaded and the PlayStation 2 menu for PCSX2. Dolphin could be thought of as a Wii emulator with backwards compability for the GameCube (like the Wii), however they are two seperate menu options since the Wii requires some extra commands due to the structure it uses for save games. Citra does not support DS games.
 
@@ -356,6 +372,8 @@ Multiple monitor support may be limited. GuyStation will aim to use the primary 
 ## Credits and Special Thanks
 
 Game cover artwork comes from [IGDB](https://www.igdb.com/). Movie and series posters come from [The Movie Database (TMDB)](https://www.themoviedb.org/).
+
+Steam covers come from the local Steam library. The Steam shelf icon comes from [Font Awesome Free](https://fontawesome.com/license/free).
 
 [![The Movie Database (TMDB)](assets/tmdb.svg)](https://www.themoviedb.org/)
 

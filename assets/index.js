@@ -440,7 +440,7 @@ var navigating = false;
 var sendString = "";
 var activePageId = null;
 var nonGameSystems = [];
-var nonSaveSystems = ["browser", "media","pc", "dos"];
+var nonSaveSystems = ["browser", "media","pc", "dos", "steam"];
 var keyboardMenuRepeat = {};
 var gamepadMenuRepeats = [];
 var gamepadPollTimeout;
@@ -579,7 +579,7 @@ function displayGamePreview() {
         var currentParents = parentsStringToArray(currentGameElement.getAttribute("data-parents"));
         var games = getGamesInFolder(currentParents, currentSystem);
         var gameDictEntry = games && games[currentGame];
-        var previewName = gameDictEntry && (gameDictEntry.name || (gameDictEntry.favicon && currentGame));
+        var previewName = gameDictEntry && (gameDictEntry.name || gameDictEntry.title || (gameDictEntry.favicon && currentGame));
         if( previewName && gameDictEntry.cover && gameDictEntry.cover.url ) {
             var cover = gameDictEntry.cover;
             var previewKey = JSON.stringify([currentSystem, currentParents, currentGame, cover.url, cover.width, cover.height,
@@ -1494,9 +1494,14 @@ function gameSourceSystem(element) {
     return element.hasAttribute("data-source-system") ? element.getAttribute("data-source-system") : element.closest(".system").getAttribute("data-system");
 }
 
+// Installed Steam titles use a permanent AppID for launch, selection and recent history.
+function menuGameTitle(entry) {
+    return entry.title || entry.game;
+}
+
 const shelfNames = { "3ds": "Nintendo 3DS", browser: "Browser", dos: "DOS", gba: "Game Boy Advance",
     media: "Media", n64: "Nintendo 64", nds: "Nintendo DS", nes: "NES", ngc: "GameCube", pc: "PC",
-    ps1: "PlayStation", ps2: "PlayStation 2", psp: "PSP", sg: "Sega Genesis", snes: "Super Nintendo", wii: "Wii" };
+    ps1: "PlayStation", ps2: "PlayStation 2", psp: "PSP", sg: "Sega Genesis", snes: "Super Nintendo", steam: "Steam", wii: "Wii" };
 
 function addBookshelfFolder(row, folder) {
     var covers = new Map();
@@ -1542,7 +1547,7 @@ function addBookshelfFolder(row, folder) {
 function addBookshelfCover(row, entry) {
     var fallback = document.createElement("span");
     fallback.className = "bookshelf-fallback";
-    fallback.textContent = entry.game;
+    fallback.textContent = menuGameTitle(entry);
     row.appendChild(fallback);
     if( !entry.cover || !entry.cover.url ) return;
     var image = document.createElement("img");
@@ -1608,9 +1613,10 @@ function prepareBookshelf(shelf, track, system, title) {
         row.tabIndex = -1;
         var shortcutSystem = row.getAttribute("data-source-system");
         var parents = row.getAttribute("data-parents");
-        var name = decodeURIComponent(row.getAttribute("data-game"));
+        var game = decodeURIComponent(row.getAttribute("data-game"));
         var folders = parentsStringToArray(parents);
-        var entry = getGamesInFolder(folders, shortcutSystem || system)[name];
+        var entry = getGamesInFolder(folders, shortcutSystem || system)[game];
+        var name = menuGameTitle(entry);
         var context = (shortcutSystem ? [shelfNames[shortcutSystem] || shortcutSystem] : []).concat(folders).join(" › ");
         row.setAttribute("aria-label", (entry.isFolder ? "Folder, " : "") + name + (context ? ", " + context : "") +
             (entry.playing ? ", Now playing" : ""));
@@ -1755,7 +1761,7 @@ function showBookshelfSelection(shelf) {
     if( card ) {
         var name = document.createElement("span");
         name.className = "bookshelf-name";
-        name.textContent = decodeURIComponent(card.getAttribute("data-game"));
+        name.textContent = card.querySelector(".game-title").textContent;
         if( card.shelfContext ) {
             var context = document.createElement("span");
             context.className = "bookshelf-context";
@@ -1901,7 +1907,7 @@ function draw( startSystem ) {
     finishBookshelfFolders(document.getElementById("systems"));
     var bookshelf = isBookshelfView();
     document.body.classList.toggle("bookshelf-mode", bookshelf);
-    var systemKeys = Object.keys(systemsDict);
+    var systemKeys = Object.keys(systemsDict).sort();
     var recentSystems = new Map();
     if( !currentSearch ) {
         function addRecentSystem(id, title, entries) {
@@ -1933,10 +1939,17 @@ function draw( startSystem ) {
         if( system && system.playing ) systemElement.classList.add("playing");
 
         // Get the icon
-        var icon = recentSystem ? recentSystem.icon : "/systems/" + systemKey + "/icon.png";
+        var icon = "/systems/" + systemKey + "/icon.png";
+        if( recentSystem ) icon = recentSystem.icon;
+        else if( systemKey === "steam" ) icon = "/assets/steam.svg";
         var img = document.createElement("img");
         img.setAttribute("src", icon);
-        img.alt = recentSystem ? recentSystem.title : systemKey;
+        img.alt = recentSystem ? recentSystem.title : shelfNames[systemKey] || systemKey;
+        if( !bookshelf && systemKey === "steam" ) {
+            img.setAttribute("role", "button");
+            img.setAttribute("aria-label", "Open Steam library");
+            img.tabIndex = -1;
+        }
         systemElement.appendChild(img);
 
         // Create the element for the list of games
@@ -2265,7 +2278,19 @@ function drawCarousel(systemElements, startIndex) {
     } );
 
     // Add the selected class
-    systemElements[startIndex].classList.add("selected");
+    selectCarouselSystem(systemElements[startIndex], true);
+
+    systemsElementNew.onkeydown = function(event) {
+        if( disableMenuControls || !event.target.matches(".system.selected > img[role='button']") ) return;
+        if( event.key === "Enter" || event.key === " " ) {
+            event.preventDefault();
+            event.stopPropagation();
+            if( !event.repeat ) activateMenuItem("keyboard", event.target, true);
+        } else if( event.key.startsWith("Arrow") ) {
+            // Menu navigation returns keyboard control to the selected game.
+            event.target.blur();
+        }
+    };
 
     document.querySelector("#systems").replaceWith(systemsElementNew);
 }
@@ -2300,7 +2325,7 @@ function createGameElement(system, game, parents, labelParents) {
     }
     var gameTitleDiv = document.createElement("div");
     gameTitleDiv.classList.add("game-title");
-    gameTitleDiv.innerText = game.game;
+    gameTitleDiv.innerText = menuGameTitle(game);
     gameElement.appendChild(gameTitleDiv);
 
     if(game.percent) {
@@ -2371,19 +2396,16 @@ function populateGames(system, games, startSystem, gamesElement, hidden, parents
     var gamesKeys = Object.keys(games);
 
     // sort
-    if( window.localStorage.guystationMenuSort === SORT_PLAYTIME || window.localStorage.guystationMenuSort == SORT_RECENT) {
-        gamesKeys = gamesKeys.sort( function(a,b) {
-            var gameA = games[a];
-            var gameB = games[b];
-            var playtimeA = gameA.playtimeInfo[window.localStorage.guystationMenuSort];
-            var playtimeB = gameB.playtimeInfo[window.localStorage.guystationMenuSort];
-            if( playtimeA < playtimeB ) return 1;
-            if( playtimeA > playtimeB ) return -1;
-            if( a < b ) return -1;
-            if( a > b ) return 1;
-            return 0;
-        } );
-    }
+    var sort = window.localStorage.guystationMenuSort;
+    var byTime = sort === SORT_PLAYTIME || sort === SORT_RECENT;
+    if( byTime || system === "steam" ) gamesKeys.sort(function(a, b) {
+        if( byTime ) {
+            var score = ((games[b].playtimeInfo || {})[sort] || 0) - ((games[a].playtimeInfo || {})[sort] || 0);
+            if( score ) return score;
+        }
+        if( system === "steam" ) return menuGameTitle(games[a]).localeCompare(menuGameTitle(games[b]));
+        return a < b ? -1 : a > b ? 1 : 0;
+    });
 
     var startGameIndex = startSystem && startSystem.games && startSystem.games[system] ? gamesKeys.indexOf(startSystem.games[system].game) : 0;
     var startGameParentsString = startSystem && startSystem.games && startSystem.games[system] && startSystem.games[system].parents ? startSystem.games[system].parents : "";
@@ -2400,7 +2422,7 @@ function populateGames(system, games, startSystem, gamesElement, hidden, parents
 
         var gameElement = createGameElement(system, game, curParents, curParents);
 
-        var rowHidden = currentSearch ? !termsMatch(currentSearch, game.game) : hidden;
+        var rowHidden = currentSearch ? !termsMatch(currentSearch, menuGameTitle(game)) : hidden;
         var tempHidden = true;
         // A restored or moved selection must be visible through its exact ancestor folders.
         if( !currentSearch && game.isFolder && startSystem.system === system && startGameParentsString ) {
@@ -2827,10 +2849,9 @@ function toggleButtons() {
         screencastButton.classList.add("inactive");
     }
 
-    // Only allow save configuration menus and update/delete game menus if there is at least one game
-    var anyGame = document.querySelector(".system .game");
-    var anySave = document.querySelector(".game .current-save")
-    //var anyGameNotFolder = document.querySelector(".game:not([data-is-folder])");
+    var readOnly = systemsDict[sourceSystem] && systemsDict[sourceSystem].readOnly;
+    var editableGame = !readOnly && Object.values(systemsDict).some(system => !system.readOnly && Object.keys(system.games).length);
+    var anySave = !readOnly && document.querySelector(".game .current-save");
     var updateGameButton = document.getElementById("update-game");
     var deleteGameButton = document.getElementById("delete-game");
     var addSaveButton = document.getElementById("add-save");
@@ -2839,7 +2860,7 @@ function toggleButtons() {
     var deleteSaveButton = document.getElementById("delete-save");
     var joypadConfigButton = document.getElementById("joypad-config");
     //var messagingButton = document.getElementById("messaging");
-    if( !anyGame ) {
+    if( !editableGame ) {
         updateGameButton.onclick = null; 
         updateGameButton.classList.add("inactive");
         deleteGameButton.onclick = null;
@@ -2872,8 +2893,14 @@ function toggleButtons() {
         deleteSaveButton.classList.remove("inactive");
     }
     
-    // Always allow add game
-    document.getElementById("add-game").onclick = function(e) { e.stopPropagation(); if( !document.querySelector("#add-game-form") ) displayAddGame(); };
+    var addGameButton = document.getElementById("add-game");
+    if( readOnly ) {
+        addGameButton.onclick = null;
+        addGameButton.classList.add("inactive");
+    } else {
+        addGameButton.onclick = function(e) { e.stopPropagation(); if( !document.querySelector("#add-game-form") ) displayAddGame(); };
+        addGameButton.classList.remove("inactive");
+    }
  
     // Always allow joypad config
     joypadConfigButton.onclick = function(e) { e.stopPropagation(); if( !document.querySelector("#joypad-config-form") ) displayJoypadConfig(); };
@@ -3038,7 +3065,8 @@ function generateStartSystem( oldSystemName, newSystemName, oldGameName, newGame
         }
         games[systems[i].getAttribute("data-system")] = { "game": selectedGame, "parents": newParents && useNewParents ? parentsArrayToString( newParents ) : selectedParents };
         
-        var systemGames = systemsDict[systems[i].getAttribute("data-system")].games;
+        var source = systemsDict[systems[i].getAttribute("data-system")];
+        var systemGames = source && source.games;
         if( systemGames ) {
             var arr =[];
             // We need to update this to take into account updated folder names and deleted items
@@ -3071,6 +3099,11 @@ function getIndex( index, arr, offset ) {
     }
 }
 
+function selectCarouselSystem(system, selected) {
+    system.classList.toggle("selected", selected);
+    if( system.dataset.system === "steam" ) system.firstElementChild.tabIndex = selected ? 0 : -1;
+}
+
 /**
  * Move the menu a given number of spaces.
  * @param {number} spaces - The number of spaces to move the menu.
@@ -3080,7 +3113,7 @@ function moveMenu( spaces ) {
     // Modulo the number of spaces to move if beyond the list size
     spaces = spaces % (expandCountLeft + expandCountRight + 1);
     // The currently selected system is no longer selected
-    document.querySelector(".system.selected").classList.remove("selected");
+    selectCarouselSystem(document.querySelector(".system.selected"), false);
     // Get all the systems
     var systems = document.querySelectorAll(".system");
     for( var i=0; i<systems.length; i++ ) {
@@ -3109,7 +3142,7 @@ function moveMenu( spaces ) {
 
         // If this element's offset is 0, it is now selected
         if( offset == 0 ) {
-            systems[i].classList.add("selected");
+            selectCarouselSystem(systems[i], true);
         }
         // Set the offset
         systems[i].style.transform = "translateX( calc( -50% + "+(offset)+"px ) )translateY(-50%)";
@@ -3225,9 +3258,10 @@ function isLeafElement(element, system) {
  * @param {boolean} noFolders - True if we should exclude all folders from consideration - the current save will not be returned without it.
  * @param {boolean} onlyWithLeafNodes - True if we should only allow leaf nodes (empty folders or games).
  * @param {boolean} noExcludeArray - True if there should be no exclude array.
+ * @param {boolean} editableOnly - Only choose games that GuyStation can edit.
  * @returns {Object} an object with selected values.
  */
-function getSelectedValues(systemSaveAllowedOnly, noFolders, onlyWithLeafNodes, noExcludeArray) {
+function getSelectedValues(systemSaveAllowedOnly, noFolders, onlyWithLeafNodes, noExcludeArray, editableOnly) {
     var currentSystemElement = document.querySelector(".system.selected");
     var currentSystem = currentSystemElement.getAttribute("data-system");
     var currentGame = "";
@@ -3242,6 +3276,7 @@ function getSelectedValues(systemSaveAllowedOnly, noFolders, onlyWithLeafNodes, 
     if( currentGameElement ) gameElementParentsString = currentGameElement.getAttribute("data-parents");
     var excludeArray = systemSaveAllowedOnly ? nonSaveSystems : nonGameSystems;
     if( noExcludeArray ) excludeArray = [];
+    if( editableOnly ) excludeArray = excludeArray.concat(Object.keys(systemsDict).filter(key => systemsDict[key].readOnly));
     if( currentGameElement && !excludeArray.includes(currentSystem) 
         && (!noFolders || !currentGameElement.hasAttribute("data-is-folder")) 
         && (!onlyWithLeafNodes || isLeafElement(currentGameElement, currentSystem) ) ) {
@@ -6383,7 +6418,8 @@ function displaySettings() {
         var motionDetectInput = motionDetectGameLabel.querySelector("input");
         var motionDetectSection = document.createElement("div");
         var selected = ( json.motionDetectGame && json.motionDetectGame.system && json.motionDetectGame.game && json.motionDetectGame.parents ) ? json.motionDetectGame : getSelectedValues();
-        motionDetectSection.appendChild( createSystemMenu( selected.system, false, false, true, false, true ) );
+        if( !systemsDict[selected.system] ) selected = getSelectedValues();
+        motionDetectSection.appendChild( createSystemMenu( selected.system, false, false, true, false, true, false, false, false, true ) );
         motionDetectSection.appendChild( createFolderMenu( selected.parents, selected.system, false, false, true, true ) );
         motionDetectSection.appendChild( createGameMenu( selected.game, selected.system, false, false, selected.parents, true ) );
         if( !json.motionDetectGame ) motionDetectSection.classList.add("hidden");
@@ -6735,7 +6771,7 @@ function displayAddSave() {
  */
 function displayDeleteGame() {
     var form = document.createElement("div");
-    var selected = getSelectedValues(null, null, true);
+    var selected = getSelectedValues(null, null, true, false, true);
     form.setAttribute("id", "delete-game-form");
     form.appendChild( createFormTitle("Delete Game") );
     form.appendChild( createSystemMenu( selected.system, false, true, true, false, false, true ) );
@@ -6775,7 +6811,7 @@ function displayConfirm( message, yesCallback, noCallback ) {
  */
 function displayUpdateGame() {
     var form = document.createElement("div");
-    var selected = getSelectedValues();
+    var selected = getSelectedValues(false, false, false, false, true);
     var selectedGame = getGamesInFolder(selected.parents, selected.system)[selected.game];
     var mediaOnly = false;
     if( selectedGame.isPlaylist ) mediaOnly = true;
@@ -6933,10 +6969,11 @@ function folderContainsRealGames(games) {
  * @param {boolean} [onlyWithLeafNodes] - True if we only want to show "leaf nodes" (only impacts the game menu) - i.e. empty folders or games - if onlyWithGames is true (which it should be when this is), then we won't ever selected a leaf node as a folder, so that's why it is only needed for the game menu.
  * @param {boolean} [mediaOnly] - True if we want the only system to be media.
  * @param {boolean} [displaySaveOld] - Alter the label for the save to say current.
+ * @param {boolean} [includeReadOnly] - Include installed games in a launch-target picker.
  * @returns {HTMLElement} A select element containing the necessary keys wrapped by a label.
  */
-function createSystemMenu( selected, old, required, onlyWithGames, onlySystemsSupportingSaves, onlyWithRealGames, onlyWithLeafNodes, mediaOnly, displaySaveOld ) {
-    var systemsKeys = Object.keys(systemsDict).filter( (element) => !nonGameSystems.includes(element) );
+function createSystemMenu( selected, old, required, onlyWithGames, onlySystemsSupportingSaves, onlyWithRealGames, onlyWithLeafNodes, mediaOnly, displaySaveOld, includeReadOnly ) {
+    var systemsKeys = Object.keys(systemsDict).sort().filter(key => !nonGameSystems.includes(key) && (includeReadOnly || !systemsDict[key].readOnly));
     if( mediaOnly ) systemsKeys = ["media"];
     if( onlySystemsSupportingSaves ) {
         systemsKeys = systemsKeys.filter( (element) => !nonSaveSystems.includes(element) );
@@ -7092,7 +7129,9 @@ function createGameMenu( selected, system, old, required, parents, onlyWithRealG
         }
         games = newObj;
     }
-    return createMenu( selected, Object.keys(games), (old ? "old-" : "") + "game-select", (old ? "Current " : "") + "Game: ", function() {
+    var keys = Object.keys(games);
+    if( system === "steam" ) keys.sort((a, b) => menuGameTitle(games[a]).localeCompare(menuGameTitle(games[b])));
+    var menu = createMenu( selected, keys, (old ? "old-" : "") + "game-select", (old ? "Current " : "") + "Game: ", function() {
         var game = this.options[this.selectedIndex].value;
         var modal = document.querySelector(".modal");
         var system = modal.querySelector("#system-select");
@@ -7115,6 +7154,10 @@ function createGameMenu( selected, system, old, required, parents, onlyWithRealG
         ensureRomInputAndPlaylistSelectIsDisplayedOrHidden( modal, old );
         
     }, required );
+    if( system === "steam" ) {
+        for( var option of menu.querySelector("select").options ) option.text = menuGameTitle(games[option.value]);
+    }
+    return menu;
 }
 
 /**
@@ -8064,8 +8107,8 @@ function launchGame( system, game, parents, callback, withScreencast, previousMe
                     resolve(false);
                 });
             };
-            // Don't set any controls if we are streaming from another device
-            if( peerConnections.length && isServer ) doLaunch();
+            // Steam uses Steam Input. A connected server already applied the viewing device's controls.
+            if( system === "steam" || (peerConnections.length && isServer) ) doLaunch();
             else {
                 autoloadEzProfiles( doLaunch );
             }
@@ -8813,7 +8856,7 @@ function speechInput() {
             game = game.replace(/full\s?screen$/,"");
             function lookForMatch( gameEntries, system ) {
                 for( var i=0; i<gameEntries.length; i++ ) {
-                    if( termsMatch(game, gameEntries[i].game) ) {
+                    if( termsMatch(game, menuGameTitle(gameEntries[i])) ) {
                         launchGame( system, gameEntries[i].game, gameEntries[i].parents, function() {
                             if( doFullscreen ) requestMediaFullscreen(document.querySelector(".modal #remote-media-form .video-container"));
                         } );

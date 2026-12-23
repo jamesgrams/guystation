@@ -1253,6 +1253,102 @@ async function run() {
             else await page.mouse.click(point.x, point.y);
             await checkLaunch({system: "snes", game: name, parents: []});
         }
+
+        // Steam is discovered after the directory-backed systems, including Wii.
+        systems.wii = {games: {}};
+        systems.steam = {system: "steam", readOnly: true, games: {
+            "10": {game: "10", title: "Zeta", cover},
+            "70": {game: "70", title: "Alpha", lastLaunched: Date.now()}
+        }};
+        await page.goto("http://guystation.invalid/");
+        await page.waitForSelector(card("steam", "70"));
+        const lastSystems = ["snes", "steam", "wii"];
+        assert.deepStrictEqual(await page.$$eval(".bookshelf-shelf", shelves => shelves.map(shelf => shelf.dataset.system).slice(-3)), lastSystems);
+        assert.deepStrictEqual(await page.evaluate(() => {
+            const picker = createSystemMenu("steam", false, false, false, false, false, false, false, false, true);
+            return Array.from(picker.querySelector("select").options, option => option.value).slice(-3);
+        }), lastSystems);
+        // Steam AppIDs are permanent keys. Use the game's name for display, search and sorting.
+        await page.evaluate(() => {
+            delete localStorage.guystationMenuSort;
+            delete localStorage.guystationRemoteMode;
+            const start = generateStartSystem();
+            start.system = "steam";
+            start.games.steam = {game: "70", parents: ""};
+            draw(start);
+        });
+        assert.deepStrictEqual(await page.$$eval(scope("steam") + " .game-title", rows => rows.map(el => el.textContent)), ["Alpha", "Zeta"]);
+        assert.strictEqual(await page.$eval(scope("steam") + " .bookshelf-name", el => el.textContent), "Alpha");
+        assert.strictEqual(await page.$eval(card("steam", "70") + " .bookshelf-fallback", el => el.textContent), "Alpha");
+        assert.strictEqual(await page.$eval(scope("steam") + " .bookshelf-heading img", el => el.complete && el.naturalWidth > 0), true);
+        assert.strictEqual(await page.$(scope("steam") + " .current-save"), null);
+        assert(await page.evaluate(() => ["add-game","update-game","delete-game","add-save","change-save","update-save","delete-save"]
+            .every(id => !document.getElementById(id).onclick)));
+        const steamLibrary = {system: "steam", game: null, parents: []};
+        const steamHeading = scope("steam") + " .bookshelf-heading button";
+        const waitForSeparateClick = () => page.waitForFunction(() => !menuLaunchTaps.has("pointer") ||
+            performance.now() - menuLaunchTaps.get("pointer").time > DOUBLE_TAP_TIME);
+        // Select the shelf first. Clicking or activating its heading opens the library;
+        // the selected game still launches directly by AppID.
+        await page.click(scope("wii") + " .bookshelf-heading button");
+        await checkPointerFocus("wii");
+        await page.click(steamHeading);
+        await checkPointerFocus("steam");
+        await page.click(steamHeading);
+        await checkLaunch(steamLibrary);
+        await waitForSeparateClick();
+        await page.focus(steamHeading);
+        await page.keyboard.press("Enter");
+        await checkLaunch(steamLibrary);
+        await page.focus(card("steam", "70"));
+        await page.keyboard.press("Enter");
+        await checkLaunch({system: "steam", game: "70", parents: []});
+        const shortcuts = [".system[data-system='recent']", ".system[data-system='local-recent']"];
+        for (const shelf of shortcuts) {
+            assert.strictEqual(await page.$eval(shelf + " .game[data-source-system='steam'][data-game='70'] .game-title", el => el.textContent), "Alpha");
+        }
+        const checks = await page.evaluate(() => {
+            currentSearch = "Alpha";
+            redraw(null, null, null, null, null, null, true);
+            const result = Array.from(document.querySelectorAll(".system[data-system='steam'] .bookshelf-game:not(.hidden)"), row => row.dataset.game);
+            const editSystems = createSystemMenu("nes").querySelector("select").options;
+            const motionGames = createGameMenu("70", "steam", false, false, []).querySelector("select").options;
+            return [result, Array.from(editSystems).some(option => option.value === "steam"), Array.from(motionGames, option => [option.value, option.text])];
+        });
+        assert.deepStrictEqual(checks, [["70"], false, [["70", "Alpha"], ["10", "Zeta"]]]);
+        await page.evaluate(() => {
+            localStorage.guystationMenuView = "classic";
+            redraw();
+        });
+        assert.strictEqual(await page.$eval(".system.selected .game.selected .game-title", el => el.textContent), "Alpha");
+        const classicSteamHeading = ".system.selected[data-system='steam'] > img[role='button']";
+        assert.strictEqual(await page.$eval(classicSteamHeading, el => el.tabIndex), 0);
+        await waitForSeparateClick();
+        await page.click(classicSteamHeading);
+        await checkLaunch(steamLibrary);
+        await page.focus(classicSteamHeading);
+        await page.keyboard.press("Space");
+        await checkLaunch(steamLibrary);
+        await page.keyboard.press("Enter");
+        await checkLaunch({system: "steam", game: "70", parents: []});
+        await page.focus(classicSteamHeading);
+        await page.keyboard.press("ArrowRight");
+        await page.waitForSelector(scope("wii") + ".selected");
+        assert.strictEqual(await page.$(".system[data-system='steam'] > img[tabindex='0']"), null);
+        // An empty install still has a Library to open.
+        systems.steam.games = {};
+        await page.reload();
+        await page.waitForSelector(".system[data-system='steam'] > img");
+        await page.evaluate(() => {
+            const start = generateStartSystem();
+            start.system = "steam";
+            draw(start);
+        });
+        assert.strictEqual(await page.$(".system.selected .game"), null);
+        await page.focus(classicSteamHeading);
+        await page.keyboard.press("Enter");
+        await checkLaunch(steamLibrary);
+        assert.deepStrictEqual(errors, []);
     } finally {
         if (browser) await browser.close();
         await new Promise(resolve => io.close(resolve));

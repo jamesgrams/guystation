@@ -11,6 +11,9 @@ const fs = require('fs');
 const fsExtra = require('fs-extra');
 const { findLaunchRom, selectSaveLink, readMetadataFile, updateMetadataFile } = require("./lib/game-files");
 const {createMediaPreviews} = require("./lib/media-previews");
+const {createPipVideo} = require("./lib/pip-video");
+const {createSteamLibrary} = require("./lib/steam-library");
+const {launchSteamSession, launchSteamLibrary} = require("./lib/steam-session");
 const {eligibleMediaVideo} = require("./lib/media-video");
 const {gameSearchQuery, gameFallbackQuery, selectGameMatch, preferredGamePlatform} = require("./lib/igdb");
 const util = require('util');
@@ -85,6 +88,9 @@ const SEPARATOR = path.sep;
 const PLAYLIST_SEPERATOR = "2wt21ionvmae7ugc10bme9"; // make sure this is the same value as on the frontend - don't let this start with 0
 const METADATA_FILENAME = "metadata.json";
 const SYSTEMS_DIR_FULL = WORKING_DIR + SEPARATOR + SYSTEMS_DIR;
+const steamLibrary = createSteamLibrary(desktopHome);
+const steamHistoryPath = path.join(WORKING_DIR, "steam-history.json");
+let steamCatalogRevision;
 let catalogPreviewsChanged = false;
 const mediaPreview = createMediaPreviews(path.join(SYSTEMS_DIR_FULL, "media", "previews"), () => { catalogPreviewsChanged = true; });
 const SUCCESS = "success";
@@ -282,7 +288,6 @@ const HOTKEY_PAD_KEY = "Hotkeys";
 const SNES_MANUAL_CONTROLLER = "Joypad 0";
 const SCREENSHOT_CONTROL = "Screenshot";
 const WATCH_FOLDERS_INTERVAL = 3000;
-const VIDEO_SELECTOR_TIMEOUT = 8000;
 const BLANK_PAGE = "about:blank";
 const CHROME_NAME = /application\.name = \"(Google )?Chrom/;
 const MUTE_MODES = {
@@ -291,9 +296,6 @@ const MUTE_MODES = {
     browser: "browser",
     all: "all"
 }
-const PIP_LOAD_TIME = 100;
-const TRY_PIP_INTERVAL = 100;
-const PIP_READY_TIMEOUT = 20000;
 const ENSURE_MUTE_TIMEOUT_TIME = 6000;
 const LEFT = "left";
 const RIGHT = "right";
@@ -465,6 +467,7 @@ let dedicatedMenuWindow = false;
 let stoppingGuystation = false;
 let hotwordRecording = null;
 let pipPage = null;
+let pipVideo = null;
 let pipWindowParent = 0;
 let muteMode = null;
 let previousMuteMode = MUTE_MODES.none;
@@ -537,6 +540,15 @@ app.get( "/sw.js", (request, response) => response.sendFile(SW_FILE) );
 staticApp.use( "/"+ASSETS_DIR+"/", express.static(ASSETS_DIR) );
 staticApp.use( "/"+SYSTEMS_DIR+"/", express.static(SYSTEMS_DIR) );
 staticApp.get( "/sw.js", (request, response) => response.sendFile(SW_FILE) );
+for( const router of [app, staticApp] ) {
+    router.get("/steam/art/:id", async (request, response) => {
+        try {
+            const cover = await steamLibrary.readCover(request.params.id);
+            if( cover ) return response.type(cover.type).send(cover.data);
+        } catch(err) { console.warn("Could not read Steam artwork", err.message); }
+        response.sendStatus(404);
+    });
+}
 
 app.use( express.json({limit: '20000mb'}) );
 
@@ -580,13 +592,14 @@ app.post("/launch", async function(request, response) {
         requestLocked = true;
         try {
             // Library edits go to the Samba server. Resolve this launch from its latest catalog.
-            if( sambaOn && request.body.game ) await refreshSambaLaunchData();
+            if( sambaOn && request.body.game && request.body.system !== "steam" ) await refreshSambaLaunchData();
             // Another client may have launched a game since this browser checked.
             let errorMessage = request.body.requireManualQuit === true && manualQuitConflict(request.body);
             if( !errorMessage ) errorMessage = await launchGame( request.body.system, request.body.game, null, request.body.parents );
             // A native emulator can exit or fail to spawn while its window is being activated.
-            const running = currentEmulator === true || (currentEmulator && currentEmulator.pid &&
-                currentEmulator.exitCode === null && !currentEmulator.signalCode);
+            const running = currentEmulator && (currentEmulator === true || (currentSystem === "steam"
+                ? currentEmulator.running
+                : currentEmulator.pid && currentEmulator.exitCode === null && !currentEmulator.signalCode));
             const itemLaunched = Boolean(!errorMessage && request.body.game && currentSystem === request.body.system && running);
             if( itemLaunched ) {
                 await recordItemLaunch(request.body.system, request.body.game, request.body.parents)
@@ -658,6 +671,7 @@ app.post("/home", async function(request, response) {
 });
 
 // Add a save
+app.use("/save", rejectSteamEdit);
 app.post("/save", async function(request, response) {
     console.log("app serving /save (POST) with body: " + JSON.stringify(request.body));
     if( ! requestLocked ) {
@@ -746,7 +760,7 @@ app.delete("/save", async function(request, response) {
 });
 
 // Add a game
-app.post("/game", upload.single("file"), async function(request, response) {
+app.post("/game", upload.single("file"), rejectSteamEdit, async function(request, response) {
     console.log("app serving /game (POST)");
     if( ! requestLocked ) {
         requestLocked = true;
@@ -768,7 +782,7 @@ app.post("/game", upload.single("file"), async function(request, response) {
 });
 
 // Update a game
-app.put("/game", upload.single("file"), async function(request, response) {
+app.put("/game", upload.single("file"), rejectSteamEdit, async function(request, response) {
     console.log("app serving /game (PUT)");
     if( ! requestLocked ) {
         requestLocked = true;
@@ -790,7 +804,7 @@ app.put("/game", upload.single("file"), async function(request, response) {
 });
 
 // Delete a game
-app.delete("/game", async function(request, response) {
+app.delete("/game", rejectSteamEdit, async function(request, response) {
     console.log("app serving /game (DELETE) with body: " + JSON.stringify(request.body));
     if( ! requestLocked ) {
         requestLocked = true;
@@ -1253,7 +1267,7 @@ app.post("/pip/fullscreen", async function(request, response) {
 app.post("/pip/play", async function(request, response) {
     console.log("app serving /pip/play");
     try {
-        let errorMessage = await playPip();
+        let errorMessage = await controlPipVideo("play");
         writeActionResponse( request, response, errorMessage );
     }
     catch(err) {
@@ -1266,7 +1280,7 @@ app.post("/pip/play", async function(request, response) {
 app.post("/pip/pause", async function(request, response) {
     console.log("app serving /pip/pause");
     try {
-        let errorMessage = await pausePip();
+        let errorMessage = await controlPipVideo("pause");
         writeActionResponse( request, response, errorMessage );
     }
     catch(err) {
@@ -1464,6 +1478,14 @@ function isInvalidGame( system, game, parents ) {
         return ERROR_MESSAGES.noGame;
     }
     return false;
+}
+
+function rejectSteamEdit(request, response, next) {
+    if( request.body.system !== "steam" && request.body.oldSystem !== "steam" ) return next();
+    if( request.file ) fs.unlink(request.file.path, err => {
+        if( err ) console.warn("Could not clean up rejected upload", err.message);
+    });
+    writeActionResponse(request, response, "Manage Steam games and saves in Steam");
 }
 
 /**
@@ -2301,10 +2323,38 @@ async function refreshSambaLaunchData() {
  * @param {boolean} [nonessential] - True if it is not essential that we update (saves processing).
  */
 async function getData( startup, noPlaying, nonessential ) {
-    if( nonessential && clientSocketIds.length && Object.keys(systemsDict) && !catalogPreviewsChanged ) return systemsDict;
+    const installedSteam = await steamLibrary.scan().catch(err => {
+        console.warn("Could not scan the local Steam library", err.message);
+        return null;
+    });
+    const steamRevision = JSON.stringify(installedSteam);
+    if( nonessential && clientSocketIds.length && steamRevision === steamCatalogRevision && !catalogPreviewsChanged ) return systemsDict;
     catalogPreviewsChanged = false;
     // Reset the data
     let newSystemsDict = {};
+
+    async function publishCatalog() {
+        if( installedSteam ) {
+            let history = {};
+            try { history = await readMetadataFile(steamHistoryPath); }
+            catch(err) { if( err.code !== "ENOENT" ) console.warn("Could not read Steam playtime", err.message); }
+            const games = {};
+            for( const {appId, name, coverPath} of installedSteam ) {
+                const metadata = history[appId] || {};
+                const item = {game: appId, title: name, playtimeInfo: getTotalPlaytime(metadata)};
+                if( Number.isFinite(metadata.lastLaunched) ) item.lastLaunched = metadata.lastLaunched;
+                if( coverPath ) item.cover = {url: "/steam/art/" + appId, width: 600, height: 900};
+                if( !noPlaying && isBeingPlayed("steam", appId, []) ) item.playing = true;
+                games[appId] = item;
+            }
+            const shelf = {system: "steam", readOnly: true, games};
+            if( !noPlaying && isBeingPlayed("steam", null, []) ) shelf.playing = true;
+            newSystemsDict.steam = shelf;
+        }
+        systemsDict = newSystemsDict;
+        setSystemsDictHash();
+        steamCatalogRevision = steamRevision;
+    }
 
     function setSystemsDictHash() {
         systemsDictHash = hash(systemsDict);
@@ -2342,6 +2392,8 @@ async function getData( startup, noPlaying, nonessential ) {
         try {
             let json = await axios.get( HTTP + sambaUrl + ":" + PORT + "/data?noPlaying=1" + (nonessential ? "&nonessential=1" : ""), { timeout: 5000 } );
             json = json.data;
+            // Every station discovers its own installed Steam games, including Samba players.
+            delete json.systems.steam;
             // Use the server's game catalog and resolve emulator commands and settings for this player.
             let metadata = sambaSystemMetadata;
             if( !metadata || !sambaCatalogHash || sambaCatalogHash !== json.systemsDictHash ) {
@@ -2353,8 +2405,7 @@ async function getData( startup, noPlaying, nonessential ) {
             }
 
             setCurrentPlaying();
-            systemsDict = newSystemsDict;
-            setSystemsDictHash();
+            await publishCatalog();
             sambaCatalogHash = json.systemsDictHash;
             sambaSystemMetadata = metadata;
             return;
@@ -2369,6 +2420,7 @@ async function getData( startup, noPlaying, nonessential ) {
     let systems = await fsExtra.readdir( SYSTEMS_DIR_FULL );
     // For each system
     for( let system of systems ) {
+        if( system === "steam" ) continue;
 
         // Read the metadata
         const systemData = await readSystemMetadata(system);
@@ -2396,8 +2448,7 @@ async function getData( startup, noPlaying, nonessential ) {
         newSystemsDict[system] = systemData;
     }
 
-    systemsDict = newSystemsDict;
-    setSystemsDictHash();
+    await publishCatalog();
     return Promise.resolve(false);
 }
 
@@ -2709,6 +2760,13 @@ function generateGameMetaDataLocation(system, game, parents) {
  * @returns {Promise} A promise containing false.
  */
 function updateGameMetaData(system, game, parents, content) {
+    if( system === "steam" ) {
+        return updateMetadataFile(steamHistoryPath, history => {
+            const metadata = history[game] || {};
+            const changes = typeof content === "function" ? content(metadata) : content;
+            return { [game]: { ...metadata, ...changes } };
+        }, true);
+    }
     return updateMetadataFile(generateGameMetaDataLocation(system, game, parents), content);
 }
 
@@ -2790,6 +2848,60 @@ function isBrowserOrClone( system ) {
     return system === BROWSER;
 }
 
+async function launchSteam(game = null, parents) {
+    const library = game === null;
+    if( !Array.isArray(parents) || parents.length || (!library && (typeof game !== "string" || !/^[1-9]\d{0,9}$/.test(game))) ) {
+        return "Select an installed Steam game";
+    }
+    try {
+        if( isBeingPlayed("steam", game, []) ) {
+            await currentEmulator.focus();
+        } else {
+            let target;
+            if( library ) {
+                target = await steamLibrary.getClient();
+                if( !target ) return "Steam is not set up on this station";
+            } else {
+                const installed = await steamLibrary.scan(true);
+                target = installed && installed.find(item => item.appId === game);
+                if( !target ) return "This Steam game is no longer installed on this station";
+            }
+            if( currentEmulator ) {
+                const error = await quitGame();
+                if( error ) return error;
+            }
+            properEmulatorResolution = null;
+            await saveCurrentResolution();
+            const options = {username: desktopAccount.username, launcher: target.launcher};
+            const session = library ? await launchSteamLibrary(options) : await launchSteamSession({...options, appId: game});
+            currentEmulator = session;
+            currentSystem = "steam";
+            currentGame = game;
+            currentParentsString = "";
+            currentGameStart = null;
+            session.once("exit", async () => {
+                if( currentEmulator !== session ) return;
+                try {
+                    await blankCurrentGame();
+                    if( !currentEmulator && menuPage && !menuPage.isClosed() ) await menuPage.bringToFront();
+                } catch(err) { console.warn("Could not return from Steam", err.message); }
+            });
+            updateTwitchStream();
+        }
+        if( !library && currentGameStart === null ) {
+            currentGameStart = Date.now();
+            await startUpdatePlaytime();
+        }
+        await ensurePipNotFullscreen();
+        await updateMute();
+        await syncPipWindow();
+        return false;
+    } catch(err) {
+        console.warn("Steam launch", err.message);
+        return err.message || "Could not launch the Steam game";
+    }
+}
+
 /**
  * Launch a game.
  * @param {string} system - The system to run the game on.
@@ -2801,6 +2913,7 @@ function isBrowserOrClone( system ) {
  * @returns {Promise<(boolean|string)>} A promise containing an error message if there was an error, or false if there was not.
  */
 async function launchGame(system, game, restart=false, parents=[], dontSaveResolution, forceNoNand) {
+    if( system === "steam" ) return launchSteam(game, parents);
 
     let launchRom;
     let noGame = false;
@@ -2868,7 +2981,13 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
         }
         // Keeping the mounted player preserves fullscreen and PiP between tracks.
         const keepMediaPlayer = system === MEDIA && currentSystem === MEDIA && currentParentsString === parents.join(SEPARATOR) && !restart;
-        await quitGame(keepMediaPlayer);
+        if( currentEmulator ) {
+            const quitError = await quitGame(keepMediaPlayer);
+            if( quitError ) {
+                if( ps1LaunchDir ) await fsExtra.remove(ps1LaunchDir);
+                return quitError;
+            }
+        }
         properEmulatorResolution = null;
 
         let command = systemsDict[system].command;
@@ -3157,7 +3276,12 @@ async function quitGame(keepMediaPlayer = false) {
     stopFullscreenChecks();
 
     if(currentEmulator) {
-        if(!isBrowserOrClone(currentSystem) && currentSystem != MEDIA) {
+        if( currentSystem === "steam" ) {
+            try { await currentEmulator.quit(); }
+            catch(err) { return err.message || "Could not close the Steam game"; }
+            await ensureProperResolution();
+        }
+        else if(!isBrowserOrClone(currentSystem) && currentSystem != MEDIA) {
             currentEmulator.removeListener('exit', blankCurrentGame);
             try {
                 // First perform a normal kill command. This can trigger a save for some emulators.
@@ -4877,7 +5001,7 @@ async function ensureProperResolution() {
  * @returns {Promise} - A promise containing false.
  */
 async function pauseGame(emulator, playtime = recordCurrentPlaytime) {
-    if(emulator && emulator === currentEmulator && playtime === recordCurrentPlaytime && !isBrowserOrClone(currentSystem) && currentSystem != MEDIA) {
+    if(emulator && emulator === currentEmulator && playtime === recordCurrentPlaytime && currentSystem !== "steam" && !isBrowserOrClone(currentSystem) && currentSystem != MEDIA) {
         await ensureProperResolution(); // Instantly get the right resolution
         await execPromise( SLEEP_HALF_COMMAND ); // give time to go back to the menu
         if( emulator === currentEmulator && playtime === recordCurrentPlaytime ) await execPromise( PAUSE_COMMAND + emulator.pid );
@@ -4892,7 +5016,7 @@ async function pauseGame(emulator, playtime = recordCurrentPlaytime) {
  */
 async function resumeGame() {
     const emulator = currentEmulator;
-    if(emulator && !isBrowserOrClone(currentSystem) && currentSystem != MEDIA) {
+    if(emulator && currentSystem !== "steam" && !isBrowserOrClone(currentSystem) && currentSystem != MEDIA) {
         await execPromise( SLEEP_HALF_COMMAND ); // give time to load to avoid button press issues
         if( emulator === currentEmulator ) await execPromise( RESUME_COMMAND + emulator.pid );
     }
@@ -5506,6 +5630,7 @@ async function setMultipleControls( controllers ) {
  * @returns {Promise<boolean|string>} A promise containing an error message if there is an error, false if not.
  */
 async function setControls( systems, values, controller=0, nunchuk=false, noExtension=false ) {
+    if( systems.includes("steam") ) return "Configure Steam controllers with Steam Input";
 
     for( let system of systems ) {
 
@@ -7017,7 +7142,8 @@ async function updateTwitchStream() {
 
     // Search for the category
     let custom = await getTwitchStreamInfo();
-    let gameName = custom.game ? custom.game : currentGame;
+    const steamGame = currentSystem === "steam" && getGameDictEntry("steam", currentGame, []);
+    let gameName = custom.game || (steamGame && steamGame.title) || currentGame;
     let streamName = custom.name ? custom.name : gameName;
     let gameId = 0;
     if( gameName ) {
@@ -7424,11 +7550,42 @@ async function handleWithinBrowserMute( separateVideo, mode ) {
  * @param {boolean} shouldMute - Whether we should mute or not.
  */
 async function setPageMute( page, shouldMute ) {
-    await page.evaluate( (sM) => {
-        document.querySelectorAll("video,audio").forEach( el => {
-            el.muted = sM;
-        } );
-    }, shouldMute );
+    if( page !== pipPage ) {
+        await page.evaluate(mute => {
+            for( const media of document.querySelectorAll("video,audio") ) media.muted = mute;
+        }, shouldMute);
+        return;
+    }
+    await Promise.all(page.frames().map(async frame => {
+        let timer;
+        try {
+            // A navigating or unsupported frame may never furnish a script context.
+            // Skip this scan without scheduling a stale mute after the mode changes.
+            const context = await Promise.race([frame.executionContext(),
+                new Promise(resolve => { timer = setTimeout(() => resolve(null), 1000); })]);
+            if( !context ) return;
+            await context.evaluate(mute => {
+                const changed = Symbol.for("guystation.pipMuted");
+                const roots = [document];
+                for( const root of roots ) {
+                    for( const el of root.querySelectorAll("*") ) {
+                        if( el.shadowRoot ) roots.push(el.shadowRoot);
+                        if( !(el instanceof HTMLMediaElement) ) continue;
+                        if( mute && !el.muted ) {
+                            el.muted = true;
+                            el[changed] = true;
+                        } else if( !mute && el[changed] ) {
+                            // Preserve the site's own muted previews and controls.
+                            el.muted = false;
+                            delete el[changed];
+                        }
+                    }
+                }
+            }, shouldMute);
+        } catch(err) {
+            if( !frame.isDetached() && !page.isClosed() && !/context.*destroyed|cannot find context/i.test(err.message) ) throw err;
+        } finally { clearTimeout(timer); }
+    }));
 }
 
 async function createPipPage() {
@@ -7436,11 +7593,21 @@ async function createPipPage() {
     pipPage = page;
     page.once("close", () => {
         if( pipPage === page ) {
+            const restoreAudio = pipVideo && !stoppingGuystation &&
+                (muteMode === MUTE_MODES.game || muteMode === MUTE_MODES.browser);
+            releasePipVideo().catch(console.error);
             pipPage = null;
             fullscreenPip = false;
             pipWindowParent = 0;
+            if( restoreAudio ) setMuteMode(previousMuteMode).catch(console.error);
         }
     });
+}
+
+async function releasePipVideo() {
+    const player = pipVideo;
+    pipVideo = null;
+    if( player ) await player.dispose();
 }
 
 async function syncPipWindow() {
@@ -7465,16 +7632,22 @@ async function startPip( url, pipMuteMode, script ) {
     const wasOnMenu = await menuPageIsActive();
     const pipRefocusGame = !fullscreenPip && currentEmulator &&
         (!wasOnMenu || await menuPage.evaluate(() => isRemoteMediaActive()));
+    const replacingVideo = !!pipVideo;
     let started = false;
+    let page;
+    let player;
     try {
+        await releasePipVideo();
         if( !pipPage || pipPage.isClosed() ) await createPipPage();
-        await pipPage.goto(url);
+        page = pipPage;
+        await page.bringToFront();
+        await page.goto(url, {waitUntil: "domcontentloaded"});
         if( script ) {
-            await runScript( pipPage, script );
+            await runScript( page, script );
         }
         // ad blocker
         try {
-            await pipPage.evaluate(() => {
+            await page.evaluate(() => {
                 const clear = (() => {
                     const defined = v => v !== null && v !== undefined;
                     const timeout = setInterval(() => {
@@ -7496,57 +7669,46 @@ async function startPip( url, pipMuteMode, script ) {
             // ok
         }
         try {
-            await pipPage.waitForSelector("video", { timeout: VIDEO_SELECTOR_TIMEOUT });
-            await pipPage.evaluate( () => {
-                window.open = function() {};
-                document.querySelectorAll("a[target]").forEach( function(el) { el.onclick = function(e) {e.preventDefault();} } );   
-            }); // disable popups
-            await pipPage.bringToFront();
-            await pipPage.waitFor(PIP_LOAD_TIME);
-            await pipPage.waitForFunction(() => {
-                const video = document.querySelector("video");
-                if( !video ) return false;
-                if( video.paused && !video.readyState ) video.click();
-                return video.readyState > 0;
-            }, { polling: TRY_PIP_INTERVAL, timeout: PIP_READY_TIMEOUT });
-            await pipPage.evaluate(async timeout => {
-                const video = document.querySelector("video");
-                await video.requestPictureInPicture();
-                let timer;
-                try {
-                    await Promise.race([
-                        video.play(),
-                        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Playback timed out")), timeout); })
-                    ]);
-                }
-                finally {
-                    clearTimeout(timer);
-                }
-            }, PIP_READY_TIMEOUT);
-            await goHome(); // this will set fullscreenpip to false if needed
-            if( pipRefocusGame && currentEmulator ) {
-                await launchGame( currentSystem, currentGame, false, currentParentsString.split(SEPARATOR).filter(el => el != ''), true );
-            } 
+            player = createPipVideo(page);
+            await player.start();
         }
         catch(err) {
-            return Promise.resolve(ERROR_MESSAGES.couldNotFindVideo);
+            return err.userMessage || ERROR_MESSAGES.couldNotFindVideo;
         }
+        if( page.isClosed() ) return ERROR_MESSAGES.pipPageClosed;
+        pipVideo = player;
+        fullscreenPip = false;
+        await goHome();
+        if( pipRefocusGame && currentEmulator ) {
+            await launchGame(currentSystem, currentGame, false, currentParentsString.split(SEPARATOR).filter(Boolean), true);
+        }
+        if( page.isClosed() ) return ERROR_MESSAGES.pipPageClosed;
         const originalMode = muteMode || MUTE_MODES.none;
         const muteError = await setMuteMode(pipMuteMode);
         if( muteError ) {
             if( muteMode === pipMuteMode ) await setMuteMode(originalMode);
             return muteError;
         }
+        if( page.isClosed() ) return ERROR_MESSAGES.pipPageClosed;
         started = true;
     }
     catch(err) {
-        return Promise.resolve(ERROR_MESSAGES.invalidUrl);
+        return player ? ERROR_MESSAGES.genericError : ERROR_MESSAGES.invalidUrl;
     }
     finally {
-        if( !started && pipPage && !pipPage.isClosed() ) {
-            if( dedicatedMenuWindow ) await closePage(pipPage);
-            else await pipPage.goto(BLANK_PAGE);
+        if( !started && player ) {
+            if( pipVideo === player ) pipVideo = null;
+            await player.dispose();
+        }
+        if( !started ) {
+            if( page && !page.isClosed() ) {
+                if( dedicatedMenuWindow ) await closePage(page);
+                else await page.goto(BLANK_PAGE);
+            }
             fullscreenPip = false;
+            if( replacingVideo && (muteMode === MUTE_MODES.game || muteMode === MUTE_MODES.browser) ) {
+                await setMuteMode(previousMuteMode);
+            }
             if( wasOnMenu ) await menuPage.bringToFront();
             else if( pipRefocusGame && currentEmulator ) await launchGame(currentSystem, currentGame, false, currentParentsString.split(SEPARATOR).filter(Boolean), true);
         }
@@ -7559,132 +7721,52 @@ async function startPip( url, pipMuteMode, script ) {
  * @returns {Promise} A promise containing an error message if there is one or false if there is not.
  */
 async function stopPip() {
-    if( !pipPage || pipPage.isClosed() ) return setMuteMode(previousMuteMode);
+    const page = pipPage;
+    if( !page || page.isClosed() ) return setMuteMode(previousMuteMode);
 
-    try {
-        if( fullscreenPip ) {
-            try {
-                await pipPage.evaluate( () => document.exitFullscreen() );
-            }
-            catch(err) {
-                // ok
-            }
-            await goHome(); // this will set fullscreenpip to false if needed
-        }
-        await pipPage.evaluate( () => document.exitPictureInPicture() );
+    if( pipVideo ) await pipVideo.run("stop").catch(() => {});
+    await releasePipVideo();
+    const wasFullscreen = fullscreenPip;
+    fullscreenPip = false;
+    if( wasFullscreen ) await goHome();
+
+    if( !page.isClosed() ) {
+        if( dedicatedMenuWindow ) await closePage(page);
+        else await page.goto(BLANK_PAGE);
     }
-    catch(err) {
-        // ok
-    }
-    if( dedicatedMenuWindow ) await closePage(pipPage);
-    else await pipPage.goto(BLANK_PAGE);
-    
     return setMuteMode(previousMuteMode);
 }
 
-/**
- * Toggle the PIP video to become fullscreen.
- * @returns {Promise} A promise containing an error message if there is one or false if there is not.
- */
 async function toggleFullscreenPip() {
-
-    if( !pipPage || pipPage.isClosed() ) {
-        return Promise.resolve( ERROR_MESSAGES.pipPageClosed );
+    if( !pipVideo || !pipPage || pipPage.isClosed() ) return ERROR_MESSAGES.pipPageClosed;
+    if( fullscreenPip ) {
+        const error = await ensurePipNotFullscreen();
+        if( !error ) await goHome();
+        return error;
     }
-
-    let videoPlaying = await pipPage.evaluate( () => document.querySelector("video") != null );
-    if( !videoPlaying ) return Promise.resolve( ERROR_MESSAGES.couldNotFindVideo );
-
-    let currentlyInFullscreen = fullscreenPip; // go home will change fullscreen pip, so we need to save the value here
-    if( currentlyInFullscreen ) {
-        try {
-            await pipPage.evaluate( () => document.exitFullscreen() );
-        }
-        catch(err) {
-            // ok
-        }
-    }
-
-    await goHome(); // this will ensure our game is paused.
-    // we always need to go home - in pip mode? we'll pause the game, in fullscreen mode? don't want to be on a non-full
-    // screen pip page.
-    // this will exit fullscreen and also trigger the blur function that resumes PIP
-
-    if( !currentlyInFullscreen ) {
-        await pipPage.bringToFront(); // make sure pip page is displayed ONLY if we are going into fullscreen mode
-        await pipPage.evaluate(() => document.querySelector("video").requestFullscreen());
-        fullscreenPip = true;
-    }
-    else {
-        // might not be necessary due to ensurePipNotFullscreen in goHome()
-        await pipPage.evaluate(async () => {
-            const video = document.querySelector("video");
-            if( document.pictureInPictureElement !== video ) await video.requestPictureInPicture();
-        });
-        fullscreenPip = false;
-    }
-
-    return Promise.resolve(false); 
-
+    await goHome();
+    if( !pipPage || pipPage.isClosed() ) return ERROR_MESSAGES.pipPageClosed;
+    await pipPage.bringToFront();
+    const error = await controlPipVideo("fullscreen");
+    if( error ) await goHome();
+    else fullscreenPip = true;
+    return error;
 }
 
-/**
- * Ensure pip is not in fullscreen for when blur event doesn't work.
- * Do this when we go home or launch another game.
- * @returns {Promise} A promise containing an error message if there is one or false if there is not.
- */
 async function ensurePipNotFullscreen() {
-    if( !pipPage || pipPage.isClosed() ) {
-        return Promise.resolve( ERROR_MESSAGES.pipPageClosed );
-    }
+    const error = await controlPipVideo("pip");
+    if( !error ) fullscreenPip = false;
+    return error;
+}
+
+async function controlPipVideo(action) {
+    if( !pipVideo || !pipPage || pipPage.isClosed() ) return ERROR_MESSAGES.pipPageClosed;
     try {
-        await pipPage.evaluate(async () => {
-            const video = document.querySelector("video");
-            if( document.fullscreenElement ) await document.exitFullscreen();
-            if( video && document.pictureInPictureElement !== video ) await video.requestPictureInPicture();
-        });
-        fullscreenPip = false;
+        await pipVideo.run(action);
+        return false;
+    } catch(err) {
+        return err.userMessage || ERROR_MESSAGES.couldNotFindVideo;
     }
-    catch(err) {
-        return Promise.resolve(ERROR_MESSAGES.couldNotFindVideo);
-    }
-    return Promise.resolve(false);
-}
-
-/**
- * Play PIP video.
- * @returns {Promise} A promise containing an error message if there is one or false if there is not.
- */
-async function playPip() {
-    if( !pipPage || pipPage.isClosed() ) {
-        return Promise.resolve( ERROR_MESSAGES.pipPageClosed );
-    }
-    let videoPlaying = await pipPage.evaluate( () => document.querySelector("video") != null );
-    if( !videoPlaying ) return Promise.resolve( ERROR_MESSAGES.couldNotFindVideo );
-    await pipPage.evaluate( () => {
-        if( document.querySelector("video") ) {
-            document.querySelector("video").play();
-        }
-    } );
-    return Promise.resolve(false);
-}
-
-/**
- * Pause PIP video.
- * @returns {Promise} A promise containing an error message if there is one or false if there is not.
- */
-async function pausePip() {
-    if( !pipPage || pipPage.isClosed() ) {
-        return Promise.resolve( ERROR_MESSAGES.pipPageClosed );
-    }
-    let videoPlaying = await pipPage.evaluate( () => document.querySelector("video") != null );
-    if( !videoPlaying ) return Promise.resolve( ERROR_MESSAGES.couldNotFindVideo );
-    await pipPage.evaluate( () => {
-        if( document.querySelector("video") ) {
-            document.querySelector("video").pause();
-        }
-    } );
-    return Promise.resolve(false);
 }
 
 /**
