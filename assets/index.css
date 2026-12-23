@@ -1106,12 +1106,13 @@ body {
 
 .black-background video {
     position: absolute;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: 100%;
+    top: var(--touch-video-top, 0);
+    left: var(--touch-video-left, 0);
+    width: var(--touch-video-width, 100%);
+    height: var(--touch-video-height, 100%);
     object-fit: contain;
     user-select: none;
+    touch-action: none;
 }
 
 .black-background button {

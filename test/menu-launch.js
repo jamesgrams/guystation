@@ -229,11 +229,14 @@ function mockMenuSelection(client) {
 
 function checkLocalCdLaunches() {
     const client = makeClient("desktop", () => 0);
+    client.window.localStorage.guystationRemoteMode = "true";
+    client.window.localStorage.guystationRequireManualQuit = "true";
     const site = {game: "News", siteUrl: "https://example.test/"};
     const track = {game: "Song", rom: "song.mp3"};
     client.systemsDict = {
         browser: {games: {TV: {isFolder: true, game: "TV", games: {News: site}}}},
-        media: {games: {Mix: {isPlaylist: true, game: "Mix", games: {Song: track}}, Song: track}}
+        media: {games: {Mix: {isPlaylist: true, game: "Mix", games: {Song: track}}, Song: track}},
+        nes: {games: {Mario: {game: "Mario", playing: true}}}
     };
     const recent = () => JSON.parse(client.window.localStorage.guystationLocalRecent || "[]");
     const browserPath = ["browser", "TV", "News"], playlistPath = ["media", "Mix"];
@@ -303,6 +306,45 @@ function checkLocalCdLaunches() {
     client.mediaStartsFullscreen = () => false;
     client.displayRemoteMedia("media", "Song", [], false, true);
     assert.deepStrictEqual([native, windowFill], [2, 1], "mobile starts in its regular player");
+
+    // Require Quit protects the game running on the station when using either recent list.
+    const checks = [];
+    client.startRequest = () => { client.makingRequest = true; };
+    client.standardFailure = () => { client.makingRequest = false; };
+    client.makeRequest = (method, route, item, ok, fail) => {
+        assert.strictEqual(method, "POST");
+        if( route === "/recent" ) return requests.push([item.system, ...item.parents, item.game]);
+        assert.strictEqual(route, "/launch/check");
+        assert.strictEqual(item.requireManualQuit, true);
+        checks.push([item.system, ...item.parents, item.game]);
+        fail('{"message":"Please quit the current game first"}');
+    };
+    requests.length = 0;
+    const bookmark = select("browser", "News", ["TV"], "recent");
+    client.activateMenuItem("pointer", bookmark, true, 1);
+    assert.deepStrictEqual(requests, [browserPath]);
+    assert.deepStrictEqual(checks, []);
+    client.document.getElementById("launch-game").click();
+    assert.deepStrictEqual(checks, [browserPath]);
+
+    const song = select("media", "Song", [], "local-recent");
+    modal = null;
+    client.activateMenuItem("keyboard", song, true);
+    assert.strictEqual(typeof modal.remoteModeHome, "function");
+    video.onplaying();
+    assert.deepStrictEqual(requests, [browserPath, ["media", "Song"]]);
+    assert.deepStrictEqual(checks, [browserPath]);
+    client.document.getElementById("launch-game").click();
+    assert.deepStrictEqual(checks, [browserPath, ["media", "Song"]]);
+
+    // A LAN bookmark keeps the opposite bindings. Its primary launch still targets the station.
+    const stream = {game: "Stream", siteUrl: "http://localhost/assets/stream.html"};
+    client.systemsDict.browser.games.Stream = stream;
+    client.window.open = url => { assert.strictEqual(url, stream.siteUrl); return popup; };
+    client.activateMenuItem("pointer", select("browser", "Stream", []), true, 1);
+    assert.deepStrictEqual(checks, [browserPath, ["media", "Song"], ["browser", "Stream"]]);
+    client.document.getElementById("remote-media").click();
+    assert.deepStrictEqual(requests, [browserPath, ["media", "Song"], ["browser", "Stream"]]);
 }
 
 function checkLocalBrowserAddresses() {

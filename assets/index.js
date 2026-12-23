@@ -5331,6 +5331,18 @@ function displayScreencast( fullscreen, fitscreen, callback, onConnectFailure ) 
     });
 
     var optionsElements = [muteBox, remoteMode, scaleMenu, rtmpInput, startRtmpButton, stopRtmpButton, twitchNameInput, twitchGameInput, setTwitchInfoButton];
+    var hapticsBox;
+    if( isTouch() ) {
+        var canVibrate = typeof navigator.vibrate === "function";
+        hapticsBox = createInput(canVibrate && window.localStorage.guystationTouchHaptics === "true", "screencast-haptics-checkbox",
+            canVibrate ? "Touch haptics" : "Touch haptics (unavailable in this browser)", "checkbox");
+        var hapticsInput = hapticsBox.querySelector("input");
+        hapticsInput.disabled = !canVibrate;
+        hapticsInput.onchange = function() {
+            window.localStorage.guystationTouchHaptics = hapticsInput.checked;
+        };
+        optionsElements.push(hapticsBox);
+    }
     optionsElements.forEach( function(el) {
         el.classList.add("hidden");
     });
@@ -5355,6 +5367,7 @@ function displayScreencast( fullscreen, fitscreen, callback, onConnectFailure ) 
     form.appendChild(scaleMenu);
     form.appendChild(muteBox);
     form.appendChild(remoteMode);
+    if( hapticsBox ) form.appendChild(hapticsBox);
     form.appendChild(rtmpInput);
     form.appendChild( startRtmpButton );
     form.appendChild( stopRtmpButton );
@@ -5592,16 +5605,38 @@ function fullscreenVideo( element ) {
         blackBackground.appendChild( element );
 
         var layoutSize = window.innerWidth + "x" + window.innerHeight;
+        var layoutDrafts = new Map();
+        var videoLayout = setupTouchVideoLayout(blackBackground);
+        function snapshotLayout() {
+            layoutDrafts.set(layoutSize, { keys: currentKeyConfiguration(), video: videoLayout.position() });
+        }
+        function updateKeyEditor() {
+            var selecting = !!blackBackground.querySelector("#action-button:not(.hidden) .fa-keyboard");
+            blackBackground.querySelectorAll(".key-button").forEach(function(button) {
+                var display = button.querySelector(".key-display");
+                button.querySelector(".key-select").classList.toggle("hidden", !selecting);
+                display.classList.toggle("hidden", selecting);
+                if( !selecting ) determineAnalog(display);
+            });
+        }
         function releaseTouchControls() {
+            videoLayout.release();
             blackBackground.querySelectorAll(".key-button").forEach(button => button.releaseTouches());
         }
         function resizeTouchControls() {
             var size = window.innerWidth + "x" + window.innerHeight;
-            if( size === layoutSize || !blackBackground.querySelector("#edit-button .fa-edit") ) return;
+            if( size === layoutSize ) {
+                videoLayout.resize();
+                return;
+            }
             releaseTouchControls();
+            if( !actionButton.classList.contains("hidden") ) snapshotLayout();
             blackBackground.querySelectorAll(".key-button").forEach(button => button.remove());
-            loadKeyConfiguration();
             layoutSize = size;
+            var draft = layoutDrafts.get(size);
+            loadKeyConfiguration(draft && draft.keys);
+            videoLayout.load(size, draft && draft.video);
+            updateKeyEditor();
         }
         function visibilityChanged() {
             if( document.hidden ) releaseTouchControls();
@@ -5629,6 +5664,7 @@ function fullscreenVideo( element ) {
         }
         function exitTouchFullscreen() {
             releaseTouchControls();
+            videoLayout.dispose();
             oldParent.insertBefore(element, nextSibling);
             blackBackground.remove();
             window.removeEventListener("resize", resizeTouchControls);
@@ -5642,6 +5678,7 @@ function fullscreenVideo( element ) {
         blackBackground.appendChild(exitButton);
         
         var actionButton = createButton( '<i class="fas fa-plus"></i>', function(e) {
+            releaseTouchControls();
             var icon = this.querySelector( "i" );
             var currentAction = icon.classList[1];
             icon.classList.remove( currentAction );
@@ -5650,18 +5687,15 @@ function fullscreenVideo( element ) {
                 icon.classList.add("fa-arrows-alt");
             }
             else if( currentAction == "fa-arrows-alt" ) {
-                document.querySelectorAll(".black-background .key-button .key-display").forEach( function(el) { el.classList.add("hidden"); } );
-                document.querySelectorAll(".black-background .key-button .key-select").forEach( function(el) { el.classList.remove("hidden"); } );
                 icon.classList.add("fa-keyboard");
             }
             else if( currentAction == "fa-keyboard" ) {
-                document.querySelectorAll(".black-background .key-button .key-select").forEach( function(el) { el.classList.add("hidden"); } );
-                document.querySelectorAll(".black-background .key-button .key-display").forEach( function(el) { el.classList.remove("hidden"); determineAnalog(el); } );
                 icon.classList.add("fa-trash");
             }
             else if( currentAction == "fa-trash" ) {
                 icon.classList.add("fa-plus");
             }
+            updateKeyEditor();
             e.stopPropagation();
             e.preventDefault();
         } );
@@ -5670,24 +5704,26 @@ function fullscreenVideo( element ) {
             var icon = this.querySelector("i");
             if( actionButton.classList.contains("hidden") ) {
                 releaseTouchControls();
-                // show the select menus if starting out on keyboard
-                if( document.querySelector(".black-background #action-button .fa-keyboard") ) {
-                    document.querySelectorAll(".black-background .key-button .key-display").forEach( function(el) { el.classList.add("hidden"); } );
-                    document.querySelectorAll(".black-background .key-button .key-select").forEach( function(el) { el.classList.remove("hidden"); } );
-                }
                 actionButton.classList.remove("hidden");
                 icon.classList.remove("fa-edit");
                 icon.classList.add("fa-check");
             }
             else {
-                document.querySelectorAll(".black-background .key-button .key-select").forEach( function(el) { el.classList.add("hidden"); } );
-                document.querySelectorAll(".black-background .key-button .key-display").forEach( function(el) { el.classList.remove("hidden"); determineAnalog(el); } );
+                releaseTouchControls();
+                resizeTouchControls();
+                snapshotLayout();
+                var keys = JSON.parse(window.localStorage.guystationMobileKeyMappings || "{}");
+                layoutDrafts.forEach(function(draft, size) {
+                    keys[size] = draft.keys;
+                    videoLayout.save(size, draft.video);
+                });
+                window.localStorage.guystationMobileKeyMappings = JSON.stringify(keys);
+                layoutDrafts.clear();
                 actionButton.classList.add("hidden");
                 icon.classList.remove("fa-check");
                 icon.classList.add("fa-edit");
-                saveKeyConfiguration(layoutSize);
-                resizeTouchControls();
             }
+            updateKeyEditor();
             e.stopPropagation();
             e.preventDefault();
         } );
@@ -5698,6 +5734,7 @@ function fullscreenVideo( element ) {
         blackBackground.appendChild(actionButton);
 
         loadKeyConfiguration();
+        videoLayout.load(layoutSize);
     }
     else {
         // If user activation expired during connection, keep the preview and its controls available.
@@ -5707,6 +5744,76 @@ function fullscreenVideo( element ) {
         }
         catch(err) { /* Older browsers may reject fullscreen synchronously. */ }
     }
+}
+
+// Size the video element to the actual picture. Remote pointer input can then use
+// its usual bounding rectangle even when the picture is aligned to an edge.
+function setupTouchVideoLayout(background) {
+    var video = background.querySelector("video");
+    var x, y, drag;
+    var storageKey = "guystationMobileVideoPosition:";
+    function place(touch) {
+        if( !video.videoWidth || !video.videoHeight ) return;
+        var scale = Math.min(background.clientWidth / video.videoWidth, background.clientHeight / video.videoHeight);
+        var width = Math.round(video.videoWidth * scale);
+        var height = Math.round(video.videoHeight * scale);
+        var spaceX = background.clientWidth - width;
+        var spaceY = background.clientHeight - height;
+        if( touch ) {
+            var bounds = background.getBoundingClientRect();
+            if( spaceX ) x = Math.max(0, Math.min(1, (touch.clientX - bounds.left - drag.offsetX) / spaceX));
+            if( spaceY ) y = Math.max(0, Math.min(1, (touch.clientY - bounds.top - drag.offsetY) / spaceY));
+        }
+        background.style.setProperty("--touch-video-width", width + "px");
+        background.style.setProperty("--touch-video-height", height + "px");
+        background.style.setProperty("--touch-video-left", (x * spaceX) + "px");
+        background.style.setProperty("--touch-video-top", (y * spaceY) + "px");
+    }
+    function resize() {
+        drag = null;
+        place();
+    }
+    video.addEventListener("loadedmetadata", resize);
+    video.addEventListener("resize", resize);
+    background.addEventListener("touchstart", function(event) {
+        if( drag || event.target !== video || !video.videoWidth ||
+            !background.querySelector("#action-button:not(.hidden) .fa-arrows-alt") ) return;
+        var touch = event.changedTouches[0];
+        var bounds = video.getBoundingClientRect();
+        drag = {id: touch.identifier, offsetX: touch.clientX - bounds.left, offsetY: touch.clientY - bounds.top};
+        event.preventDefault();
+    }, {passive: false});
+    background.addEventListener("touchmove", function(event) {
+        if( !drag ) return;
+        var touch = Array.from(event.changedTouches).find(point => point.identifier === drag.id);
+        if( touch ) {
+            place(touch);
+            event.preventDefault();
+        }
+    }, {passive: false});
+    function endDrag(event) {
+        if( drag && Array.from(event.changedTouches).some(touch => touch.identifier === drag.id) ) drag = null;
+    }
+    background.addEventListener("touchend", endDrag);
+    background.addEventListener("touchcancel", endDrag);
+    return {
+        load: function(size, saved) {
+            if( !saved ) {
+                try { saved = JSON.parse(window.localStorage[storageKey + size] || "null"); } catch(err) { /* Center an invalid layout. */ }
+            }
+            x = saved && Number.isFinite(saved.x) ? Math.max(0, Math.min(1, saved.x)) : 0.5;
+            y = saved && Number.isFinite(saved.y) ? Math.max(0, Math.min(1, saved.y)) : 0.5;
+            resize();
+        },
+        position: function() { return {x: x, y: y}; },
+        save: function(size, position) { window.localStorage[storageKey + size] = JSON.stringify(position); },
+        release: function() { drag = null; },
+        resize: resize,
+        dispose: function() {
+            video.removeEventListener("loadedmetadata", resize);
+            video.removeEventListener("resize", resize);
+        }
+    };
 }
 
 /**
@@ -5742,6 +5849,12 @@ function determineAnalog(keyDisplay) {
         if( stick ) {
             stick.parentNode.removeChild( stick );
         }
+    }
+}
+
+function vibrateTouchControl() {
+    if( typeof navigator.vibrate === "function" && window.localStorage.guystationTouchHaptics === "true" ) {
+        try { navigator.vibrate(15); } catch(err) { /* The browser can disallow vibration. */ }
     }
 }
 
@@ -5861,10 +5974,7 @@ function createKeyButton( selected, x, y ) {
         }
     }
 
-    var dragKey = function(e) {
-        keyButton.style.left = e.touches[0].clientX - squareButtonSideHalf;
-        keyButton.style.top = e.touches[0].clientY - squareButtonSideHalf;
-    }
+    var dragTouchId = null;
     var touchTargets = new Map();
     keyButton.pressedTouches = new Set();
     function setTouchTarget(id, next) {
@@ -5876,13 +5986,22 @@ function createKeyButton( selected, x, y ) {
             touchTargets.delete(id);
         }
         if( next ) {
-            if( !next.pressedTouches.size ) handleKeyButton(next, true);
+            if( !next.pressedTouches.size ) {
+                handleKeyButton(next, true);
+                vibrateTouchControl();
+            }
             next.pressedTouches.add(id);
             touchTargets.set(id, next);
         }
     }
     keyButton.ontouchmove = function(e) {
         for( var touch of e.changedTouches ) {
+            if( touch.identifier === dragTouchId ) {
+                keyButton.style.left = (touch.clientX - squareButtonSideHalf) + "px";
+                keyButton.style.top = (touch.clientY - squareButtonSideHalf) + "px";
+                e.preventDefault();
+                continue;
+            }
             if( !touchTargets.has(touch.identifier) ) continue;
             var element = document.elementFromPoint(touch.clientX, touch.clientY);
             var target = element && element.closest(".key-button");
@@ -5891,7 +6010,9 @@ function createKeyButton( selected, x, y ) {
     };
     keyButton.ontouchstart = function(e) {
         if( document.querySelector(".black-background #action-button:not(.hidden) .fa-arrows-alt") ) {
-            window.addEventListener("touchmove", dragKey);
+            if( dragTouchId === null ) dragTouchId = e.changedTouches[0].identifier;
+            e.preventDefault();
+            return;
         }
         if( document.querySelector(".black-background #edit-button .fa-check") ) return;
         if( keyDisplay.classList.contains("analog") ) {
@@ -5899,6 +6020,7 @@ function createKeyButton( selected, x, y ) {
                 curTouchIdentifier = e.changedTouches[0].identifier;
                 moveJoystick(e);
                 window.addEventListener("touchmove", moveJoystick);
+                vibrateTouchControl();
             }
         }
         else {
@@ -5912,13 +6034,13 @@ function createKeyButton( selected, x, y ) {
         moveJoystick();
     }
     keyButton.releaseTouches = function() {
-        window.removeEventListener("touchmove", dragKey);
+        dragTouchId = null;
         for( var id of touchTargets.keys() ) setTouchTarget(id, null);
         if( curTouchIdentifier != null ) releaseJoystick();
     };
     keyButton.ontouchend = keyButton.ontouchcancel = function(e) {
-        window.removeEventListener("touchmove", dragKey);
         for( var touch of e.changedTouches ) {
+            if( touch.identifier === dragTouchId ) dragTouchId = null;
             setTouchTarget(touch.identifier, null);
             if( touch.identifier === curTouchIdentifier ) releaseJoystick();
         }
@@ -5947,48 +6069,31 @@ function handleKeyButton(keyButton, down) {
 }
 
 /**
- * Save the current mobile key configuration to localstorage.
+ * Read the current touch buttons so an in-progress layout can be restored.
  */
-function saveKeyConfiguration(resolution) {
-    
-    var keyMappings = window.localStorage.guystationMobileKeyMappings;
-    if( !keyMappings ) {
-        keyMappings = {};
-    }
-    else {
-        keyMappings = JSON.parse(keyMappings);
-    }
-
+function currentKeyConfiguration() {
     var keys = [];
     var keyButtons = document.querySelectorAll(".black-background .key-button");
     var squareButtonSideHalf = (document.querySelector(".black-background #edit-button").clientWidth+KEY_BUTTON_EXTRA)/2;
     for( var i=0; i<keyButtons.length; i++ ) {
         var saveObject = {
-            "key": keyButtons[i].querySelector(".key-display").innerText,
-            "x": parseInt(keyButtons[i].style.left.replace("px","")) + squareButtonSideHalf,
-            "y": parseInt(keyButtons[i].style.top.replace("px","")) + squareButtonSideHalf
+            "key": keyButtons[i].querySelector(".key-display").textContent,
+            "x": parseFloat(keyButtons[i].style.left) + squareButtonSideHalf,
+            "y": parseFloat(keyButtons[i].style.top) + squareButtonSideHalf
         };
         keys.push( saveObject );
     }
 
-    keyMappings[resolution] = keys;
-
-    window.localStorage.guystationMobileKeyMappings = JSON.stringify(keyMappings);
+    return keys;
 }
 
 /**
  * Load the mobile key configuration.
  */
-function loadKeyConfiguration() {
-
-    if( !window.localStorage.guystationMobileKeyMappings ) {
-        window.localStorage.guystationMobileKeyMappings = JSON.stringify({});
-    }
-
-    var resolution = window.innerWidth.toString() + "x" + window.innerHeight.toString();
-    var keyMappings = JSON.parse( window.localStorage.guystationMobileKeyMappings );
-
-    if( !keyMappings[resolution] ) {
+function loadKeyConfiguration(keys) {
+    var resolution = window.innerWidth + "x" + window.innerHeight;
+    if( !keys ) keys = JSON.parse(window.localStorage.guystationMobileKeyMappings || "{}")[resolution];
+    if( !keys ) {
         var curWidth = window.innerWidth;
         var curHeight = window.innerHeight;
         // try to detect landscape mode.
@@ -6003,15 +6108,12 @@ function loadKeyConfiguration() {
 
         var widthMultiplier = curWidth/trueWidth;
         var heightMultiplier = curHeight/trueHeight;
-        keyMappings[resolution] = mappingToUse.map(button => ({
+        keys = mappingToUse.map(button => ({
             key: button.key,
             x: Math.round(button.x * widthMultiplier),
             y: Math.round(button.y * heightMultiplier)
         }));
-        window.localStorage.guystationMobileKeyMappings = JSON.stringify(keyMappings);
     }
-
-    var keys = keyMappings[resolution];
 
     for( var i=0; i<keys.length; i++ ) {
         var keyButton = createKeyButton( keys[i].key, keys[i].x, keys[i].y );
