@@ -568,6 +568,11 @@ app.get("/data-quick", async function(request, response) {
     writeResponse( request, response, SUCCESS, {} );
 });
 
+// Check before the client opens a screencast or applies controller profiles.
+app.post("/launch/check", function(request, response) {
+    writeActionResponse(request, response, manualQuitConflict(request.body));
+});
+
 // Launch a game
 app.post("/launch", async function(request, response) {
     console.log("app serving /launch (POST) with body: " + JSON.stringify(request.body));
@@ -576,7 +581,9 @@ app.post("/launch", async function(request, response) {
         try {
             // Library edits go to the Samba server. Resolve this launch from its latest catalog.
             if( sambaOn && request.body.game ) await refreshSambaLaunchData();
-            let errorMessage = await launchGame( request.body.system, request.body.game, null, request.body.parents );
+            // Another client may have launched a game since this browser checked.
+            let errorMessage = request.body.requireManualQuit === true && manualQuitConflict(request.body);
+            if( !errorMessage ) errorMessage = await launchGame( request.body.system, request.body.game, null, request.body.parents );
             // A native emulator can exit or fail to spawn while its window is being activated.
             const running = currentEmulator === true || (currentEmulator && currentEmulator.pid &&
                 currentEmulator.exitCode === null && !currentEmulator.signalCode);
@@ -2505,8 +2512,10 @@ async function generateGames(system, games, parents=[], startup, noPlaying) {
                         if( canPreview ) {
                             // Playlist track keys include an index and the path to the original item.
                             const itemTitle = isMedia ? game.split(PLAYLIST_SEPERATOR).pop() : game;
-                            const preview = await mediaPreview(isMedia ? null : gameData.siteUrl, itemTitle, !sambaOn && !!process.env.GUYSTATION_TMDB_READ_TOKEN, system);
-                            if( preview ) Object.assign(gameData, preview);
+                            const hasCover = gameData.cover && gameData.cover.url;
+                            const preview = await mediaPreview(isMedia ? null : gameData.siteUrl, itemTitle,
+                                !sambaOn && !!process.env.GUYSTATION_TMDB_READ_TOKEN, system, !sambaOn && !hasCover);
+                            if( preview && (!preview.favicon || !hasCover) ) Object.assign(gameData, preview);
                         }
                     } else if( !sambaOn ) fetchGameData( system, game, curParents, metadataFileContents );
                 }
@@ -3320,6 +3329,19 @@ async function updateTrackPosition( system, game, parents, track ) {
  */
 function isBeingPlayed(system, game, parents) {
     return (currentSystem == system && currentGame == game && parents.join(SEPARATOR) == currentParentsString && currentEmulator);
+}
+
+function manualQuitConflict({system, game, parents = [], previousMediaTrack}) {
+    if( !Array.isArray(parents) ) return ERROR_MESSAGES.invalidParents;
+    if( !currentEmulator || isBeingPlayed(system, game, parents) ) return false;
+    if( system === MEDIA ) {
+        if( previousMediaTrack && isBeingPlayed(system, previousMediaTrack, parents) ) return false;
+        // Opening the active playlist resumes its current track.
+        const playlist = getGameDictEntry(system, game, parents);
+        if( playlist && playlist.isPlaylist && playlist.games[currentGame] &&
+            isBeingPlayed(system, currentGame, parents.concat(game)) ) return false;
+    }
+    return ERROR_MESSAGES.gameBeingPlayed;
 }
 
 /**

@@ -592,6 +592,47 @@ async function checkRemoteModeViewerClose(alreadyOpen) {
     assert.strictEqual(Boolean(viewer), alreadyOpen);
 }
 
+async function checkManualQuitLaunches() {
+    const protectedMenu = makeClient("desktop", () => 0);
+    protectedMenu.window.localStorage.guystationRequireManualQuit = "true";
+    const ordinaryMenu = makeClient("desktop", () => 0);
+    for( const [client, allowCheck, succeed, viewerAlreadyOpen, expected] of [
+        [protectedMenu, false, false, false, ["/launch/check"]],
+        [protectedMenu, true, false, false, ["/launch/check", "viewer", "controllers", "/launch", "close viewer"]],
+        [protectedMenu, true, false, true, ["/launch/check", "viewer", "controllers", "/launch"]],
+        [protectedMenu, true, true, false, ["/launch/check", "viewer", "controllers", "/launch"]],
+        [ordinaryMenu, true, true, false, ["viewer", "controllers", "/launch"]]
+    ] ) {
+        const events = [], recent = [];
+        const error = JSON.stringify({message: "Quit the current game first"});
+        let viewer = viewerAlreadyOpen ? {} : null;
+        client.window.localStorage.guystationRemoteMode = "true";
+        client.startRequest = () => { client.makingRequest = true; };
+        client.endRequest = () => { client.makingRequest = false; };
+        client.standardSuccess = client.standardFailure = () => client.endRequest();
+        client.document.querySelector = selector => selector === ".modal #remote-screencast-form" ? viewer : null;
+        client.closeModal = () => { events.push("close viewer"); viewer = null; };
+        client.displayPreferredScreencast = ready => { events.push("viewer"); viewer = viewer || {}; ready(); };
+        client.autoloadEzProfiles = ready => { events.push("controllers"); ready(); };
+        client.rememberLocalLaunch = (catalog, system, game) => recent.push([system, game]);
+        client.makeRequest = (method, route, params, success, failure) => {
+            assert.strictEqual(method, "POST");
+            assert.deepStrictEqual([params.system, ...params.parents, params.game], ["nes", "Favorites", "First"]);
+            events.push(route);
+            if( route === "/launch/check" && !allowCheck ) return failure(error);
+            if( route === "/launch" ) {
+                assert.strictEqual(params.requireManualQuit === true, client === protectedMenu);
+                if( !succeed ) return failure(error);
+            }
+            success("{}");
+        };
+        assert.strictEqual(await client.launchGame("nes", "First", ["Favorites"]), succeed);
+        assert.deepStrictEqual(events, expected);
+        assert.deepStrictEqual(recent, succeed ? [["nes", "First"]] : []);
+        assert.strictEqual(client.makingRequest, false);
+    }
+}
+
 async function checkRepeatedOpen() {
     const client = makeClient("desktop", () => 0);
     const attempts = [], outcomes = [];
@@ -621,7 +662,7 @@ function loadMotionMenu(search, readSelection) {
     client.window.location = {search};
     client.URLSearchParams = URLSearchParams;
     if( readSelection ) client.window.guystationGetMotionDetectGame = readSelection;
-    client.document.body = {appendChild(video) { videos.push(video); }};
+    client.document.body = {classList: {add() {}}, appendChild(video) { videos.push(video); }};
     client.document.querySelector = selector => selector === ".md-video" ? videos.find(v => v.isConnected) : {};
     client.document.createElement = tag => tag === "canvas" ? {getContext: () => ({})} : {
         classList: {add() {}}, isConnected: true, remove() { this.isConnected = false; }
@@ -730,6 +771,7 @@ async function checkInterruptedOpen(interruptBeforeConnect) {
     await checkRemoteModeControls("desktop", true, true);
     await checkRemoteModeViewerClose(false);
     await checkRemoteModeViewerClose(true);
+    await checkManualQuitLaunches();
     await checkMotionRestore();
     await checkRepeatedOpen();
     await checkInterruptedOpen(true);

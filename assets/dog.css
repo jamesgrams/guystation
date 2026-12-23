@@ -1,6 +1,9 @@
 /* The following are taken from CocoaTown: https://github.com/game103/cocoatown/blob/master/index.css */
 
 .player-wrapper {
+    box-sizing: content-box;
+    border: 0;
+    background: transparent;
     position: absolute;
     right: 42px;
     bottom: -5px;

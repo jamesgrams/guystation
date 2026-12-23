@@ -1,0 +1,1262 @@
+const assert = require("assert");
+const fs = require("fs");
+const http = require("http");
+const path = require("path");
+const express = require("express");
+const puppeteer = require("puppeteer");
+
+const assets = path.join(__dirname, "../assets");
+const cover = {url: "/assets/logo.png", width: 100, height: 150};
+const longTitle = "The Complete Collection of Adventures from the Mountains to the Sea and Back Again";
+function game(name, extra) {
+    return Object.assign({game: name, currentSave: "default", saves: {default: {screenshots: []}}}, extra);
+}
+const systems = {
+    browser: {games: {
+        Bookmark: game("Bookmark", {siteUrl: "https://example.invalid/", favicon: true,
+            cover: {url: "/assets/logo.png", width: 128, height: 128}}),
+        [longTitle]: game(longTitle, {siteUrl: "https://example.invalid/collection",
+            playtimeInfo: {totalSessions: 1, totalPlaytime: 600000}})
+    }},
+    gba: {games: {}},
+    media: {games: {Film: game("Film", {rom: "Film.mp4"})}},
+    nes: {games: {
+        Atlas: game("Atlas", {cover}), Broken: game("Broken", {cover: {url: "/broken-cover.png"}}),
+        Folder: {game: "Folder", isFolder: true, playtimeInfo: {totalSessions: 2, totalPlaytime: 4260000}, games: {
+            Echo: game("Echo", {cover, lastLaunched: 999, currentSave: "slot-2", saves: {"slot-2": {screenshots: []}},
+                playtimeInfo: {totalSessions: 2, totalPlaytime: 4260000}}),
+            Archive: {game: "Archive", isFolder: true, games: {
+                Leaf: game("Leaf"), Blur: game("Blur", {cover: {url: "/broken-cover.png"}})
+            }},
+            Extra: game("Extra", {cover: Object.assign({}, cover, {url: "/assets/logo.png?extra"})})
+        }},
+        "Folder Plus": {game: "Folder Plus", isFolder: true, games: {Pine: game("Pine")}},
+        Paper: game("Paper")
+    }},
+    snes: {games: {Echo: game("Echo", {cover}), Lake: game("Lake"), Moon: game("Moon"), Ridge: game("Ridge"), Snow: game("Snow")}}
+};
+
+async function checkLoadingTrain(page) {
+    await page.evaluate(() => document.fonts.ready.then(() => true));
+    const resting = await page.$eval("#wordmark", el => {
+        const {left, top} = el.getBoundingClientRect();
+        return {left, top};
+    });
+    await page.evaluate(() => startRequest());
+    try {
+        await page.waitForFunction(({left, top}) => {
+            const el = document.getElementById("wordmark");
+            const rect = el.getBoundingClientRect();
+            const heading = getComputedStyle(el.parentElement);
+            const controls = document.getElementById("search-sort");
+            return rect.left < left - 3 && rect.right > 0 && rect.top === top && top >= 0 &&
+                ["#search-sort", "#time", "#ip"].every(selector => {
+                    const opacity = Number(getComputedStyle(document.querySelector(selector)).opacity);
+                    return opacity > 0 && opacity < 1;
+                }) &&
+                heading.opacity === "1" && getComputedStyle(el).opacity === "1" &&
+                Number(heading.zIndex) > Number(getComputedStyle(controls).zIndex) &&
+                heading.pointerEvents === "none";
+        }, {}, resting);
+    } finally {
+        await page.evaluate(() => endRequest());
+    }
+    assert.deepStrictEqual(await page.evaluate(() => ["#search-sort", "#time", "#ip"].map(selector =>
+        getComputedStyle(document.querySelector(selector)).opacity)), ["1", "1", "1"]);
+    assert.deepStrictEqual(await page.$eval("#wordmark", el => {
+        const {left, top} = el.getBoundingClientRect();
+        return {left, top};
+    }), resting);
+}
+
+async function checkBookshelfHeader(page) {
+    const {boxes, width, libraryTop, inset, libraryBottomGap} = await page.evaluate(() => {
+        const library = document.getElementById("systems");
+        const libraryBounds = library.getBoundingClientRect();
+        const ids = ["wordmark", "search-sort", "time", "ip"];
+        const boxes = ids.map(id => {
+            const rect = document.getElementById(id).getBoundingClientRect();
+            return {id, left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom};
+        }).filter(box => box.right > box.left);
+        return {boxes, width: innerWidth, libraryTop: libraryBounds.top, inset: parseFloat(getComputedStyle(library).paddingLeft),
+            libraryBottomGap: innerHeight - libraryBounds.bottom};
+    });
+    assert(boxes.some(box => box.id === "wordmark") && boxes.some(box => box.id === "search-sort"));
+    const logo = boxes.find(box => box.id === "wordmark"), search = boxes.find(box => box.id === "search-sort");
+    const near = (a, b) => Math.abs(a - b) <= 1;
+    assert(inset >= 8 && inset <= 16 && near(logo.left, inset));
+    assert(near(libraryBottomGap, 0), "The bookshelf should extend behind Cocoa to the bottom of the window");
+    if (width > 360) {
+        assert(near((search.top + search.bottom) / 2, libraryTop / 2), "Search should be centered vertically");
+    } else {
+        assert(near(logo.top, inset) && near(libraryTop - search.bottom, inset), "Stacked header should have balanced margins");
+    }
+    const time = boxes.find(box => box.id === "time"), ip = boxes.find(box => box.id === "ip");
+    if (time && ip) {
+        assert(near(width - time.right, inset) && near(width - ip.right, inset));
+        assert(near((time.top + ip.bottom) / 2, libraryTop / 2), "Time and IP should be centered as a group");
+    }
+    for (const [i, box] of boxes.entries()) {
+        assert(box.left >= -1 && box.right <= width + 1 && box.top >= 0 && box.bottom <= libraryTop + 1,
+            box.id + " extends outside the header at " + width + "px");
+        for (const other of boxes.slice(i + 1)) {
+            assert(box.right <= other.left || other.right <= box.left || box.bottom <= other.top || other.bottom <= box.top,
+                box.id + " overlaps " + other.id + " at " + width + "px");
+        }
+    }
+}
+
+async function run() {
+    const launches = [];
+    const stationSettings = {windowed: false, dedicatedMenuWindow: false, motionDetectGame: null};
+    const stationUpdates = [];
+    let rejectSettingsSave = false;
+    const app = express();
+    const server = http.createServer(app);
+    const io = require("socket.io")(server);
+    const status = {status: "success", fullscreenPip: false};
+    function getResponse(url) {
+        if (url.startsWith("/data")) return Object.assign({systems, systemsDictHash: "fixture",
+            systemsDictHashNoPlaytimeInfo: "fixture", ip: "127.0.0.1"}, status);
+        if (url.startsWith("/settings")) return Object.assign({}, stationSettings, status);
+        return Object.assign({messages: []}, status);
+    }
+    io.on("connection", socket => {
+        socket.on("request", (req, reply) => reply(JSON.stringify(getResponse(req.url))));
+    });
+    app.use((req, res, next) => {
+        res.set("Access-Control-Allow-Origin", "*");
+        res.set("Access-Control-Allow-Headers", "Content-Type");
+        res.set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
+        if (req.method === "OPTIONS") return res.sendStatus(204);
+        next();
+    });
+    app.use(express.json());
+    app.get("/", (req, res) => res.sendFile(path.join(assets, "index.html")));
+    app.use("/assets", express.static(assets));
+    app.get("/systems/:system/icon.png", (req, res) => res.sendFile(path.join(assets, "logo.png")));
+    app.get("/broken-cover.png", (req, res) => res.sendStatus(404));
+    app.post("/launch", (req, res) => {
+        const {system, game, parents} = req.body;
+        launches.push({system, game, parents});
+        res.json(status);
+    });
+    app.post("/recent", (req, res) => res.json(status));
+    app.put("/settings", (req, res) => {
+        stationUpdates.push(req.body.settings);
+        if (rejectSettingsSave) return res.status(422).json({status: "failure", message: "Settings save failed"});
+        Object.assign(stationSettings, req.body.settings);
+        res.json(status);
+    });
+    app.get("*", (req, res) => res.json(getResponse(req.url)));
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+
+    let browser;
+    try {
+        // The menu uses separate HTTP and socket ports. All resolve to the fixture,
+        // including after a reload. Puppeteer creates its own temporary profile.
+        browser = await puppeteer.launch({executablePath: process.env.CHROME_BIN ||
+            (fs.existsSync("/usr/bin/google-chrome") ? "/usr/bin/google-chrome" : puppeteer.executablePath()),
+            args: ["--no-sandbox", "--no-proxy-server", "--host-resolver-rules=MAP guystation.invalid 127.0.0.1:" + server.address().port]});
+        const page = await browser.newPage();
+        await page.evaluateOnNewDocument(() => {
+            // Isolate the fixture from controllers being used on the host.
+            Object.defineProperty(Navigator.prototype, "getGamepads", {configurable: true, value: () => []});
+        });
+        page.setDefaultTimeout(6000);
+        const errors = [];
+        page.on("pageerror", error => errors.push(error.message));
+        await page.setViewport({width: 1280, height: 800});
+        await page.goto("http://guystation.invalid/");
+        await page.waitForSelector(".player-wrapper");
+        const scope = system => '#systems .system[data-system="' + system + '"]';
+        const card = (system, name) => scope(system) + ' .bookshelf-game[data-game="' + name + '"]';
+        const folder = card("nes", "Folder");
+        const archive = card("nes", "Archive");
+        const input = await page.target().createCDPSession();
+        const centerPoint = selector => page.$eval(selector, el => {
+            const {left, top, width, height} = el.getBoundingClientRect();
+            return {x: Math.floor(left + width / 2), y: Math.floor(top + height / 2)};
+        });
+        const wheel = (point, deltaX, deltaY) => input.send("Input.dispatchMouseEvent",
+            Object.assign({type: "mouseWheel", deltaX, deltaY}, point));
+        async function swipe(start, dx, dy) {
+            await input.send("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [start]});
+            for (const part of [0.25, 0.5, 0.75, 1]) {
+                await input.send("Input.dispatchTouchEvent", {type: "touchMove",
+                    touchPoints: [{x: start.x + part * dx, y: start.y + part * dy}]});
+            }
+            await input.send("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []});
+        }
+        const settleScroll = (selector, axis) => page.$eval(selector, async (element, axis) => {
+            let previous = element[axis];
+            for (let steadyFrames = 0; steadyFrames < 4; ) {
+                await new Promise(requestAnimationFrame);
+                steadyFrames = element[axis] === previous ? steadyFrames + 1 : 0;
+                previous = element[axis];
+            }
+        }, axis);
+        async function checkFolder(selector, expanded, child) {
+            await page.waitForFunction((selector, expanded, child) => {
+                const row = document.querySelector(selector);
+                const element = document.querySelector(child);
+                return row && row.getAttribute("aria-expanded") === String(expanded) &&
+                    !row.parentElement.querySelector(".bookshelf-folding") &&
+                    !!(element && element.getClientRects().length) === expanded;
+            }, {}, selector, expanded, child);
+        }
+        const selected = () => page.$eval(".system.selected", shelf => {
+            const row = shelf.querySelector(".game.selected");
+            return [shelf.dataset.system, row ? decodeURIComponent(row.dataset.game) : null];
+        });
+        const coverSize = (system, name) => page.$eval(card(system, name), el => [el.offsetWidth, el.offsetHeight]);
+        async function waitForShelfSizes() {
+            await page.waitForFunction(() => !document.querySelector("#systems").getAnimations({subtree: true})
+                .some(animation => animation instanceof CSSTransition));
+        }
+        async function checkFolderBackground(system, name, expected = true) {
+            const geometry = await page.$eval(card(system, name), el => {
+                const background = el.previousElementSibling;
+                if (!background || !background.matches(".bookshelf-folder-background") || !background.getClientRects().length) return null;
+                const paint = getComputedStyle(background, "::before");
+                const brightness = style => {
+                    const rgb = style.backgroundColor.match(/^rgb\((\d+), (\d+), (\d+)\)$/);
+                    return rgb && rgb.slice(1).reduce((sum, value) => sum + Number(value), 0) / 3;
+                };
+                const shade = brightness(paint);
+                const tiles = Array.from(el.parentElement.querySelectorAll(".bookshelf-game:not(.hidden)"));
+                const index = tiles.indexOf(el);
+                const adjacentShade = tile => {
+                    const band = tile && tile.previousElementSibling;
+                    return band && band.matches(".bookshelf-folder-background") ? brightness(getComputedStyle(band, "::before")) : 0;
+                };
+                const coverRadius = getComputedStyle(el).borderTopLeftRadius;
+                const left = shade > adjacentShade(tiles[index - 1]) ? coverRadius : "0px";
+                const right = shade > adjacentShade(tiles[index + 1]) ? coverRadius : "0px";
+                const halfGap = parseFloat(getComputedStyle(el.parentElement).columnGap) / 2;
+                return {
+                    brightness: shade,
+                    roundedEnds: parseFloat(coverRadius) > 0 && paint.borderTopLeftRadius === left && paint.borderBottomLeftRadius === left &&
+                        paint.borderTopRightRadius === right && paint.borderBottomRightRadius === right,
+                    matchesTile: Math.abs(background.offsetLeft - el.offsetLeft) <= 1 &&
+                        Math.abs(background.offsetWidth - el.offsetWidth) <= 1 && background.offsetHeight >= el.offsetHeight - 1,
+                    fillsGap: Math.abs(parseFloat(paint.left) + halfGap) <= 1 && Math.abs(parseFloat(paint.right) + halfGap) <= 1,
+                    behindArt: getComputedStyle(background).zIndex < 0 && getComputedStyle(el.parentElement).isolation === "isolate",
+                    decorative: background.getAttribute("aria-hidden") === "true" && getComputedStyle(background).pointerEvents === "none"
+                };
+            });
+            if (!expected) return assert.strictEqual(geometry, null, name + " should have no visible folder background");
+            assert(geometry && geometry.brightness > 0 && geometry.matchesTile && geometry.fillsGap && geometry.roundedEnds && geometry.behindArt && geometry.decorative,
+                name + " should have a painted background behind its cover: " + JSON.stringify(geometry));
+            return geometry.brightness;
+        }
+        async function checkSelectionMotion(system, game) {
+            const moving = await page.evaluate(() =>
+                Array.from(document.querySelectorAll(".bookshelf-heading img, .bookshelf-game, .bookshelf-game img"))
+                    .filter(el => getComputedStyle(el).animationName !== "none").map(el =>
+                    [el.closest(".system").dataset.system, el.closest(".bookshelf-heading") ? "icon" : el.dataset.game]));
+            assert.deepStrictEqual(moving, system ? [[system, "icon"], [system, game]] : []);
+            if (game) assert(await page.$eval(card(system, game), el => parseFloat(getComputedStyle(el).outlineWidth) >= 4));
+        }
+        const shelfGeometry = system => page.$eval(scope(system), shelf => ({
+            captionHeight: shelf.querySelector(".bookshelf-title").getBoundingClientRect().height,
+            nextShelfDistance: shelf.nextElementSibling.offsetTop - shelf.offsetTop
+        }));
+        const waitForHitTarget = selector => page.waitForFunction(selector => {
+            const target = document.querySelector(selector);
+            const bounds = target.getBoundingClientRect();
+            return target.contains(document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2));
+        }, {}, selector);
+        const classicCocoa = new Map();
+        async function cocoaLayout() {
+            await page.waitForFunction(() => {
+                const panel = document.querySelector("#functions.open"), dog = document.querySelector(".player-wrapper");
+                return panel && !panel.getAnimations().length && !dog.getAnimations().length;
+            });
+            return page.evaluate(() => [".player-wrapper", "#functions", "#game-functions", "#save-functions",
+                "#more-functions", "#launch-game", "#power-options"].map(selector => {
+                const rect = document.querySelector(selector).getBoundingClientRect();
+                return [innerWidth - rect.right, innerHeight - rect.bottom, rect.width, rect.height].map(Math.round);
+            }));
+        }
+        async function checkOpenCocoa() {
+            const size = await page.evaluate(() => [innerWidth, innerHeight].join("x"));
+            assert.deepStrictEqual(await cocoaLayout(), classicCocoa.get(size), "Cocoa should match Classic at " + size);
+            const ids = await page.$$eval("#functions button", buttons => buttons.map(button => button.id));
+            for (const id of ids) {
+                const selector = "#" + id;
+                await page.$eval(selector, button => button.scrollIntoView({block: "nearest", inline: "nearest"}));
+                await waitForHitTarget(selector);
+            }
+            await waitForHitTarget(".player-wrapper");
+        }
+        async function settings() {
+            if (!await page.$("#functions.open")) await page.click(".player-wrapper");
+            await waitForHitTarget("#power-options");
+            await page.click("#power-options");
+            await page.waitForSelector(".modal-shown #power-options-form #open-settings");
+            assert.strictEqual(await page.$("#power-options-form #classic-view"), null);
+            assert(await page.$eval("#open-settings", button => {
+                const gapAbove = el => el.getBoundingClientRect().top - el.previousElementSibling.getBoundingClientRect().bottom;
+                return gapAbove(button) > gapAbove(button.previousElementSibling);
+            }), "Settings should have more space above it than the power actions");
+            await page.click(".modal-shown #open-settings");
+            await page.waitForSelector(".modal-shown #settings-form #windowed-checkbox");
+        }
+        async function dismissSettings() {
+            await page.mouse.click(2, 2);
+            await page.waitForFunction(() => !document.querySelector(".modal, .dying-modal"));
+            if (await page.$("#functions.open")) await page.mouse.click(2, 2);
+        }
+        let checkedLaunches = 0;
+        async function checkLaunch(expected) {
+            await page.waitForFunction(() => !makingRequest);
+            assert.deepStrictEqual(launches.slice(checkedLaunches), [expected]);
+            checkedLaunches++;
+        }
+        async function checkPointerFocus(system, game, changedShelf = true) {
+            const clickTime = await page.evaluate(() => performance.now());
+            if (changedShelf) await checkFocusedShelf(system);
+            else await waitForShelfSizes();
+            if (game) assert.deepStrictEqual(await selected(), [system, game]);
+            assert.strictEqual(launches.length, checkedLaunches, "Focusing a shelf or cover should not launch anything");
+            // The next separate click exercises ordinary launch, outside the remote double-tap window.
+            await page.waitForFunction(start => performance.now() - start > DOUBLE_TAP_TIME, {}, clickTime);
+        }
+        assert.strictEqual(await page.evaluate(() => localStorage.getItem("guystationMenuView")), null);
+        await page.waitForSelector("#systems.bookshelf");
+        await checkFocusedShelf("local-recent");
+        const initialScroll = await page.$eval("#systems", root => root.scrollTop);
+        const bookmark = card("browser", "Bookmark");
+        await page.$eval(bookmark, el => el.scrollIntoView({block: "center"}));
+        await page.waitForFunction(selector => {
+            const tile = document.querySelector(selector), icon = tile.querySelector(".bookshelf-site-icon");
+            const title = tile.querySelector(".bookshelf-fallback");
+            return icon && icon.naturalWidth && icon.offsetHeight > 0 && icon.offsetWidth < tile.offsetWidth &&
+                title.innerText === "Bookmark" && title.offsetHeight > 0;
+        }, {}, bookmark);
+        await page.$eval("#systems", (root, value) => { root.scrollTop = value; }, initialScroll);
+        assert.deepStrictEqual(await selected(), ["local-recent", null]);
+        await page.evaluate(() => document.fonts.ready.then(() => true));
+        for (const width of [300, 320, 390, 540, 667, 835, 836, 900, 1024, 1100, 1200, 1280]) {
+            await page.setViewport({width, height: 800});
+            await checkBookshelfHeader(page);
+        }
+        async function checkFocusedShelf(system) {
+            assert.strictEqual((await selected())[0], system);
+            await waitForShelfSizes();
+            try {
+                await page.waitForFunction(shelfCentered);
+            } catch (error) {
+                const bounds = await page.$eval(scope(system), shelf => ({
+                    row: shelf.getBoundingClientRect().toJSON(), viewport: shelf.parentElement.getBoundingClientRect().toJSON(),
+                    scroll: shelf.parentElement.scrollTop
+                }));
+                throw new Error(system + " shelf did not center: " + JSON.stringify(bounds) + " (" + error.message + ")");
+            }
+        }
+        function shelfCentered() {
+            const root = document.querySelector("#systems");
+            const shelf = root.querySelector(".bookshelf-shelf.selected");
+            const row = shelf.getBoundingClientRect(), view = root.getBoundingClientRect();
+            if (row.height <= view.height) return Math.abs((row.top + row.bottom - view.top - view.bottom) / 2) <= 2;
+            const heading = shelf.querySelector(".bookshelf-heading").getBoundingClientRect();
+            return heading.top >= view.top - 1 && heading.bottom <= view.bottom;
+        }
+        async function checkIntermediateMotion(selector, property, act, settle) {
+            await page.evaluate((selector, property) => {
+                const position = () => document.querySelector(selector)[property];
+                const samples = [position()];
+                let frame;
+                function sample() {
+                    samples.push(position());
+                    frame = requestAnimationFrame(sample);
+                }
+                frame = requestAnimationFrame(sample);
+                window.finishMotionSample = () => {
+                    cancelAnimationFrame(frame);
+                    return samples.concat(position());
+                };
+            }, selector, property);
+            await act();
+            await settle();
+            const samples = await page.evaluate(() => window.finishMotionSample());
+            const start = samples[0], end = samples[samples.length - 1];
+            assert(samples.some(offset => offset > Math.min(start, end) + 1 && offset < Math.max(start, end) - 1),
+                selector + " should pass through intermediate " + property + " positions: " + samples);
+        }
+        // A sideways flick over an empty shelf cannot displace it vertically.
+        await checkFocusedShelf("local-recent");
+        const beforeSideways = await page.$eval("#systems", root => root.scrollTop);
+        await wheel(await centerPoint(scope("local-recent") + " .bookshelf-empty"), 80, 20);
+        await settleScroll("#systems", "scrollTop");
+        assert.strictEqual(await page.$eval("#systems", root => root.scrollTop), beforeSideways);
+        assert.strictEqual((await selected())[0], "local-recent");
+        // Trackpad deltas accumulate and the trailing movement of one flick stays on one shelf.
+        const libraryPoint = await centerPoint("#systems.bookshelf");
+        await checkIntermediateMotion("#systems", "scrollTop", async () => {
+            for (const delta of [18, 18, 18, 16, 13, 10, 8, 4, 1]) await wheel(libraryPoint, 1, delta);
+        }, async () => {
+            await page.waitForSelector(scope("recent") + ".selected");
+            await checkFocusedShelf("recent");
+        });
+        // A single wheel notch in the opposite direction returns to the empty first shelf.
+        await wheel(libraryPoint, 0, -100);
+        await page.waitForSelector(scope("local-recent") + ".selected");
+        await checkFocusedShelf("local-recent");
+        // Separate mouse notches can advance rapidly without waiting for each shelf to settle.
+        for (const [delta, system] of [[100, "recent"], [100, "browser"], [-100, "recent"], [-100, "local-recent"]]) {
+            await wheel(libraryPoint, 0, delta);
+            await page.waitForSelector(scope(system) + ".selected");
+        }
+        await checkFocusedShelf("local-recent");
+        // Walk through empty, populated, and final shelves and wrap back to the start.
+        await checkIntermediateMotion("#systems", "scrollTop", () => page.keyboard.press("ArrowDown"), () => checkFocusedShelf("recent"));
+        const shelfAppearance = (system, game) => page.$eval(card(system, game), tile => ({
+            height: tile.offsetHeight, opacity: Number(getComputedStyle(tile.closest(".bookshelf-shelf")).opacity)
+        }));
+        const recentFocus = await shelfAppearance("recent", "Echo"), browserIdle = await shelfAppearance("browser", "Bookmark");
+        assert(recentFocus.height >= page.viewport().height * 0.40, "The focused shelf should use the extra desktop space");
+        await checkIntermediateMotion(bookmark, "offsetHeight", () => page.keyboard.press("ArrowDown"), () => checkFocusedShelf("browser"));
+        const browserFocus = await shelfAppearance("browser", "Bookmark"), recentIdle = await shelfAppearance("recent", "Echo");
+        for (const [focused, idle] of [[recentFocus, recentIdle], [browserFocus, browserIdle]]) {
+            assert(focused.height >= idle.height * 1.4, "Focused covers should be noticeably larger");
+            assert(focused.opacity === 1 && idle.opacity > 0.4 && idle.opacity < 0.9, "Other shelves should remain visible and dimmed");
+        }
+        // Reverse the selection while the neighboring shelf is still expanding.
+        await page.keyboard.press("ArrowDown");
+        await page.waitForFunction((selector, height) => document.querySelector(selector).offsetHeight < height - 1, {}, bookmark, browserFocus.height);
+        await page.keyboard.press("ArrowUp");
+        await checkFocusedShelf("browser");
+        assert.deepStrictEqual(await shelfAppearance("browser", "Bookmark"), browserFocus);
+        for (const system of ["gba", "media", "nes", "snes", "local-recent"]) {
+            await page.keyboard.press("ArrowDown");
+            await checkFocusedShelf(system);
+        }
+        await page.evaluate(() => {
+            const pad = {connected: true, id: "Bookshelf D-pad", axes: [0, 0], buttons: Array(17).fill(0)};
+            pad.buttons[joyMapping.Up[0]] = 1;
+            Object.defineProperty(navigator, "getGamepads", {configurable: true, value: () => [pad]});
+        });
+        await page.waitForSelector(scope("snes") + ".selected");
+        await page.evaluate(() => { delete navigator.getGamepads; });
+        await checkFocusedShelf("snes");
+        await page.keyboard.press("ArrowRight");
+        await checkFocusedShelf("snes");
+        await page.keyboard.press("ArrowUp");
+        await checkFocusedShelf("nes");
+        await page.setViewport({width: 390, height: 800});
+        const nesTrack = scope("nes") + " .bookshelf-track";
+        await checkFocusedShelf("nes");
+        await wheel(await centerPoint(nesTrack), 140, 2);
+        await page.waitForFunction(selector => document.querySelector(selector).scrollLeft > 0, {}, nesTrack);
+        assert.deepStrictEqual(await selected(), ["nes", "Atlas"]);
+        await checkFocusedShelf("nes");
+        await page.$eval(nesTrack, row => { row.scrollLeft = row.scrollWidth; });
+        const beforeOverscroll = await page.$eval("#systems", root => root.scrollTop);
+        await wheel(await centerPoint(nesTrack), 80, 20);
+        await settleScroll("#systems", "scrollTop");
+        assert.strictEqual(await page.$eval("#systems", root => root.scrollTop), beforeOverscroll);
+        // Preserve a deliberately browsed row even when its selected game is offscreen.
+        const browsedOffset = await page.$eval(nesTrack, track => track.scrollLeft);
+        assert(await page.$eval(nesTrack, track => {
+            const selected = track.querySelector(".game.selected");
+            return selected.offsetLeft + selected.offsetWidth < track.scrollLeft;
+        }));
+        await page.keyboard.press("ArrowDown");
+        await checkFocusedShelf("snes");
+        await page.evaluate(() => redraw());
+        await checkFocusedShelf("snes");
+        await page.keyboard.press("ArrowUp");
+        await checkFocusedShelf("nes");
+        await page.waitForFunction((selector, offset) => Math.abs(document.querySelector(selector).scrollLeft - offset) <= 2,
+            {}, nesTrack, browsedOffset);
+        assert.deepStrictEqual(await selected(), ["nes", "Atlas"]);
+        await settleScroll(nesTrack, "scrollLeft");
+        await page.$eval(nesTrack, row => { row.scrollLeft = 0; });
+        assert.deepStrictEqual(await page.evaluate(() => {
+            const current = document.querySelector(".bookshelf-shelf.selected .game.selected");
+            getComputedStyle(current).outlineColor;
+            moveMenuDirection("Right");
+            const next = document.querySelector(".bookshelf-shelf.selected .game.selected");
+            getComputedStyle(next).outlineColor;
+            return [current, next].map(el => el.getAnimations().some(a => a.transitionProperty === "outline-color"));
+        }), [true, true]);
+        await settleScroll(nesTrack, "scrollLeft");
+        await checkIntermediateMotion(nesTrack, "scrollLeft", () => page.keyboard.press("ArrowRight"), async () => {
+            assert.deepStrictEqual(await selected(), ["nes", "Folder"]);
+            await settleScroll(nesTrack, "scrollLeft");
+            await page.waitForFunction(selector => {
+                const row = document.querySelector(selector), cover = row.querySelector(".selected");
+                return cover.offsetLeft + cover.offsetWidth + parseFloat(getComputedStyle(row).paddingLeft)
+                    <= row.scrollLeft + row.clientWidth + 1;
+            }, {}, nesTrack);
+        });
+        for (const key of ["ArrowRight", "ArrowRight", "ArrowLeft", "ArrowLeft", "ArrowLeft", "ArrowLeft"]) {
+            await page.keyboard.press(key);
+        }
+        assert.deepStrictEqual(await selected(), ["nes", "Atlas"]);
+        await page.waitForFunction(selector => document.querySelector(selector).scrollLeft === 0, {}, nesTrack);
+        // A catalog redraw during a move keeps the selected shelf at its intended destination.
+        await page.evaluate(() => { moveMenuDirection("Down"); redraw(); });
+        await checkFocusedShelf("snes");
+        await page.keyboard.press("ArrowUp");
+        await checkFocusedShelf("nes");
+        await page.setViewport({width: 1280, height: 800});
+        await checkLoadingTrain(page);
+        await settings();
+        await page.waitForSelector("#settings-form #update-settings-button");
+        assert.strictEqual(await page.$("#settings-form #back-to-power-options"), null);
+        assert.deepStrictEqual(await page.$$eval("#settings-form h3, #settings-form input[type='checkbox'], #settings-form button",
+            controls => controls.map(el => el.matches("input") ? el.id : el.textContent.trim())), [
+            "Browser", "classic-view", "require-manual-quit",
+            "System", "windowed-checkbox", "dedicated-menu-window", "motion-detect-game-checkbox", "Update"
+        ]);
+        assert.strictEqual(await page.$eval("#require-manual-quit", el => el.closest("label").textContent.trim()), "Require Quit");
+        await page.waitForFunction(() => !document.querySelector(".dying-modal"));
+        const beforeDialogWheel = await selected();
+        await wheel(await centerPoint(".modal-shown #classic-view"), 0, 100);
+        await settleScroll("#systems", "scrollTop");
+        assert.deepStrictEqual(await selected(), beforeDialogWheel);
+        assert.strictEqual(await page.$eval("#classic-view", el => el.checked), false);
+        assert.strictEqual(await page.$eval("#classic-view", el => el.closest("label").textContent.trim()), "Classic view");
+        assert.strictEqual(await page.$eval("#require-manual-quit", el => el.checked), false);
+        async function editBothScopes() {
+            await page.click("#require-manual-quit");
+            await page.click("#classic-view");
+            await page.click("#windowed-checkbox");
+        }
+        const browserPreferences = () => page.evaluate(() => [isBookshelfView(), requireManualQuitBeforeSwitching()]);
+        await editBothScopes();
+        assert.deepStrictEqual(await browserPreferences(), [true, false]);
+        await dismissSettings();
+        await page.reload();
+        await page.waitForSelector("#systems.bookshelf");
+        await settings();
+        for (const id of ["require-manual-quit", "classic-view", "windowed-checkbox"]) {
+            assert.strictEqual(await page.$eval("#" + id, el => el.checked), false);
+        }
+        assert.strictEqual(stationUpdates.length, 0);
+        await editBothScopes();
+        rejectSettingsSave = true;
+        await page.click("#update-settings-button");
+        await page.waitForFunction(() => Array.from(document.querySelectorAll(".toast"))
+            .some(toast => toast.textContent === "Could not update settings"));
+        assert.deepStrictEqual(await browserPreferences(), [true, false]);
+        assert.strictEqual(stationSettings.windowed, false);
+        assert.deepStrictEqual(stationUpdates, [{windowed: true}]);
+        rejectSettingsSave = false;
+        await page.click("#update-settings-button");
+        await page.waitForSelector("#systems:not(.bookshelf)");
+        assert.deepStrictEqual(await browserPreferences(), [false, true]);
+        assert.strictEqual(stationSettings.windowed, true);
+        assert.deepStrictEqual(stationUpdates, [{windowed: true}, {windowed: true}]);
+        const beforeArrows = await selected();
+        await page.keyboard.press("ArrowDown");
+        assert.deepStrictEqual(await selected(), beforeArrows);
+        await dismissSettings();
+        await page.reload();
+        await page.waitForSelector(".player-wrapper");
+        assert.strictEqual(await page.$("#systems.bookshelf"), null);
+        assert.strictEqual(await page.evaluate(() => localStorage.guystationMenuView), "classic");
+        assert.deepStrictEqual(await selected(), beforeArrows);
+        await checkLoadingTrain(page);
+        await page.click(".player-wrapper");
+        for (const [width, height] of [[390, 844], [667, 375], [1280, 800]]) {
+            await page.setViewport({width, height});
+            classicCocoa.set(width + "x" + height, await cocoaLayout());
+        }
+        await settings();
+        assert.strictEqual(await page.$eval("#classic-view", el => el.checked), true);
+        assert.strictEqual(await page.$eval("#require-manual-quit", el => el.checked), true);
+        assert.strictEqual(await page.$eval("#windowed-checkbox", el => el.checked), true);
+        await page.click("#require-manual-quit");
+        await page.click("#classic-view");
+        await page.click("#update-settings-button");
+        await page.waitForSelector("#systems.bookshelf");
+        assert.deepStrictEqual(await browserPreferences(), [true, false]);
+        assert.strictEqual(stationUpdates.length, 2, "Changing browser preferences alone should not rewrite station settings");
+        await dismissSettings();
+        await page.reload();
+        await page.waitForSelector("#systems.bookshelf");
+        assert.strictEqual(await page.evaluate(() => localStorage.guystationMenuView), "bookshelf");
+        await page.focus(".player-wrapper");
+        await page.keyboard.press("Enter");
+        await checkOpenCocoa();
+        assert.strictEqual(await page.$eval(".player-wrapper", el => el.getAttribute("aria-expanded")), "true");
+        await page.keyboard.press("Tab");
+        assert.strictEqual(await page.evaluate(() => document.activeElement.id), "launch-game");
+        await page.keyboard.down("Shift");
+        await page.keyboard.press("Tab");
+        await page.keyboard.up("Shift");
+        await page.keyboard.press("Space");
+        await page.waitForFunction(() => !document.querySelector("#functions.open"));
+        assert.strictEqual(await page.$eval("#functions", el => el.hasAttribute("inert")), true);
+        assert.deepStrictEqual(await page.$$eval(".bookshelf-shelf", shelves => shelves.map(shelf => shelf.dataset.system)),
+            ["local-recent", "recent", "browser", "gba", "media", "nes", "snes"]);
+        assert(await page.$(scope("gba") + " .bookshelf-empty"));
+        for (const system of ["local-recent", "recent", "media"]) {
+            await page.click(scope(system) + " .bookshelf-heading img");
+            await checkPointerFocus(system);
+        }
+        // Click the name itself, and then the icon on a different system. Both launch without a ROM.
+        const namePoint = await page.$eval(scope("nes") + " .bookshelf-heading button", button => {
+            button.scrollIntoView({block: "center"});
+            const range = document.createRange();
+            range.selectNodeContents(button.lastChild);
+            const label = range.getBoundingClientRect();
+            return {x: label.left + label.width / 2, y: label.top + label.height / 2,
+                outside: button.closest(".system").getBoundingClientRect().right - 5};
+        });
+        await page.mouse.click(namePoint.outside, namePoint.y);
+        assert.strictEqual((await selected())[0], "media");
+        assert.strictEqual(launches.length, checkedLaunches);
+        await page.mouse.click(namePoint.x, namePoint.y);
+        await checkPointerFocus("nes");
+        await page.click(scope("nes") + " .bookshelf-heading button");
+        await checkLaunch({system: "nes", game: null, parents: []});
+        await page.click(scope("gba") + " .bookshelf-heading img");
+        await checkPointerFocus("gba");
+        await page.click(scope("gba") + " .bookshelf-heading img");
+        await checkLaunch({system: "gba", game: null, parents: []});
+        await page.focus(scope("snes") + " .bookshelf-heading button");
+        await page.keyboard.press("Enter");
+        await checkLaunch({system: "snes", game: null, parents: []});
+        assert(await page.$(scope("local-recent") + " .bookshelf-empty"));
+        await checkFolder(folder, false, card("nes", "Echo"));
+        assert.strictEqual(await page.$eval(folder + " .bookshelf-folder-label", el => el.innerText), "Folder");
+        assert.strictEqual(await page.$eval(folder + " .bookshelf-folder-label",
+            el => getComputedStyle(el, "::before").color), "rgb(255, 255, 255)");
+        await page.waitForFunction(selector => {
+            const covers = document.querySelectorAll(selector + " .bookshelf-stack > .bookshelf-layer img");
+            return Array.from(covers).filter(el => el.naturalWidth && el.getBoundingClientRect().height).length >= 2;
+        }, {}, folder);
+        await page.waitForFunction(selector => {
+            const image = document.querySelector(selector + " .bookshelf-cover");
+            return image && image.naturalWidth > 0 && image.getBoundingClientRect().height > 0;
+        }, {}, card("nes", "Atlas"));
+        const geometry = await page.$eval(scope("nes"), shelf => {
+            const covers = shelf.querySelectorAll(".bookshelf-game:not(.hidden)");
+            return [covers[0].offsetTop === covers[1].offsetTop, covers[0].offsetLeft < covers[1].offsetLeft,
+                shelf.offsetTop < shelf.nextElementSibling.offsetTop,
+                getComputedStyle(shelf.querySelector(".bookshelf-track")).borderBottomWidth === "0px"];
+        });
+        assert.deepStrictEqual(geometry, [true, true, true, true]);
+        await page.waitForFunction(selector => {
+            const fallback = document.querySelector(selector + " .bookshelf-fallback");
+            return fallback && !fallback.hidden && getComputedStyle(fallback).display !== "none";
+        }, {}, card("nes", "Broken"));
+        assert.strictEqual(await page.$eval(card("nes", "Paper") + " .bookshelf-fallback", el => el.innerText), "Paper");
+        await page.click(card("nes", "Paper"));
+        await checkPointerFocus("nes", "Paper");
+        await page.reload();
+        await page.waitForSelector("#systems.bookshelf");
+        assert.deepStrictEqual(await selected(), ["nes", "Paper"]);
+        await page.click(card("nes", "Paper"));
+        await checkLaunch({system: "nes", game: "Paper", parents: []});
+        await checkFocusedShelf("nes");
+        assert.strictEqual(await page.$(scope("nes") + " .bookshelf-details .playtime"), null);
+        const nesGeometry = await shelfGeometry("nes");
+        await page.click(card("browser", "Bookmark"));
+        await checkPointerFocus("browser", "Bookmark");
+        await page.click(card("browser", "Bookmark"));
+        await checkLaunch({system: "browser", game: "Bookmark", parents: []});
+        assert.strictEqual(await page.$(scope("browser") + " .bookshelf-details .current-save"), null);
+
+        // Selecting a folder on an inactive shelf focuses its cover before the next click expands it.
+        await page.click(folder);
+        await checkPointerFocus("nes", "Folder");
+        await checkFolder(folder, false, card("nes", "Echo"));
+        const followingFolder = card("nes", "Folder%20Plus");
+        async function checkFolderSlide(expanded) {
+            await checkIntermediateMotion(followingFolder, "offsetLeft", () => page.click(folder),
+                () => checkFolder(folder, expanded, card("nes", "Echo")));
+        }
+        await checkFolderSlide(true);
+        await checkFolder(card("nes", "Folder%20Plus"), false, card("nes", "Pine"));
+        assert.deepStrictEqual(await selected(), ["nes", "Folder"]);
+        assert.strictEqual(await page.$(scope("nes") + " .bookshelf-details .current-save"), null);
+        assert.strictEqual(await page.$eval(scope("nes") + " .bookshelf-details .playtime", el => el.innerText), "01:11");
+        await checkFocusedShelf("nes");
+        assert.deepStrictEqual(await shelfGeometry("nes"), nesGeometry);
+        await checkFolderSlide(false);
+        // Reverse an opening folder before its children finish sliding out.
+        await page.evaluate(async selector => {
+            document.querySelector(selector).click();
+            await new Promise(requestAnimationFrame);
+            document.querySelector(selector).click();
+        }, folder);
+        await checkFolder(folder, false, card("nes", "Echo"));
+        await page.keyboard.press("ArrowRight");
+        assert.strictEqual(await page.$eval(".system.selected .game.selected", el => el.dataset.parents), "");
+        await page.keyboard.press("ArrowLeft");
+        assert.deepStrictEqual(await selected(), ["nes", "Folder"]);
+        await page.keyboard.press("Enter");
+        await checkFolder(folder, true, card("nes", "Echo"));
+        await checkFolder(archive, false, card("nes", "Leaf"));
+        // A folder with only missing or broken artwork remains identifiable and interactive.
+        assert.strictEqual(await page.$eval(archive + " .bookshelf-folder-label", el => el.innerText), "Archive");
+        await page.click(archive);
+        await checkPointerFocus("nes", "Archive", false);
+        await checkFolder(archive, false, card("nes", "Leaf"));
+        await page.click(archive);
+        await checkFolder(archive, true, card("nes", "Leaf"));
+        const rootSize = await coverSize("nes", "Atlas");
+        assert.deepStrictEqual(await coverSize("nes", "Echo"), rootSize);
+        assert.deepStrictEqual(await coverSize("nes", "Leaf"), await coverSize("nes", "Paper"));
+        const outerShade = await checkFolderBackground("nes", "Echo"), nestedShade = await checkFolderBackground("nes", "Leaf");
+        assert(nestedShade > outerShade, "The nested folder contents should have a lighter background");
+        assert.strictEqual(await checkFolderBackground("nes", "Blur"), nestedShade);
+        for (const name of ["Archive", "Extra"]) assert.strictEqual(await checkFolderBackground("nes", name), outerShade);
+        for (const name of ["Atlas", "Folder", "Folder%20Plus"]) await checkFolderBackground("nes", name, false);
+        await page.click(folder);
+        await checkPointerFocus("nes", "Folder", false);
+        await checkFolder(folder, true, card("nes", "Leaf"));
+        await page.click(folder);
+        await checkFolder(folder, false, card("nes", "Leaf"));
+        await checkFolderBackground("nes", "Echo", false);
+        await checkFolderBackground("nes", "Leaf", false);
+        await page.evaluate(() => {
+            const pad = {connected: true, id: "Bookshelf test pad", axes: [0, 0], buttons: Array(17).fill(0)};
+            pad.buttons[joyMapping.A[0]] = 1;
+            Object.defineProperty(navigator, "getGamepads", {configurable: true, value: () => [pad]});
+        });
+        await checkFolder(folder, true, card("nes", "Leaf"));
+        await page.evaluate(() => { delete navigator.getGamepads; });
+        assert.strictEqual(launches.length, checkedLaunches);
+        await page.reload();
+        await page.waitForSelector("#systems.bookshelf");
+        assert.deepStrictEqual(await selected(), ["nes", "Folder"]);
+        await checkFolder(archive, true, card("nes", "Leaf"));
+        await page.evaluate(() => {
+            window.castRequests = 0;
+            displayPreferredScreencast = () => { window.castRequests++; };
+        });
+
+        await page.click(card("nes", "Echo"));
+        await checkPointerFocus("nes", "Echo", false);
+        assert.strictEqual(await page.evaluate(() => window.castRequests), 0);
+        await page.click(card("nes", "Echo"));
+        const nested = {system: "nes", game: "Echo", parents: ["Folder"]};
+        await checkLaunch(nested);
+        assert.deepStrictEqual(await selected(), ["nes", "Echo"]);
+        await page.evaluate(() => {
+            systemsDict.nes.games.Folder.games.Echo.playing = true;
+            redraw();
+        });
+        await page.keyboard.press("ArrowRight");
+        for (const system of ["nes", "recent", "local-recent"]) {
+            assert(await page.$eval(card(system, "Echo"), el => {
+                const icon = el.querySelector(".bookshelf-playing.fa-gamepad");
+                if (!icon || !el.getAttribute("aria-label").includes("Now playing")) return false;
+                const bounds = icon.getBoundingClientRect();
+                return bounds.height > 0 && bounds.bottom < el.getBoundingClientRect().top &&
+                    bounds.top >= el.parentElement.getBoundingClientRect().top;
+            }));
+        }
+        await page.keyboard.press("ArrowLeft");
+        await page.evaluate(() => { delete systemsDict.nes.games.Folder.games.Echo.playing; redraw(); });
+        assert.strictEqual(await page.$(".bookshelf-playing"), null);
+        await checkSelectionMotion("nes", "Echo");
+        await checkFolderBackground("nes", "Echo");
+        const motion = await page.target().createCDPSession();
+        await motion.send("Emulation.setEmulatedMedia", {features: [{name: "prefers-reduced-motion", value: "reduce"}]});
+        await checkSelectionMotion();
+        await page.setViewport({width: 390, height: 800});
+        await checkFolderBackground("nes", "Echo");
+        // Inspect the same frame as each input. Reduced motion lands at the destination immediately.
+        assert.deepStrictEqual(await page.evaluate(() => {
+            const root = document.querySelector(".bookshelf");
+            const oldShelf = root.querySelector(".system.selected");
+            moveMenuDirection("Down");
+            const newShelf = root.querySelector(".system.selected");
+            const resized = newShelf.querySelector(".game").offsetHeight > 1.4 * oldShelf.querySelector(".game").offsetHeight;
+            const rowBounds = newShelf.getBoundingClientRect(), view = root.getBoundingClientRect();
+            const vertical = Math.abs((rowBounds.top + rowBounds.bottom - view.top - view.bottom) / 2) <= 2;
+            moveMenuDirection("Up");
+            moveMenuDirection("Right");
+            moveMenuDirection("Left");
+            const active = root.querySelector(".system.selected .game.selected");
+            const row = active.parentElement;
+            const horizontal = row.scrollLeft > 0 && active.offsetLeft >= row.scrollLeft &&
+                active.offsetLeft + active.offsetWidth <= row.scrollLeft + row.clientWidth + 1;
+            return [vertical, horizontal, resized, active.getAnimations().length];
+        }), [true, true, true, 0]);
+        assert.deepStrictEqual(await page.$eval(folder, el => {
+            const child = el.parentElement.querySelector('.game[data-game="Echo"]');
+            el.click();
+            const focusedOpen = el.classList.contains("selected") && child.getClientRects().length > 0;
+            el.click();
+            const hidden = child.getClientRects().length === 0;
+            el.click();
+            return [focusedOpen, hidden, child.getClientRects().length > 0, child.getAnimations().length];
+        }), [true, true, true, 0]);
+        await page.keyboard.press("ArrowRight");
+        assert.deepStrictEqual(await selected(), ["nes", "Echo"]);
+        await page.setViewport({width: 1280, height: 800});
+        await motion.send("Emulation.setEmulatedMedia", {features: []});
+        await motion.detach();
+        assert((await page.$eval(scope("nes") + " .bookshelf-title", el => el.innerText)).includes("Echo"));
+        const details = scope("nes") + " .bookshelf-title .bookshelf-details";
+        assert.deepStrictEqual(await page.$eval(details, el => Array.from(el.children)
+            .filter(child => child.getBoundingClientRect().height).map(child => child.innerText)), ["slot-2", "01:11"]);
+        assert.deepStrictEqual(await shelfGeometry("nes"), nesGeometry);
+        assert.strictEqual(await page.evaluate(() => window.castRequests), 0);
+        await page.keyboard.press("ArrowRight");
+        const right = await selected();
+        assert.strictEqual(right[0], "nes");
+        assert.notStrictEqual(right[1], "Echo");
+        await page.keyboard.press("ArrowLeft");
+        assert.deepStrictEqual(await selected(), ["nes", "Echo"]);
+        await page.keyboard.press("ArrowDown");
+        assert.notStrictEqual((await selected())[0], "nes");
+        await checkSelectionMotion(...await selected());
+        await page.keyboard.press("ArrowUp");
+        assert.deepStrictEqual(await selected(), ["nes", "Echo"]);
+        await checkFocusedShelf("nes");
+        // Returning with the D-pad or arrows already selects the cover for the first pointer click.
+        await page.click(card("nes", "Echo"));
+        await checkLaunch(nested);
+
+        for (const system of ["recent", "local-recent"]) {
+            await checkFolderBackground(system, "Echo", false);
+            await page.click(card(system, "Echo"));
+            await checkPointerFocus(system, "Echo");
+            await page.click(card(system, "Echo"));
+            await checkLaunch(nested);
+            await checkFocusedShelf(system);
+            assert.deepStrictEqual(await coverSize(system, "Echo"), rootSize);
+            assert.deepStrictEqual(await selected(), [system, "Echo"]);
+            assert.strictEqual(await page.$eval(scope(system) + " .bookshelf-details .current-save", el => el.innerText), "slot-2");
+            if (system === "recent") {
+                await page.keyboard.press("Enter");
+                await checkLaunch(nested);
+            }
+        }
+        // The second click on the same cover requests a cast without launching again.
+        await page.click(card("local-recent", "Echo"), {clickCount: 2});
+        await page.waitForFunction(() => window.castRequests === 1);
+        assert.strictEqual(launches.length, checkedLaunches);
+        const nesButton = scope("nes") + " .bookshelf-heading button";
+        // A rapid second click at the same position still belongs to the heading as its shelf moves.
+        const headingPoint = await page.$eval(nesButton, button => {
+            button.scrollIntoView({block: "center"});
+            const {x, y, width, height} = button.getBoundingClientRect();
+            return {x: x + width / 2, y: y + height / 2};
+        });
+        await page.mouse.click(headingPoint.x, headingPoint.y);
+        assert.strictEqual((await selected())[0], "nes");
+        assert.strictEqual(launches.length, checkedLaunches);
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        await page.mouse.click(headingPoint.x, headingPoint.y, {clickCount: 2});
+        await checkLaunch({system: "nes", game: null, parents: []});
+        await page.waitForFunction(() => window.castRequests === 2);
+        assert.strictEqual(launches.length, checkedLaunches);
+        await page.click(card("nes", "Paper"));
+        assert.deepStrictEqual(await selected(), ["nes", "Paper"]);
+        assert.strictEqual(launches.length, checkedLaunches);
+        // A quick second click on the game just selected retains the remote launch-and-cast gesture.
+        await page.click(card("nes", "Paper"), {clickCount: 2});
+        await checkLaunch({system: "nes", game: "Paper", parents: []});
+        await page.waitForFunction(() => window.castRequests === 3);
+        await page.click(folder);
+        await checkPointerFocus("nes", "Folder", false);
+        await checkFolder(folder, true, card("nes", "Echo"));
+        await page.click(folder);
+        await checkFolder(folder, false, card("nes", "Echo"));
+        await page.type("#search", "Echo");
+        await page.waitForFunction(() => !document.querySelector(".bookshelf [data-is-recent]"));
+        assert.strictEqual(await page.$$eval(".bookshelf-game", rows => rows.filter(row => row.getClientRects().length).length), 2);
+        assert.deepStrictEqual(await coverSize("nes", "Echo"), rootSize);
+        await checkFolderBackground("nes", "Echo", false);
+        const searchSelection = await selected();
+        await page.keyboard.press("ArrowRight");
+        assert.deepStrictEqual(await selected(), searchSelection);
+        await settings();
+        assert.strictEqual(await page.$eval("#classic-view", el => el.checked), false);
+        await page.click("#classic-view");
+        await page.click("#update-settings-button");
+        await page.waitForSelector("#systems:not(.bookshelf)");
+        assert.strictEqual(await page.$eval("#search", el => el.value), "Echo");
+        assert.deepStrictEqual(await selected(), searchSelection);
+        await page.reload();
+        await page.waitForSelector(".player-wrapper");
+        assert.strictEqual(await page.$("#systems.bookshelf"), null);
+        // The classic carousel keeps several copies of a system. They must agree
+        // when the same folder is opened or closed with its normal launch control.
+        await page.evaluate(() => {
+            const start = generateStartSystem();
+            start.system = "nes";
+            start.games.nes = {game: "Folder", parents: ""};
+            start.openFolders.nes = [];
+            draw(start);
+        });
+        for (const open of [true, false]) {
+            await page.keyboard.press("Enter");
+            const copies = await page.$$eval(scope("nes"), rows => rows.map(row =>
+                !row.querySelector('.game[data-game="Echo"]').classList.contains("hidden")));
+            assert(copies.length > 1 && copies.every(value => value === open));
+        }
+
+        await page.setViewport({width: 390, height: 844, isMobile: true, hasTouch: true});
+        await page.waitForSelector(".player-wrapper");
+        await settings();
+        await page.tap("#classic-view");
+        await page.tap("#update-settings-button");
+        await page.waitForSelector("#systems.bookshelf");
+        await dismissSettings();
+        await page.waitForFunction(() => {
+            const cocoa = document.querySelector(".player-wrapper");
+            return cocoa.getAttribute("aria-expanded") === "false" && !cocoa.getAnimations().length;
+        });
+        await checkFocusedShelf("nes");
+        const shelfTouch = await centerPoint(nesTrack);
+        await swipe(shelfTouch, 4, -180);
+        await page.waitForSelector(scope("snes") + ".selected");
+        await checkFocusedShelf("snes");
+        await swipe(await centerPoint(scope("snes") + " .bookshelf-track"), -3, 180);
+        await page.waitForSelector(scope("nes") + ".selected");
+        await checkFocusedShelf("nes");
+        const swipeGames = await page.$$eval(nesTrack + " .bookshelf-game:not(.hidden)",
+            rows => rows.map(row => decodeURIComponent(row.dataset.game)));
+        const horizontalStart = await centerPoint(nesTrack);
+        async function checkCoverSnap(selector) {
+            await page.waitForFunction(selector => {
+                const cover = document.querySelector(selector), track = cover.parentElement;
+                const ideal = cover.offsetLeft + cover.offsetWidth / 2 - track.clientWidth / 2;
+                const target = Math.max(0, Math.min(ideal, track.scrollWidth - track.clientWidth));
+                return cover.classList.contains("selected") && Math.abs(target - track.scrollLeft) <= 2;
+            }, {}, selector);
+        }
+        for (let i = swipeGames.indexOf((await selected())[1]); i > 0; i--) await page.keyboard.press("ArrowLeft");
+        await checkCoverSnap(card("nes", encodeURIComponent(swipeGames[0])));
+        // The row follows a held finger while the selection stays on the original cover.
+        const start = {x: 350, y: horizontalStart.y};
+        await input.send("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [start]});
+        for (const distance of [45, 95, 150, 210]) {
+            await input.send("Input.dispatchTouchEvent", {type: "touchMove", touchPoints: [{x: start.x - distance, y: start.y}]});
+        }
+        await page.waitForFunction(selector => document.querySelector(selector).scrollLeft > 130, {}, nesTrack);
+        // Let the finger come to rest so this release has no fling velocity.
+        await new Promise(resolve => setTimeout(resolve, 200));
+        assert.deepStrictEqual(await selected(), ["nes", swipeGames[0]]);
+        const nearest = await page.$eval(nesTrack, track => {
+            const center = track.getBoundingClientRect().left + track.clientWidth / 2;
+            const tiles = Array.from(track.querySelectorAll(".bookshelf-game:not(.hidden)"));
+            const distance = tile => Math.abs(tile.getBoundingClientRect().left + tile.offsetWidth / 2 - center);
+            return decodeURIComponent(tiles.reduce((best, tile) => distance(best) < distance(tile) ? best : tile).dataset.game);
+        });
+        assert.notStrictEqual(nearest, swipeGames[0]);
+        await input.send("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []});
+        const chosen = card("nes", encodeURIComponent(nearest));
+        await checkCoverSnap(chosen);
+        assert.strictEqual(await page.$eval(chosen, row => row.getAttribute("aria-current")), "true");
+
+        // The inactive row keeps the snapped cover in place as it shrinks and grows again.
+        await page.$eval(chosen, cover => {
+            const track = cover.parentElement;
+            let worst = 0;
+            const observer = new ResizeObserver(() => {
+                const center = cover.offsetLeft + cover.offsetWidth / 2 - track.clientWidth / 2;
+                const target = Math.max(0, Math.min(center, track.scrollWidth - track.clientWidth));
+                worst = Math.max(worst, Math.abs(target - track.scrollLeft));
+            });
+            observer.observe(cover);
+            window.finishCoverAnchorCheck = () => { observer.disconnect(); return worst; };
+        });
+        await swipe(horizontalStart, 2, -150);
+        await checkFocusedShelf("snes");
+        await checkCoverSnap(chosen);
+        await swipe(horizontalStart, 2, 150);
+        await swipe(horizontalStart, 2, -150);
+        await checkFocusedShelf("snes");
+        await checkCoverSnap(chosen);
+        await swipe(horizontalStart, 2, 150);
+        await checkFocusedShelf("nes");
+        await checkCoverSnap(chosen);
+        const drift = await page.evaluate(() => window.finishCoverAnchorCheck());
+        assert(drift <= 2, "The remembered cover moved " + drift + "px away from its horizontal anchor");
+
+        // A quick flick travels farther than the held drag and can skip intervening games.
+        await swipe(start, -310, 2);
+        await page.waitForFunction((selector, names, initial) => {
+            const current = document.querySelector(selector + " .game.selected");
+            return names.indexOf(decodeURIComponent(current.dataset.game)) >= initial + 2;
+        }, {}, nesTrack, swipeGames, swipeGames.indexOf(nearest));
+        const flingGame = (await selected())[1];
+        await checkCoverSnap(card("nes", encodeURIComponent(flingGame)));
+        await swipe({x: 40, y: horizontalStart.y}, 310, 2);
+        await page.waitForFunction((selector, game) =>
+            decodeURIComponent(document.querySelector(selector + " .game.selected").dataset.game) !== game, {}, nesTrack, flingGame);
+        const reverseGame = (await selected())[1];
+        assert(swipeGames.indexOf(reverseGame) < swipeGames.indexOf(flingGame));
+        await checkCoverSnap(card("nes", encodeURIComponent(reverseGame)));
+        assert.deepStrictEqual(await page.$$eval(nesTrack + " .bookshelf-game:not(.hidden)",
+            rows => rows.map(row => decodeURIComponent(row.dataset.game))), swipeGames, "Panning past a folder should keep its contents closed");
+
+        // A pan can select a cover on an inactive shelf once its own row has settled.
+        const snesTrack = scope("snes") + " .bookshelf-track";
+        // Let selection finish centering NES before bringing its neighbor under the finger.
+        await page.waitForFunction(() => !document.getElementById("systems").shelfScroll);
+        await page.$eval(snesTrack, track => track.scrollIntoView({block: "center"}));
+        assert.strictEqual((await selected())[0], "nes");
+        const snesPoint = await centerPoint(snesTrack);
+        assert(await page.$eval(snesTrack, (track, y) => track.contains(document.elementFromPoint(350, y)), snesPoint.y));
+        await swipe({x: 350, y: snesPoint.y}, -295, 3);
+        await page.waitForSelector(scope("snes") + ".selected");
+        await checkFocusedShelf("snes");
+        const swipeGame = (await selected())[1];
+        await checkCoverSnap(card("snes", encodeURIComponent(swipeGame)));
+        assert.strictEqual(launches.length, checkedLaunches);
+        await page.tap(card("snes", encodeURIComponent(swipeGame)));
+        await checkLaunch({system: "snes", game: swipeGame, parents: []});
+        await page.tap(".player-wrapper");
+        await checkOpenCocoa();
+        await page.setViewport({width: 667, height: 375, isMobile: true, hasTouch: true});
+        await checkBookshelfHeader(page);
+        await checkOpenCocoa();
+        await settings();
+        assert.strictEqual(await page.$eval("#classic-view", el => el.checked), false);
+        await dismissSettings();
+        await page.tap(scope("browser") + " .bookshelf-heading img");
+        await checkPointerFocus("browser");
+        await page.tap(scope("browser") + " .bookshelf-heading img");
+        await checkLaunch({system: "browser", game: null, parents: []});
+        await page.keyboard.press("ArrowDown");
+        await page.keyboard.press("ArrowUp");
+        await page.keyboard.press("ArrowRight");
+        assert.deepStrictEqual(await selected(), ["browser", longTitle]);
+        await checkFocusedShelf("browser");
+        const landscapeCover = await shelfAppearance("browser", "Bookmark");
+        assert(landscapeCover.height > (await shelfAppearance("recent", "Echo")).height);
+        assert(landscapeCover.height >= page.viewport().height * 0.30, "The focused cover should grow in phone landscape");
+        assert(await page.$eval(scope("browser"), shelf => {
+            const view = shelf.parentElement.getBoundingClientRect();
+            const heading = shelf.querySelector(".bookshelf-heading").getBoundingClientRect();
+            const time = shelf.querySelector(".bookshelf-details .playtime").getBoundingClientRect();
+            return heading.top >= view.top && time.height > 0 && time.bottom <= view.bottom;
+        }), "The selected title and playtime should fit within the bookshelf in phone landscape");
+        await page.setViewport({width: 390, height: 844, isMobile: true, hasTouch: true});
+        await page.tap(card("browser", "Bookmark"));
+        await checkPointerFocus("browser", "Bookmark", false);
+        await checkBookshelfHeader(page);
+        assert((await shelfAppearance("browser", "Bookmark")).height >= page.viewport().height * 0.38,
+            "The focused cover should grow in phone portrait");
+        await page.tap(card("browser", "Bookmark"));
+        await checkLaunch({system: "browser", game: "Bookmark", parents: []});
+        const shortCaption = await shelfGeometry("browser");
+        await page.tap(card("browser", encodeURIComponent(longTitle)));
+        await checkPointerFocus("browser", longTitle, false);
+        await page.tap(card("browser", encodeURIComponent(longTitle)));
+        await checkLaunch({system: "browser", game: longTitle, parents: []});
+        assert.deepStrictEqual(await selected(), ["browser", longTitle]);
+        assert.deepStrictEqual(await shelfGeometry("browser"), shortCaption);
+        await page.$eval(folder, el => el.scrollIntoView({block: "center"}));
+        await waitForHitTarget(folder);
+        const wasOpen = await page.$eval(folder, el => el.getAttribute("aria-expanded") === "true");
+        await page.tap(folder);
+        await checkPointerFocus("nes", "Folder");
+        await checkFolder(folder, wasOpen, card("nes", "Echo"));
+        await page.tap(folder);
+        await checkFolder(folder, !wasOpen, card("nes", "Echo"));
+        await page.$eval(card("snes", "Snow"), el => el.scrollIntoView({block: "center"}));
+        await waitForHitTarget(card("snes", "Snow"));
+        await page.tap(card("snes", "Snow"));
+        await checkPointerFocus("snes", "Snow");
+        await page.tap(card("snes", "Snow"));
+        await checkLaunch({system: "snes", game: "Snow", parents: []});
+        await page.waitForSelector(card("snes", "Snow") + ".selected");
+        assert.deepStrictEqual(await selected(), ["snes", "Snow"]);
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+        await page.evaluate(() => {
+            localStorage.guystationRemoteMode = "true";
+            window.open = url => { window.testOpenedUrl = url; return {}; };
+        });
+        await page.tap(scope("browser") + " .bookshelf-heading button");
+        await checkPointerFocus("browser");
+        assert.strictEqual(await page.evaluate(() => window.testOpenedUrl), undefined);
+        await page.tap(scope("browser") + " .bookshelf-heading button");
+        assert.strictEqual(await page.evaluate(() => window.testOpenedUrl), "https://example.invalid/collection");
+        await page.tap(bookmark);
+        await checkPointerFocus("browser", "Bookmark", false);
+        assert.strictEqual(await page.evaluate(() => window.testOpenedUrl), "https://example.invalid/collection");
+        await page.tap(bookmark);
+        assert.strictEqual(await page.evaluate(() => window.testOpenedUrl), "https://example.invalid/");
+        await page.tap(scope("media") + " .bookshelf-heading button");
+        await checkPointerFocus("media");
+        assert.strictEqual(await page.$(".modal #remote-media-form"), null);
+        await page.tap(scope("media") + " .bookshelf-heading button");
+        assert((await page.$eval(".modal #remote-media-form video", video => video.src)).endsWith("/Film/Film.mp4"));
+        assert.strictEqual(launches.length, checkedLaunches);
+        assert.deepStrictEqual(errors, []);
+        await page.goto("http://guystation.invalid/?is_server=true");
+        await page.waitForSelector("#systems.bookshelf");
+        assert.deepStrictEqual(await page.$$eval(".bookshelf [data-is-recent]", shelves =>
+            shelves.map(shelf => shelf.dataset.system)), ["recent"]);
+        assert.strictEqual(await page.$eval(".bookshelf-shelf", shelf => shelf.dataset.system), "recent");
+        await page.setViewport({width: 1280, height: 800});
+        await page.waitForSelector("#systems .system.selected");
+        await page.evaluate(() => {
+            const start = generateStartSystem();
+            localStorage.guystationMenuView = "classic";
+            start.system = "browser";
+            start.games.browser = {game: "Bookmark", parents: ""};
+            draw(start);
+        });
+        await page.waitForFunction(() => {
+            const preview = document.querySelector(".game-preview.website-preview:not(.game-preview-dying)");
+            return preview && preview.querySelector("img").naturalWidth > 0 &&
+                preview.querySelector(".game-preview-title").textContent === "Bookmark";
+        });
+        // Two independent open folders and a deep branch exercise the rendered depth limit.
+        await page.evaluate(() => {
+            const start = generateStartSystem();
+            localStorage.guystationMenuView = "bookshelf";
+            start.system = "nes";
+            start.games.nes = {game: "Folder", parents: ""};
+            start.openFolders.nes = ["Folder", "Folder Plus"].map(game => ({game, parents: []}));
+            let branch = systemsDict.nes.games["Folder Plus"];
+            const parents = [branch.game];
+            for (let depth = 1; depth <= 6; depth++) {
+                const name = "Level " + depth;
+                branch.games[name] = {game: name, isFolder: true, games: {}};
+                branch = branch.games[name];
+                start.openFolders.nes.push({game: name, parents: parents.slice()});
+                parents.push(name);
+            }
+            draw(start);
+        });
+        const shades = [];
+        for (let i = 1; i <= 6; i++) shades.push(await checkFolderBackground("nes", "Level%20" + i));
+        assert(shades[0] < shades[1] && shades[1] < shades[2] && shades[2] < shades[3]);
+        assert(shades.slice(4).every(shade => shade === shades[3]), "Deep folder shading should stop getting brighter");
+        assert.strictEqual(await checkFolderBackground("nes", "Pine"), await checkFolderBackground("nes", "Echo"));
+        await page.click(folder);
+        await checkFolder(folder, false, card("nes", "Echo"));
+        await checkFolderBackground("nes", "Echo", false);
+        assert.strictEqual(await checkFolderBackground("nes", "Pine"), shades[0]);
+        assert.strictEqual(await checkFolderBackground("nes", "Level%206"), shades[3]);
+
+        // Reload with two shelves remembering covers beyond their initially visible games.
+        for (let i = 1; i <= 12; i++) {
+            const name = "Game " + i;
+            if (i === 8) systems.snes.games[name] = game(name, {cover: {url: cover.url, width: 800, height: 300}});
+            else if (i === 9) systems.snes.games[name] = {game: name, isFolder: true, games: {Child: game("Child")}};
+            else systems.snes.games[name] = game(name);
+        }
+        await page.setViewport({width: 390, height: 844});
+        await page.evaluate(() => {
+            const start = generateStartSystem();
+            start.system = "media";
+            start.games.nes = {game: "Extra", parents: "Folder"};
+            start.openFolders.nes = [{game: "Folder", parents: []}];
+            start.games.snes = {game: "Game 8", parents: ""};
+            localStorage.guystationStartSystem = JSON.stringify(start);
+        });
+        await page.reload();
+        await page.waitForSelector(scope("media") + ".selected");
+        const restored = [["nes", "Extra"], ["snes", "Game 8"]];
+        const coverPosition = (system, name) => page.$eval(card(system, encodeURIComponent(name)), cover => {
+            const track = cover.parentElement;
+            const x = cover.offsetLeft - track.scrollLeft;
+            return {center: x + cover.offsetWidth / 2, width: cover.offsetWidth, scroll: track.scrollLeft,
+                selected: cover.classList.contains("selected"),
+                visible: cover.offsetWidth > 0 && x >= -1 && x + cover.offsetWidth <= track.clientWidth + 1};
+        });
+        async function restoredPositions() {
+            const positions = [];
+            for (const [system, name] of restored) {
+                const before = await coverPosition(system, name);
+                assert(before.selected && before.visible && before.scroll > 0,
+                    system + " should show its saved cover before the shelf receives focus");
+                positions.push(before);
+            }
+            return positions;
+        }
+        await restoredPositions();
+        await page.setViewport({width: 320, height: 740});
+        await waitForShelfSizes();
+        const beforeFocus = await restoredPositions();
+        for (const [index, [system, name]] of restored.entries()) {
+            await page.keyboard.press("ArrowDown");
+            await checkFocusedShelf(system);
+            const after = await coverPosition(system, name), before = beforeFocus[index];
+            assert(after.selected && after.visible, system + " should keep its saved cover in view");
+            assert(Math.abs(after.center - before.center) <= Math.abs(after.width - before.width) / 2 + 2,
+                system + " shifted the cover beyond what was needed for its larger size");
+        }
+        // Browsing an inactive shelf back to its start takes precedence over the initial placement.
+        await page.keyboard.press("ArrowUp");
+        await checkFocusedShelf("nes");
+        await page.$eval(scope("snes") + " .bookshelf-track", track => { track.scrollLeft = 0; });
+        await page.evaluate(() => redraw());
+        const browsed = await coverPosition("snes", "Game 8");
+        assert(browsed.selected && !browsed.visible && browsed.scroll === 0);
+
+        // Hit-test the visible edges directly: page.click(selector) would scroll the cover into view.
+        const neighborTrack = scope("snes") + " .bookshelf-track";
+        async function neighbors() {
+            const edges = await page.$eval(neighborTrack, track => {
+                const cards = Array.from(track.querySelectorAll(".bookshelf-game:not(.hidden)"));
+                const current = cards.indexOf(track.querySelector(".selected"));
+                const view = track.getBoundingClientRect();
+                return [-1, 1].map(direction => {
+                    const item = cards[current + direction];
+                    if (!item) return null;
+                    const rect = item.getBoundingClientRect();
+                    const left = Math.max(view.left, rect.left), right = Math.min(view.right, rect.right);
+                    const x = Math.floor(direction < 0 ? right - 8 : left + 8);
+                    const y = Math.floor((rect.top + rect.bottom) / 2);
+                    return {game: decodeURIComponent(item.dataset.game), width: right - left, x, y,
+                        hit: item.contains(document.elementFromPoint(x, y))};
+                });
+            });
+            for (const edge of edges) {
+                if (edge) assert(edge.width >= 40 && edge.hit,
+                    "Expected a clickable piece of " + edge.game + ", got " + JSON.stringify(edge));
+            }
+            return edges;
+        }
+        for (const viewport of [{width: 320, height: 740, isMobile: true, hasTouch: true}, {width: 1280, height: 800}]) {
+            await page.evaluate(() => {
+                const start = generateStartSystem();
+                start.system = "snes";
+                start.games.snes = {game: "Game 8", parents: ""};
+                localStorage.guystationStartSystem = JSON.stringify(start);
+            });
+            await page.setViewport(viewport);
+            await page.reload();
+            await page.waitForSelector(scope("snes") + ".selected");
+            await checkFocusedShelf("snes");
+            assert.deepStrictEqual(await selected(), ["snes", "Game 8"]);
+            for (const [side, expected] of [[1, "Game 9"], [1, "Game 10"], [0, "Game 9"], [0, "Game 8"]]) {
+                const edge = (await neighbors())[side];
+                assert.strictEqual(edge.game, expected);
+                if (viewport.hasTouch) await page.touchscreen.tap(edge.x, edge.y);
+                else await page.mouse.click(edge.x, edge.y);
+                assert.deepStrictEqual(await selected(), ["snes", expected]);
+                await settleScroll(neighborTrack, "scrollLeft");
+                assert((await coverPosition("snes", expected)).visible);
+                assert.strictEqual(await page.$eval(card("snes", "Game%209"), el => el.getAttribute("aria-expanded")), "false");
+                assert.strictEqual(launches.length, checkedLaunches);
+            }
+            // The first and last covers have a clickable neighbor on just one side.
+            for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowRight");
+            await settleScroll(neighborTrack, "scrollLeft");
+            assert.deepStrictEqual(await selected(), ["snes", "Game 12"]);
+            assert.strictEqual((await neighbors())[1], null);
+            await page.keyboard.press("ArrowRight");
+            await settleScroll(neighborTrack, "scrollLeft");
+            assert.strictEqual((await neighbors())[0], null);
+            const name = (await selected())[1], point = await centerPoint(card("snes", encodeURIComponent(name)));
+            if (viewport.hasTouch) await page.touchscreen.tap(point.x, point.y);
+            else await page.mouse.click(point.x, point.y);
+            await checkLaunch({system: "snes", game: name, parents: []});
+        }
+    } finally {
+        if (browser) await browser.close();
+        await new Promise(resolve => io.close(resolve));
+    }
+}
+
+run().then(() => console.log("Bookshelf browser checks passed")).catch(error => {console.error(error); process.exitCode = 1;});

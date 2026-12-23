@@ -9,7 +9,7 @@ let now = 0;
 const timers = [];
 const client = vm.createContext({
     console,
-    window: {addEventListener() {}},
+    window: {addEventListener() {}, localStorage: {guystationMenuView: "classic"}},
     document: {
         addEventListener() {}, hasFocus: () => true,
         querySelector: selector => selector === ".system.selected .game.selected" ? selectedGame : null
@@ -80,7 +80,7 @@ poll(1000);
 assert.strictEqual(client.disableMenuControls, true);
 assert.deepStrictEqual(actions, []);
 
-client.window.localStorage = client.localStorage = {};
+client.localStorage = client.window.localStorage;
 client.profilesDict = { One: { A: "key(65)" }, Two: { A: "key(66)" } };
 client.createToast = () => {};
 client.loadEzProfiles = done => done();
@@ -92,3 +92,32 @@ for( const [reverse, expected] of [[false, "Two"], [false, null], [true, "Two"],
     assert.deepStrictEqual(Object.keys(profiles), expected ? ["1", "3"] : []);
     if( expected ) assert(Object.values(profiles).every(entry => entry.name === expected));
 }
+
+delete client.window.localStorage.guystationMenuView;
+client.disableMenuControls = false;
+client.moveBookshelf = (direction, count) => actions.push(["shelf", direction, count]);
+for( const pad of pads ) { pad.axes.fill(0); pad.buttons.fill(0); }
+poll(1100);
+for( const [keyCode, direction] of [[37, "Left"], [39, "Right"], [38, "Up"], [40, "Down"]] ) {
+    let prevented = false;
+    client.document.onkeydown({keyCode, preventDefault() { prevented = true; }});
+    assert(prevented);
+    assert.deepStrictEqual(actions.splice(0), [["shelf", direction, 1]]);
+}
+pads[0].axes[0] = -1;
+pads[1].buttons[14] = 1;
+poll(1110);
+assert.deepStrictEqual(actions.splice(0), [["shelf", "Left", 1], ["shelf", "Down", 1]]);
+
+// Let the search input handle text and caret keys, and buttons handle native activation.
+const search = {closest: selector => selector.includes("input")};
+const button = {closest: selector => selector.includes("button")};
+const nativeOnly = () => assert.fail("keyboard navigation consumed native input");
+for( const keyCode of [37, 39, 32] ) client.document.onkeydown({keyCode, target: search, preventDefault: nativeOnly});
+client.document.onkeydown({keyCode: 13, target: button, preventDefault: nativeOnly});
+
+// The Classic view's global gesture handlers must leave Bookshelf input to the shelf.
+client.scrollWheel({deltaY: 80, preventDefault: nativeOnly});
+client.handleTouchStart({touches: [{clientX: 20, clientY: 10}]});
+client.handleTouchMove({touches: [{clientX: 90, clientY: 10}]});
+assert.deepStrictEqual(actions, []);

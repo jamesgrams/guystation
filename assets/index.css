@@ -185,10 +185,29 @@ h1 {
     display: table;
 }
 
-.game-marquee-header {
-    animation: marquee-header linear infinite;
-    transform: translateY(-100%);
-    width: 0;
+#wordmark {
+    display: inline-block;
+}
+
+.loading-train #wordmark {
+    animation-name: loading-train;
+    animation-timing-function: linear;
+    animation-iteration-count: infinite;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    .loading-train > h1 {
+        z-index: 997;
+        pointer-events: none;
+    }
+
+    .loading-train #search-sort, .loading-train #time, .loading-train #ip {
+        opacity: 0.4;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .loading-train #wordmark { animation-name: none; }
 }
 
 .game-folder { 
@@ -367,9 +386,18 @@ h1 {
     background-color: green;
 }
 
-#power-options-form button:not(#update-settings-button) {
+#power-options-form button {
     width: 100%;
     margin-left: 0;
+}
+
+#power-options-form #open-settings {
+    margin-top: 12px;
+}
+
+#settings-form h3 {
+    margin: 14px 5px 4px;
+    font-size: 1em;
 }
 
 #functions button {
@@ -433,7 +461,7 @@ h1 {
 
 .modal button.uploading {
     opacity: 1;
-    background-image: linear-gradient(to right, #9bd6ae var(--upload-progress, 0%), white var(--upload-progress, 0%));
+    background: linear-gradient(90deg, white var(--upload-progress, 0%), rgba(255, 255, 255, 0.5) var(--upload-progress, 0%));
 }
 
 .modal h2, .dying-modal h2 {
@@ -477,13 +505,16 @@ h1 {
 }
 
 #functions {
+    box-sizing: border-box;
     position: absolute;
     padding: 5px;
     bottom: 0;
     right: 0;
     text-align: center;
     transform: translateX(100%); /* ~24px shown */
-    width: 1048px; /* 58px to add another icon */
+    width: var(--controls-width);
+    max-height: 100%;
+    overflow: auto;
     transition: transform 0.5s, width 0.5s, background-color 1s;
     z-index: 997;
     background-color: #191919;
@@ -498,6 +529,18 @@ h1 {
 
 #functions.open {
     transform: translateX(0);
+}
+
+body {
+    --controls-width: 1060px;
+}
+
+@media (max-width: 1146px) {
+    body { --controls-width: 232px; }
+}
+
+.player-wrapper[aria-expanded="true"] {
+    right: min(calc(42px + var(--controls-width)), calc(100% - 24px));
 }
 
 .screenshot {
@@ -1028,18 +1071,13 @@ h1 {
     width: 200px;
 }
 
+.game-preview.website-preview img {
+    height: 128px;
+    object-fit: scale-down;
+}
+
 .game-preview-title {
     font-size: 100%;
-}
-
-.tmdb-credits {
-    font-size: 50%;
-}
-
-.tmdb-credits img {
-    float: none;
-    width: 64px;
-    padding: 0;
 }
 
 .game-preview-release-date {
@@ -1217,9 +1255,8 @@ h1 {
 }
 
 @keyframes wiggle {
-    0% {transform: rotate(3deg);}
-    50% {transform: rotate(-3deg);}
-    100% {transform: rotate(3deg);}
+    0%, 100% {transform: rotate(var(--wiggle-angle, 3deg));}
+    50% {transform: rotate(calc(-1 * var(--wiggle-angle, 3deg)));}
 }
 
 @keyframes marquee {
@@ -1227,39 +1264,24 @@ h1 {
     100% { transform: translate(calc(-100% - 10px), 0); } /* End the animation after the element has traveled to the left its entire width and then 10 more px to put it past the padding */
 }
 
-@keyframes marquee-header {
-    0% { transform: translate(0, -100%); }
-    100% { transform: translate(calc(-100% - 10px), -100%); } /* End the animation after the element has traveled to the left its entire width and then 10 more px to put it past the padding */
-}
-
-@keyframes marquee-header-no-y-transform {
-    0% { transform: translate(0, 0); }
-    100% { transform: translate(calc(-100% - 10px), 0); } /* End the animation after the element has traveled to the left its entire width and then 10 more px to put it past the padding */
+@keyframes loading-train {
+    from { transform: translateX(calc(100vw - var(--wordmark-left))); }
+    to { transform: translateX(calc(-100% - var(--wordmark-left))); }
 }
 
 @media only screen and (max-width: 835px) and (max-height: 500px) and (min-width: 500px) {
-    #functions {
-        width: 460px !important;
-    }
+    body { --controls-width: 472px; }
     #search-sort {
         left: 10px;
         transform: none;
     }
-    h1 {
+    body:not(.bookshelf-mode) h1 {
         top: 10px !important;
-    }
-    h1:not(.game-marquee) {
         transform: none !important;
-    }
-    .game-marquee-header {
-        animation: marquee-header-no-y-transform linear infinite;
     }
 }
 
 @media only screen and (max-width: 1146px) {
-    #functions {
-        width: 220px;
-    }
     #more-functions .function-row button {
         width: 51px;
     }
@@ -1341,6 +1363,510 @@ h1 {
     }
 }
 
+/* The bookshelf uses the same system and game elements as the carousel. */
+.bookshelf-mode {
+    --shelf-inset: clamp(8px, 1.25vmin, 16px);
+    --shelf-status-size: clamp(20px, 1.55vw, 32px);
+    --shelf-logo-size: clamp(24px, calc(3vw - 1px), 48px);
+    --shelf-header-height: calc(2 * var(--shelf-inset) + max(51px, 1.38 * var(--shelf-logo-size), 2px + 2.3 * var(--shelf-status-size)));
+    --shelf-heading-size: clamp(30px, 2.45vw, 52px);
+    --shelf-caption-size: clamp(25px, 2vw, 44px);
+    --shelf-caption-height: calc(3.45 * var(--shelf-caption-size) + 2px);
+    --playing-icon-size: clamp(18px, 2.1vh, 32px);
+    --shelf-focus-width: clamp(4px, 0.3vw, 7px);
+    --shelf-focus-duration: 240ms;
+    --shelf-preferred-cover-height: clamp(152px, 46vh, 900px);
+    /* Keep the focused heading, cover, playing icon and caption together under the header. */
+    --shelf-available-cover-height: calc(100vh - var(--shelf-header-height)
+        - 2 * var(--shelf-inset) - 1.25 * var(--shelf-heading-size) - var(--shelf-caption-height)
+        - var(--playing-icon-size) - 2 * var(--shelf-focus-width) - 32px);
+    --shelf-focus-height: clamp(56px, var(--shelf-available-cover-height), var(--shelf-preferred-cover-height));
+}
+
+.bookshelf-mode > h1 {
+    top: calc(var(--shelf-header-height) / 2);
+    left: var(--shelf-inset);
+    width: auto;
+    font-size: var(--shelf-logo-size);
+    transform: translateY(-50%);
+}
+
+.bookshelf-mode #search-sort {
+    top: calc(var(--shelf-header-height) / 2);
+    margin: 0 !important;
+    transform: translate(-50%, -50%);
+}
+
+.bookshelf-mode #time,
+.bookshelf-mode #ip {
+    right: var(--shelf-inset);
+    left: auto;
+    padding: 0;
+    font-size: var(--shelf-status-size);
+    line-height: 1.15;
+}
+
+.bookshelf-mode #time { top: calc(var(--shelf-header-height) / 2 - 1.15 * var(--shelf-status-size) - 1px); }
+.bookshelf-mode #ip { top: calc(var(--shelf-header-height) / 2 + 1px); color: #ccc; }
+
+.bookshelf-mode .game-preview,
+.bookshelf-mode > .screenshot {
+    display: none;
+}
+
+/* The browser pans across covers and handles pinch zoom. Vertical swipes select systems. */
+#systems.bookshelf,
+.bookshelf .bookshelf-track {
+    touch-action: pan-x pinch-zoom;
+}
+
+#systems.bookshelf {
+    box-sizing: border-box;
+    top: var(--shelf-header-height);
+    bottom: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overflow-anchor: none;
+    padding: var(--shelf-inset);
+    text-align: left;
+    transform: none;
+    border-top: 1px solid #383633;
+    scrollbar-color: #625a51 transparent;
+    scroll-padding-top: var(--shelf-inset);
+}
+
+/* The first and last systems can occupy the same center position as every other shelf. */
+#systems.bookshelf::before,
+#systems.bookshelf::after {
+    content: "";
+    display: block;
+    height: 50%;
+    pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    #functions, button.player-wrapper { transition: none; }
+}
+
+.bookshelf .bookshelf-shelf {
+    --shelf-cover-height: clamp(38px, calc(var(--shelf-focus-height) * 0.58), 20vh);
+    position: relative;
+    left: auto;
+    padding: 0;
+    margin: 0 0 24px;
+    transform: none;
+    transition: none;
+    opacity: 0.68;
+}
+
+.bookshelf .bookshelf-shelf.selected {
+    --shelf-cover-height: var(--shelf-focus-height);
+    opacity: 1;
+}
+
+.bookshelf .bookshelf-shelf:last-child {
+    margin-bottom: 0;
+}
+
+.bookshelf-heading {
+    margin: 0 0 2px;
+    font-size: calc(0.8 * var(--shelf-heading-size));
+    line-height: 1.2;
+    font-weight: 400;
+    color: #c5c1bc;
+}
+
+.bookshelf-heading button {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    max-width: 100%;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.bookshelf-shelf.selected .bookshelf-heading {
+    font-size: var(--shelf-heading-size);
+    color: #fff5e5;
+}
+
+.bookshelf .bookshelf-heading img {
+    width: 1.25em;
+    height: 1.25em;
+    padding: 0;
+    object-fit: contain;
+    z-index: auto;
+}
+
+.bookshelf .bookshelf-track {
+    --shelf-gap: clamp(12px, 1.1vw, 24px);
+    --cover-radius: 4px;
+    --track-side-padding: calc(var(--shelf-focus-width) + 5px);
+    /* Leave a click target on the adjacent cover beyond the gap on each side. */
+    --neighbor-inset: calc(var(--shelf-gap) + min(44px, 14vw));
+    display: flex;
+    align-items: flex-end;
+    gap: var(--shelf-gap);
+    isolation: isolate;
+    height: auto;
+    margin: 0 calc(-1 * var(--track-side-padding));
+    /* Keep the selected cover's tilted outline inside the scrollable row. */
+    padding: calc(var(--playing-icon-size) + var(--shelf-focus-width) + 6px) var(--track-side-padding)
+        calc(var(--shelf-focus-width) + 7px);
+    opacity: 1;
+    transform: none;
+    transition: none;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overflow-anchor: none;
+    scroll-padding: 0 calc(var(--track-side-padding) + var(--neighbor-inset));
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
+}
+
+.bookshelf-track.bookshelf-single-cover { --neighbor-inset: 0px; }
+
+.bookshelf .bookshelf-track:hover,
+.bookshelf .bookshelf-track:focus-within { scrollbar-color: #796f64 transparent; }
+.bookshelf .bookshelf-track::-webkit-scrollbar { height: 6px; }
+.bookshelf .bookshelf-track::-webkit-scrollbar-thumb { border-radius: 4px; }
+.bookshelf .bookshelf-track:hover::-webkit-scrollbar-thumb,
+.bookshelf .bookshelf-track:focus-within::-webkit-scrollbar-thumb { background: #796f64; }
+
+.bookshelf .bookshelf-game,
+.bookshelf-folder-background {
+    --tile-width: min(calc(100% - 2 * var(--neighbor-inset)), clamp(calc(var(--shelf-cover-height) * 0.52),
+        calc(var(--shelf-cover-height) * var(--cover-ratio, 0.72)), calc(var(--shelf-cover-height) * 1.7)));
+    width: var(--tile-width);
+}
+
+.bookshelf .bookshelf-game {
+    box-sizing: border-box;
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    padding: 0;
+    height: var(--shelf-cover-height);
+    background: #2e2d2c;
+    color: #f3eee7;
+    border: 1px solid #595653;
+    border-radius: var(--cover-radius);
+    outline: var(--shelf-focus-width) solid transparent;
+    outline-offset: 2px;
+    box-shadow: 1px 2px 4px #111;
+    cursor: pointer;
+    opacity: 1;
+    overflow: hidden;
+    white-space: normal;
+    transition: outline-color 0.15s ease-out, border-color 0.15s, box-shadow 0.15s;
+}
+
+.bookshelf-folder-background {
+    position: relative;
+    z-index: calc(var(--folder-depth) - 5);
+    align-self: stretch;
+    flex: none;
+    /* The next cover occupies this same space, so its tilt and shadow stay above the band. */
+    margin-right: calc(-1 * (var(--tile-width) + var(--shelf-gap)));
+    pointer-events: none;
+}
+
+.bookshelf-folder-background::before {
+    content: "";
+    position: absolute;
+    /* Adjacent bands meet halfway between covers, including where the folder depth changes. */
+    inset: calc(-0.5 * var(--shelf-gap));
+    --shade: hsl(32, 6%, calc(15% + var(--folder-depth) * 5.5%));
+    background-color: var(--shade);
+    border-radius: var(--round-left, 0px) var(--round-right, 0px) var(--round-right, 0px) var(--round-left, 0px);
+    /* Keep the shallower shade underneath the curved edge of a nested band. */
+    box-shadow: calc(var(--round-left, 0px) - var(--cover-radius)) 0 var(--shade),
+        calc(var(--cover-radius) - var(--round-right, 0px)) 0 var(--shade);
+}
+
+.bookshelf-folder-start { --round-left: var(--cover-radius); }
+.bookshelf-folder-end { --round-right: var(--cover-radius); }
+
+.bookshelf .bookshelf-game:hover {
+    border-color: #c7baab;
+}
+
+.bookshelf .bookshelf-game.playing {
+    overflow: visible;
+}
+
+.bookshelf-game .bookshelf-playing {
+    position: absolute;
+    bottom: calc(100% + var(--shelf-focus-width) + 4px);
+    left: 50%;
+    transform: translateX(-50%);
+    font-size: var(--playing-icon-size);
+    color: #fff5e5;
+    pointer-events: none;
+}
+
+/* Collapsing children leave keyboard navigation immediately and finish their exit in the row. */
+.bookshelf .bookshelf-game.bookshelf-folding.hidden {
+    display: flex !important;
+    pointer-events: none;
+}
+
+.bookshelf .bookshelf-shelf.selected .bookshelf-game.selected,
+.bookshelf .bookshelf-game:focus-visible {
+    outline-color: #ffe2ae;
+    border-color: #fff;
+}
+
+.bookshelf .bookshelf-game .bookshelf-cover {
+    display: block;
+    position: static;
+    z-index: auto;
+    width: 100%;
+    height: 100%;
+    padding: 0;
+    border-radius: inherit;
+    object-fit: contain;
+    filter: none;
+    animation: none;
+}
+
+.bookshelf .bookshelf-game[data-is-folder] {
+    background: transparent;
+    box-shadow: none;
+    border-color: transparent;
+}
+
+.bookshelf .bookshelf-website {
+    flex-direction: column;
+    gap: 4px;
+}
+
+.bookshelf .bookshelf-game .bookshelf-site-icon {
+    position: static;
+    width: auto;
+    height: auto;
+    max-width: min(58%, 112px);
+    max-height: min(42%, 112px);
+    padding: 0;
+    object-fit: contain;
+    filter: none;
+    animation: none;
+}
+
+.bookshelf-website .bookshelf-fallback { max-height: 48%; }
+
+.bookshelf-stack {
+    position: absolute;
+    inset: 1px;
+    isolation: isolate;
+    pointer-events: none;
+}
+
+.bookshelf-layer, .bookshelf-stack:empty::before {
+    position: absolute;
+    inset: 9% 12% 0 0;
+    z-index: 3;
+    overflow: hidden;
+    background: #393735;
+    border: 1px solid #8c847b;
+    border-radius: 3px;
+    box-shadow: 1px -1px 2px #171614;
+}
+
+.bookshelf-stack:empty::before { content: ""; }
+.bookshelf-layer:nth-child(2) { z-index: 2; transform: translate(6%, -4.5%); background: #514e49; }
+.bookshelf-layer:nth-child(3) { z-index: 1; transform: translate(12%, -9%); background: #666159; }
+.bookshelf .bookshelf-layer img {
+    position: static;
+    width: 100%;
+    height: 100%;
+    padding: 0;
+    object-fit: cover;
+    filter: none;
+    animation: none;
+}
+
+.bookshelf .bookshelf-layer img.bookshelf-site-icon {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    max-width: 64%;
+    max-height: 60%;
+}
+
+.bookshelf-folder-label {
+    position: absolute;
+    inset: auto calc(12% + 1px) 1px 1px;
+    display: flex;
+    align-items: center;
+    gap: 0.35em;
+    padding: 0.35em;
+    background: rgba(21, 20, 19, 0.94);
+    border-radius: 0 0 3px 3px;
+    font-size: clamp(13px, calc(var(--shelf-cover-height) * 0.095), 34px);
+    line-height: 1.15;
+    text-align: left;
+    overflow-wrap: anywhere;
+    pointer-events: none;
+}
+
+.bookshelf-folder-label::before {
+    content: "\f07b";
+    font-family: "Font Awesome 5 Free";
+    font-weight: 900;
+    color: #fff;
+}
+
+.bookshelf-game[aria-expanded="true"] .bookshelf-folder-label::before { content: "\f07c"; }
+
+.bookshelf-game > .game-folder,
+.bookshelf-game > .game-title,
+.bookshelf-game > .current-save,
+.bookshelf-game > .playtime {
+    display: none;
+}
+
+.bookshelf-fallback {
+    box-sizing: border-box;
+    max-height: 100%;
+    padding: 8px;
+    overflow: hidden;
+    font-size: clamp(15px, calc(var(--shelf-cover-height) * 0.11), 44px);
+    line-height: 1.17;
+    font-weight: 400;
+    text-align: center;
+    overflow-wrap: anywhere;
+}
+
+.bookshelf-title, .bookshelf-empty {
+    font-size: var(--shelf-caption-size);
+    line-height: 1.2;
+    overflow-wrap: anywhere;
+}
+
+.bookshelf-title {
+    height: 0;
+    margin: 0;
+    overflow: hidden;
+    opacity: 0;
+    visibility: hidden;
+}
+
+.bookshelf-shelf.selected .bookshelf-title:not(:empty) {
+    /* Keep the shelf steady while switching between games with different metadata. */
+    height: var(--shelf-caption-height);
+    margin-top: 7px;
+    opacity: 1;
+    visibility: visible;
+}
+.bookshelf-name {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+}
+.bookshelf-context { margin-left: 0.65em; color: #c1bab2; font-size: 0.8em; }
+.bookshelf-details {
+    display: flex;
+    gap: 1em;
+    margin-top: 2px;
+    color: #d4cec6;
+    font-size: 0.85em;
+}
+.bookshelf-details > .current-save, .bookshelf-details > .playtime {
+    margin: 0;
+    padding: 0;
+    font-size: inherit;
+    white-space: nowrap;
+}
+.bookshelf-details > .playtime { flex: none; max-width: 100%; }
+.bookshelf-empty { padding: 6px 0; color: #c1bab2; }
+
+@media (max-width: 835px) {
+    .bookshelf-mode {
+        --shelf-logo-size: clamp(21px, 5vw, 32px);
+        --shelf-header-height: calc(2 * var(--shelf-inset) + max(43px, 1.38 * var(--shelf-logo-size)));
+        --shelf-preferred-cover-height: clamp(134px, 43vh, 440px);
+        --shelf-heading-size: 26px;
+        --shelf-caption-size: 21px;
+    }
+    .bookshelf-mode #search-sort {
+        left: auto;
+        right: var(--shelf-inset);
+        transform: translateY(-50%);
+        /* The GuyStation wordmark is about 8.4em wide in the train font. */
+        max-width: calc(100% - 2 * var(--shelf-inset) - 8.5 * var(--shelf-logo-size) - 12px);
+        font-size: 22px;
+    }
+    .bookshelf-mode #search { font-size: 18px; }
+    .bookshelf .bookshelf-track { --shelf-gap: 9px; }
+}
+
+@media (max-width: 360px) {
+    .bookshelf-mode {
+        --shelf-logo-size: clamp(21px, 8vw, 27px);
+        --shelf-header-height: calc(2 * var(--shelf-inset) + 1.38 * var(--shelf-logo-size) + 47px);
+    }
+    .bookshelf-mode > h1 { top: var(--shelf-inset); transform: none; }
+    .bookshelf-mode #search-sort {
+        top: calc(var(--shelf-header-height) - var(--shelf-inset));
+        transform: translateY(-100%);
+        left: var(--shelf-inset);
+        max-width: calc(100% - 2 * var(--shelf-inset));
+    }
+}
+
+@media (max-height: 500px) {
+    .bookshelf-mode {
+        --shelf-heading-size: 22px;
+        --shelf-caption-size: 19px;
+        --playing-icon-size: 14px;
+    }
+    .bookshelf .bookshelf-shelf { margin-bottom: 12px; }
+    .bookshelf-fallback, .bookshelf-folder-label { padding: 5px; }
+}
+
+@media (max-height: 350px) and (orientation: landscape) {
+    .bookshelf-mode { --shelf-caption-height: calc(2.25 * var(--shelf-caption-size) + 2px); }
+    .bookshelf-shelf.selected .bookshelf-title:not(:empty) { margin-top: 3px; }
+    .bookshelf-name { -webkit-line-clamp: 1; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    .bookshelf .bookshelf-shelf { transition: opacity var(--shelf-focus-duration) ease-in-out; }
+    .bookshelf-heading, .bookshelf-fallback, .bookshelf-folder-label {
+        transition: font-size var(--shelf-focus-duration) ease-in-out, color 0.15s ease-out;
+    }
+    .bookshelf .bookshelf-game {
+        transition: width var(--shelf-focus-duration) ease-in-out, height var(--shelf-focus-duration) ease-in-out,
+            outline-color 0.15s ease-out, border-color 0.15s, box-shadow 0.15s;
+    }
+    .bookshelf-folder-background {
+        transition: width var(--shelf-focus-duration) ease-in-out, margin-right var(--shelf-focus-duration) ease-in-out;
+    }
+    .bookshelf-title {
+        transition: height var(--shelf-focus-duration) ease-in-out, margin-top var(--shelf-focus-duration) ease-in-out,
+            opacity 0.15s ease-out, visibility 0s 0.15s;
+    }
+    .bookshelf-shelf.selected .bookshelf-title { transition-delay: 0s; }
+    .bookshelf-shelf.selected .bookshelf-game.selected {
+        --wiggle-angle: 0.65deg;
+        animation: wiggle 1.25s ease-in-out infinite;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .bookshelf .bookshelf-heading img { animation: none; }
+    .bookshelf .bookshelf-game { transition: none; }
+}
 
 .fa,
 .fas,

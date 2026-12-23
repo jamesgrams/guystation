@@ -127,4 +127,4 @@ async function lookupTmdb(candidate, token = process.env.GUYSTATION_TMDB_READ_TO
     return Object.assign(metadata, size, {poster});
 }
 
-module.exports = {lookupTmdb};
+module.exports = {lookupTmdb, jpegDimensions};

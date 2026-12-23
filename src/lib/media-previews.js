@@ -3,6 +3,7 @@ const path = require("path");
 const {createHash, randomBytes} = require("crypto");
 const {streamingTitle, youtubeTitle, verifyYoutubeTitle} = require("./media-title");
 const {lookupTmdb} = require("./tmdb");
+const {browserIconOrigin, lookupBrowserIcon} = require("./browser-icon");
 
 const week = 7 * 24 * 60 * 60 * 1000;
 const matchVersion = 3;
@@ -20,18 +21,21 @@ async function replaceFile(filename, content) {
 async function readRecord(filename) {
     try {
         const record = await fs.readJson(filename + ".json");
-        if (!record.preview || await fs.pathExists(filename + ".jpg")) return record;
+        if (!record.preview) return record;
+        const cover = record.preview.cover;
+        const extension = cover && cover.url && cover.url.endsWith(".png") ? ".png" : ".jpg";
+        if (await fs.pathExists(filename + extension)) return record;
     } catch (err) { /* No usable cache yet. */ }
 }
 
-// Media shares artwork by catalog name. Browser keeps a separate record for each bookmark.
-function createMediaPreviews(directory, onChange, lookup = lookupTmdb, verify = verifyYoutubeTitle) {
+// Movies use catalog titles or streaming bookmarks. Ordinary websites share icons by host.
+function createMediaPreviews(directory, onChange, lookup = lookupTmdb, verify = verifyYoutubeTitle, iconLookup = lookupBrowserIcon) {
     const pending = new Set();
     const retryAfter = new Map();
-    let worker = Promise.resolve();
+    const workers = {poster: Promise.resolve(), favicon: Promise.resolve()};
 
-    return async function mediaPreview(url, itemTitle, allowFetch, system) {
-        let candidate, identity;
+    return async function mediaPreview(url, itemTitle, allowFetch, system, allowIconFetch = allowFetch) {
+        let candidate, identity, iconOrigin;
         if (system === "media") {
             if (typeof itemTitle !== "string") return;
             const title = itemTitle.normalize("NFKC").trim().replace(/\s+/g, " ");
@@ -40,10 +44,14 @@ function createMediaPreviews(directory, onChange, lookup = lookupTmdb, verify = 
             identity = ["media", title.toLowerCase()];
         } else {
             candidate = streamingTitle(url) || youtubeTitle(url);
-            if (!candidate) return;
-            identity = [url, itemTitle];
+            if (candidate) identity = [url, itemTitle];
+            else {
+                iconOrigin = browserIconOrigin(url);
+                if (!iconOrigin) return;
+                identity = ["favicon", iconOrigin];
+            }
         }
-        const preferSeries = system === "browser" && candidate.type === "either" && !candidate.youtubeId;
+        const preferSeries = system === "browser" && candidate && candidate.type === "either" && !candidate.youtubeId;
         const baseKey = createHash("sha256").update(JSON.stringify(identity)).digest("hex");
         const key = preferSeries ? baseKey + "-tv" : baseKey;
         const filename = path.join(directory, key);
@@ -54,18 +62,24 @@ function createMediaPreviews(directory, onChange, lookup = lookupTmdb, verify = 
             if (previous && previous.matchVersion === undefined && previous.preview) record = previous;
         }
         const fresh = record && record.matchVersion === matchVersion && record.checked > Date.now() - week;
-        if (allowFetch && !fresh && !pending.has(key) && !(retryAfter.get(key) > Date.now())) {
+        if ((iconOrigin ? allowIconFetch : allowFetch) && !fresh && !pending.has(key) && !(retryAfter.get(key) > Date.now())) {
             pending.add(key);
-            worker = worker.then(async () => {
-                const title = candidate.youtubeId ? await verify(candidate.youtubeId) : candidate;
-                const match = title && await lookup({type: title.type, title: title.title || itemTitle, preferSeries});
-                let preview = null;
+            const queue = iconOrigin ? "favicon" : "poster";
+            workers[queue] = workers[queue].then(async () => {
+                let artwork, preview = null;
+                if (iconOrigin) {
+                    artwork = await iconLookup(iconOrigin);
+                    if (artwork) preview = {favicon: true};
+                } else {
+                    const title = candidate.youtubeId ? await verify(candidate.youtubeId) : candidate;
+                    artwork = title && await lookup({type: title.type, title: title.title || itemTitle, preferSeries});
+                    if (artwork) preview = {name: artwork.name, summary: artwork.summary, releaseDate: artwork.releaseDate, tmdb: true};
+                }
                 await fs.ensureDir(directory);
-                if (match) {
-                    await replaceFile(filename + ".jpg", match.poster);
-                    preview = {name: match.name, summary: match.summary, releaseDate: match.releaseDate,
-                        tmdb: true, cover: {url: "/systems/media/previews/" + key + ".jpg",
-                            width: match.width, height: match.height}};
+                if (artwork) {
+                    const extension = iconOrigin && artwork.extension !== ".jpg" ? ".png" : ".jpg";
+                    await replaceFile(filename + extension, iconOrigin ? artwork.image : artwork.poster);
+                    preview.cover = {url: "/systems/media/previews/" + key + extension, width: artwork.width, height: artwork.height};
                 }
                 const next = {checked: Date.now(), matchVersion, preview};
                 await replaceFile(filename + ".json", JSON.stringify(next));

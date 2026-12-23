@@ -544,6 +544,7 @@ var gamepadAxisLastValues = {};
  * Bubble screenshots on the screen for the selected game.
  */
 function bubbleScreenshots() {
+    if( document.getElementById("systems").classList.contains("bookshelf") ) return;
     var currentSystemElement = document.querySelector(".system.selected");
     var currentGameElement = currentSystemElement.querySelector(".game.selected");
     if( currentGameElement ) {
@@ -578,15 +579,17 @@ function displayGamePreview() {
         var currentParents = parentsStringToArray(currentGameElement.getAttribute("data-parents"));
         var games = getGamesInFolder(currentParents, currentSystem);
         var gameDictEntry = games && games[currentGame];
-        if( gameDictEntry && gameDictEntry.name && gameDictEntry.cover && gameDictEntry.cover.url ) {
+        var previewName = gameDictEntry && (gameDictEntry.name || (gameDictEntry.favicon && currentGame));
+        if( previewName && gameDictEntry.cover && gameDictEntry.cover.url ) {
             var cover = gameDictEntry.cover;
             var previewKey = JSON.stringify([currentSystem, currentParents, currentGame, cover.url, cover.width, cover.height,
-                gameDictEntry.name, gameDictEntry.releaseDate, gameDictEntry.summary, !!gameDictEntry.tmdb]);
+                previewName, !!gameDictEntry.favicon, gameDictEntry.releaseDate, gameDictEntry.summary]);
             if( currentPreview && currentPreview.previewKey === previewKey ) return;
 
             var previewElement = document.createElement("div");
             previewElement.previewKey = previewKey;
             previewElement.classList.add("game-preview");
+            if( gameDictEntry.favicon ) previewElement.classList.add("website-preview");
             previewElement.setAttribute("data-game", currentGameElement.getAttribute("data-game"));
             previewElement.setAttribute("data-system", currentSystem);
             previewElement.setAttribute("data-parents", currentGameElement.getAttribute("data-parents"));
@@ -603,6 +606,7 @@ function displayGamePreview() {
             }
 
             var previewImg = document.createElement("img");
+            if( gameDictEntry.favicon ) previewImg.onerror = function() { this.remove(); };
             previewImg.setAttribute("src", gameDictEntry.cover.url);
             //previewImg.setAttribute("width", gameDictEntry.cover.width);
             //previewImg.setAttribute("height", gameDictEntry.cover.height);
@@ -613,23 +617,8 @@ function displayGamePreview() {
 
             var previewTitle = document.createElement("div");
             previewTitle.classList.add("game-preview-title");
-            previewTitle.innerText = gameDictEntry.name;
+            previewTitle.innerText = previewName;
             previewInfo.appendChild(previewTitle);
-
-            if( gameDictEntry.tmdb ) {
-                var credits = document.createElement("details");
-                credits.className = "tmdb-credits";
-                var label = document.createElement("summary");
-                label.innerText = "Artwork credits";
-                var logo = document.createElement("img");
-                logo.src = "/assets/tmdb.svg";
-                logo.alt = "The Movie Database";
-                credits.appendChild(label);
-                credits.appendChild(logo);
-                credits.appendChild(document.createTextNode(" This product uses the TMDB API but is not endorsed or certified by TMDB."));
-                credits.onclick = function(e) { e.stopPropagation(); };
-                previewInfo.appendChild(credits);
-            }
 
             var previewReleaseDate;
             if( gameDictEntry.releaseDate ) {
@@ -782,37 +771,20 @@ function setMarquee() {
 }
 
 /**
- * Remove all marquees.
- * @param {boolean} header - True if this is for the header marquee.
+ * Remove the selected game's marquees.
  */
-function removeMarquee(header) {
-    if( !header ) {
-        clearTimeout(marqueeTimeoutTitle);
-        clearTimeout(marqueeTimeoutFolder);
-    }
-    else {
-        clearTimeout(headerMarqueeTimeout);
-    }
-    var selector = header ? ".game-marquee-header" : ".game-marquee:not(.game-marquee-header)";
-    var marquees = document.querySelectorAll(selector);
-    marquees.forEach( function(el) {
-        if( header ) {
-            el.classList.remove("game-marquee-header");
-            el.classList.remove("game-marquee");
-        }
-        else {
-            el.classList.remove("game-marquee");
-        }
-    });
+function removeMarquee() {
+    clearTimeout(marqueeTimeoutTitle);
+    clearTimeout(marqueeTimeoutFolder);
+    document.querySelectorAll(".game-marquee").forEach(el => el.classList.remove("game-marquee"));
 }
 
 /**
  * Add marquee to an element within a game element
  * @param {HTMLElement} element - The element to add marquee too
  * @param {HTMLElement} gameElement - The game element containing the element
- * @param {string} boolean - True if this marquee is for the header.
  */
-function addMarquee(element, gameElement, header) {
+function addMarquee(element, gameElement) {
     // calculate the animation delay
     var gameElementPadding = parseInt(window.getComputedStyle(gameElement).getPropertyValue("padding-left").replace("px",""));
     var gameElementWidth = parseInt(window.getComputedStyle(gameElement).getPropertyValue("width").replace("px",""));
@@ -821,8 +793,7 @@ function addMarquee(element, gameElement, header) {
     var totalDistance = paddingWidth + textWidth + gameElementPadding; // the total distiance traveled will be textwidth, paddingwidth, and the 10px on the left side of the element
 
     // we travel at 50px/s
-    var pixelsPerSecond = header ? HEADER_MARQUEE_PIXELS_PER_SECOND : MARQUEE_PIXELS_PER_SECOND;
-    var totalAnimationTime = totalDistance / pixelsPerSecond;
+    var totalAnimationTime = totalDistance / MARQUEE_PIXELS_PER_SECOND;
     // when have we traveled all the padding
     var textAtBeginningPercentage = paddingWidth / totalDistance;
     var textAtBeginningTime = textAtBeginningPercentage * totalAnimationTime * -1;
@@ -830,15 +801,9 @@ function addMarquee(element, gameElement, header) {
     element.style.animationDelay = textAtBeginningTime + "s";
     element.style.animationDuration = totalAnimationTime + "s";
     
-    if( header ) {
-        clearTimeout(headerMarqueeTimeout);
-        headerMarqueeTimeout = setTimeout( function() {element.classList.add("game-marquee-header"); element.classList.add("game-marquee");}, HEADER_MARQUEE_TIMEOUT_TIME );
-    }
-    else {
-        element.style.animationPlayState = "paused";
-        element.classList.add("game-marquee");
-        setTimeout( function() { element.style.animationPlayState = "running" }, 0 ); // this is necessary for iOS safari
-    }
+    element.style.animationPlayState = "paused";
+    element.classList.add("game-marquee");
+    setTimeout( function() { element.style.animationPlayState = "running" }, 0 ); // this is necessary for iOS safari
 }
 
 /**
@@ -919,8 +884,13 @@ function load() {
     if( urlParams.has("smb") ) {
         sambaUrl = urlParams.get("smb");
     }
-    if( !isServer ) window.addEventListener("storage", function(event) {
-        if( (event.key === LOCAL_RECENT_KEY || event.key === null) && systemsDict ) {
+    window.addEventListener("storage", function(event) {
+        var viewChanged = event.key === "guystationMenuView" || event.key === null;
+        if( viewChanged ) syncSettingsCheckbox("classic-view", !isBookshelfView());
+        if( event.key === "guystationRequireManualQuit" || event.key === null ) {
+            syncSettingsCheckbox("require-manual-quit", requireManualQuitBeforeSwitching());
+        }
+        if( (viewChanged || (!isServer && event.key === LOCAL_RECENT_KEY)) && document.querySelector(".system.selected") ) {
             redraw(null, null, null, null, null, null, true);
         }
     });
@@ -939,6 +909,7 @@ function load() {
         });
     }
 
+    if( isBookshelfView() ) document.body.classList.add("bookshelf-mode");
     startRequest();
     makeRequest( "GET", "/data", {}, function(responseText) {
         var response = JSON.parse(responseText);
@@ -1175,6 +1146,12 @@ function closeMenu() {
     }
 }
 
+function moveMenuDirection(direction) {
+    if( isBookshelfView() ) moveBookshelf(direction, 1);
+    else if( direction === "Left" || direction === "Right" ) moveMenu(direction === "Left" ? 1 : -1);
+    else moveSubMenu(direction === "Up" ? -1 : 1);
+}
+
 /**
  * Enable controls.
  */
@@ -1202,8 +1179,20 @@ function enableControls() {
             return;
         }
         if( !disableMenuControls ) {
-            if( event.keyCode >= 37 && event.keyCode <= 40 &&
-                !shouldRepeatMenuMove(keyboardMenuRepeat, event.keyCode, performance.now()) ) return;
+            var arrow = event.keyCode >= 37 && event.keyCode <= 40;
+            if( isBookshelfView() && (arrow || event.keyCode === 13 || event.keyCode === 32) ) {
+                var target = event.target || document.activeElement;
+                if( target && target.closest && (target.isContentEditable || target.closest("input, textarea, select") ||
+                    (!arrow && target.closest("button, a[href], summary"))) ) return;
+                // Keep the browser from scrolling the shelf a second time or activating the focused cover.
+                event.preventDefault();
+            }
+            if( arrow ) {
+                if( shouldRepeatMenuMove(keyboardMenuRepeat, event.keyCode, performance.now()) ) {
+                    moveMenuDirection(KEYCODE_MAP[event.keyCode]);
+                }
+                return;
+            }
             var doubleTap = false;
             if( event.keyCode === 27 && buttonsUp.keyboard[event.keyCode] ) {
                 var nowDate = Date.now();
@@ -1214,22 +1203,6 @@ function enableControls() {
                 else delete keysTime[event.keyCode];
             }
             switch (event.keyCode) {
-                // Left
-                case 37:
-                    moveMenu(1);
-                    break;
-                // Up
-                case 38:
-                    moveSubMenu(-1);
-                    break;
-                // Right
-                case 39:
-                    moveMenu(-1);
-                    break;
-                // Down
-                case 40:
-                    moveSubMenu(1);
-                    break;
                 // Enter
                 case 13:
                     var row = document.querySelector(".system.selected .game.selected");
@@ -1521,6 +1494,402 @@ function gameSourceSystem(element) {
     return element.hasAttribute("data-source-system") ? element.getAttribute("data-source-system") : element.closest(".system").getAttribute("data-system");
 }
 
+const shelfNames = { "3ds": "Nintendo 3DS", browser: "Browser", dos: "DOS", gba: "Game Boy Advance",
+    media: "Media", n64: "Nintendo 64", nds: "Nintendo DS", nes: "NES", ngc: "GameCube", pc: "PC",
+    ps1: "PlayStation", ps2: "PlayStation 2", psp: "PSP", sg: "Sega Genesis", snes: "Super Nintendo", wii: "Wii" };
+
+function addBookshelfFolder(row, folder) {
+    var covers = new Map();
+    var count = 0;
+    function collect(games) {
+        for( var game of Object.values(games || {}) ) {
+            if( game.isFolder ) collect(game.games);
+            else {
+                count++;
+                if( game.cover && game.cover.url ) covers.set(game.cover.url, !!game.favicon);
+            }
+            if( covers.size === 3 ) break;
+        }
+    }
+    collect(folder.games);
+    var stack = document.createElement("span");
+    stack.className = "bookshelf-stack";
+    stack.setAttribute("aria-hidden", "true");
+    var urls = Array.from(covers.keys());
+    for( var i = 0; i < Math.max(1, Math.min(3, count)); i++ ) {
+        var layer = document.createElement("span");
+        layer.className = "bookshelf-layer";
+        if( urls[i] ) {
+            var image = document.createElement("img");
+            if( covers.get(urls[i]) ) image.className = "bookshelf-site-icon";
+            image.alt = "";
+            image.loading = "lazy";
+            image.decoding = "async";
+            image.onerror = function() { this.remove(); };
+            image.src = urls[i];
+            layer.appendChild(image);
+        }
+        stack.appendChild(layer);
+    }
+    var label = document.createElement("span");
+    label.className = "bookshelf-folder-label";
+    label.textContent = folder.game;
+    row.appendChild(stack);
+    row.appendChild(label);
+    row.setAttribute("aria-expanded", row.classList.contains("children-showing"));
+}
+
+function addBookshelfCover(row, entry) {
+    var fallback = document.createElement("span");
+    fallback.className = "bookshelf-fallback";
+    fallback.textContent = entry.game;
+    row.appendChild(fallback);
+    if( !entry.cover || !entry.cover.url ) return;
+    var image = document.createElement("img");
+    image.className = entry.favicon ? "bookshelf-site-icon" : "bookshelf-cover";
+    image.alt = "";
+    image.loading = "lazy";
+    image.decoding = "async";
+    if( entry.favicon ) row.classList.add("bookshelf-website");
+    else {
+        if( entry.cover.width > 0 && entry.cover.height > 0 ) row.style.setProperty("--cover-ratio", entry.cover.width / entry.cover.height);
+        fallback.hidden = true;
+    }
+    image.onerror = function() {
+        fallback.hidden = false;
+        row.classList.remove("bookshelf-website");
+        row.style.removeProperty("--cover-ratio");
+        if( row.folderBackground ) row.folderBackground.style.removeProperty("--cover-ratio");
+        image.remove();
+    };
+    row.insertBefore(image, fallback);
+    image.src = entry.cover.url;
+}
+
+function updateBookshelfCoverLayout(track) {
+    var covers = track.querySelectorAll(".bookshelf-game:not(.hidden)");
+    track.classList.toggle("bookshelf-single-cover", covers.length === 1);
+    if( !track.querySelector(".bookshelf-folder-background") ) return;
+    var previous, previousDepth = 0;
+    for( var row of covers ) {
+        var band = row.folderBackground;
+        var depth = band ? Number(band.style.getPropertyValue("--folder-depth")) : 0;
+        if( band ) band.classList.toggle("bookshelf-folder-start", depth > previousDepth);
+        if( previous ) previous.classList.toggle("bookshelf-folder-end", previousDepth > depth);
+        previous = band;
+        previousDepth = depth;
+    }
+    if( previous ) previous.classList.add("bookshelf-folder-end");
+}
+
+function prepareBookshelf(shelf, track, system, title) {
+    shelf.classList.add("bookshelf-shelf");
+    track.classList.add("bookshelf-track");
+    var heading = document.createElement("h2");
+    heading.className = "bookshelf-heading";
+    var button = document.createElement("button");
+    button.type = "button";
+    var icon = shelf.querySelector("img");
+    icon.alt = "";
+    button.appendChild(icon);
+    button.appendChild(document.createTextNode(title));
+    heading.appendChild(button);
+    shelf.insertBefore(heading, track);
+    var matches = [];
+    var sort = window.localStorage.guystationMenuSort;
+    for( var row of Array.from(track.children) ) {
+        if( currentSearch && (row.hasAttribute("data-is-folder") || row.classList.contains("hidden")) ) {
+            row.classList.add("hidden");
+            row.classList.remove("selected");
+            continue;
+        }
+        row.classList.add("bookshelf-game");
+        row.setAttribute("role", "button");
+        row.tabIndex = -1;
+        var shortcutSystem = row.getAttribute("data-source-system");
+        var parents = row.getAttribute("data-parents");
+        var name = decodeURIComponent(row.getAttribute("data-game"));
+        var folders = parentsStringToArray(parents);
+        var entry = getGamesInFolder(folders, shortcutSystem || system)[name];
+        var context = (shortcutSystem ? [shelfNames[shortcutSystem] || shortcutSystem] : []).concat(folders).join(" › ");
+        row.setAttribute("aria-label", (entry.isFolder ? "Folder, " : "") + name + (context ? ", " + context : "") +
+            (entry.playing ? ", Now playing" : ""));
+        row.shelfContext = context;
+        if( entry.isFolder ) addBookshelfFolder(row, entry);
+        else addBookshelfCover(row, entry);
+        if( folders.length && !currentSearch && !shortcutSystem ) {
+            var background = document.createElement("span");
+            background.className = "bookshelf-folder-background";
+            background.setAttribute("aria-hidden", "true");
+            background.hidden = row.classList.contains("hidden");
+            background.style.setProperty("--folder-depth", Math.min(folders.length, 4));
+            background.style.setProperty("--cover-ratio", row.style.getPropertyValue("--cover-ratio"));
+            track.insertBefore(background, row);
+            row.folderBackground = background;
+        }
+        if( entry.playing ) {
+            var playing = document.createElement("span");
+            playing.className = "bookshelf-playing fas fa-gamepad";
+            playing.setAttribute("aria-hidden", "true");
+            row.appendChild(playing);
+        }
+        if( currentSearch ) matches.push({row, name, score: (entry.playtimeInfo && entry.playtimeInfo[sort]) || 0});
+    }
+    if( matches.length ) {
+        matches.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+        for( var match of matches ) track.appendChild(match.row);
+    }
+    updateBookshelfCoverLayout(track);
+    var selected = track.querySelector(".bookshelf-game.selected:not(.hidden)") || track.querySelector(".bookshelf-game:not(.hidden)");
+    if( selected ) selected.classList.add("selected");
+    else {
+        var empty = document.createElement("span");
+        empty.className = "bookshelf-empty";
+        empty.textContent = currentSearch ? "No matches" : "No items";
+        track.appendChild(empty);
+    }
+    var caption = document.createElement("div");
+    caption.className = "bookshelf-title";
+    shelf.appendChild(caption);
+}
+
+function stopBookshelfScroll(element) {
+    if( element && element.shelfScroll ) {
+        cancelAnimationFrame(element.shelfScroll.frame);
+        element.shelfScroll = null;
+    }
+}
+
+function bookshelfScrollTarget(element, axis, item, start, centerCover) {
+    if( axis === "scrollTop" ) {
+        var shelf = item.getBoundingClientRect();
+        var view = element.getBoundingClientRect();
+        var distance = shelf.height > element.clientHeight ?
+            shelf.top - view.top - element.clientTop - parseFloat(getComputedStyle(element).paddingTop) :
+            (shelf.top + shelf.bottom - view.top - view.bottom) / 2;
+        return Math.max(0, Math.min(element.scrollTop + distance, element.scrollHeight - element.clientHeight));
+    }
+    if( centerCover ) {
+        var middle = item.offsetLeft + (item.offsetWidth - element.clientWidth) / 2;
+        return Math.max(0, Math.min(middle, element.scrollWidth - element.clientWidth));
+    }
+    var padding = parseFloat(getComputedStyle(element).scrollPaddingLeft);
+    var left = item.offsetLeft - padding;
+    var right = item.offsetLeft + item.offsetWidth + padding - element.clientWidth;
+    return Math.max(0, Math.min(left, Math.max(right, start), element.scrollWidth - element.clientWidth));
+}
+
+function scrollBookshelf(element, axis, item, options) {
+    var smooth = options.smooth, centerCover = options.centerCover, anchor = options.anchor;
+    if( smooth && !anchor && element.shelfScroll && !element.shelfScroll.anchor &&
+        element.shelfScroll.item === item && element.shelfScroll.centerCover === centerCover ) return;
+    stopBookshelfScroll(element);
+    var start = element[axis];
+    function destination() {
+        if( anchor ) return item.offsetLeft + item.offsetWidth / 2 - anchor.fraction * element.clientWidth;
+        return bookshelfScrollTarget(element, axis, item, start, centerCover);
+    }
+    var target = destination();
+    if( !smooth || anchor ) {
+        element[axis] = target;
+        if( anchor ) anchor.left = element[axis];
+        if( !smooth ) return;
+    }
+    var started;
+    var resizeDuration = parseFloat(getComputedStyle(element).getPropertyValue("--shelf-focus-duration")) || 0;
+    var duration = Math.max(resizeDuration, Math.min(320, 160 + Math.abs(target - start) * 0.08));
+    var motion = element.shelfScroll = {item: item, centerCover: centerCover, anchor: anchor};
+    var steadyFrames = 0;
+    function advance(now) {
+        if( !element.isConnected ) {
+            element.shelfScroll = null;
+            return;
+        }
+        if( started === undefined ) started = now;
+        // The previous shelf is shrinking while this shelf and its selected cover grow.
+        var previousTarget = target;
+        target = destination();
+        var t = Math.min(1, Math.max(0, (now - started) / duration));
+        element[axis] = anchor ? target : target + (start - target) * Math.pow(1 - t, 3);
+        if( anchor ) anchor.left = element[axis];
+        // CSS can finish a frame later than the scroll, especially after a quick reversal.
+        steadyFrames = t === 1 && Math.abs(target - previousTarget) < 0.05 ? steadyFrames + 1 : 0;
+        if( steadyFrames < 2 ) motion.frame = requestAnimationFrame(advance);
+        else element.shelfScroll = null;
+    }
+    motion.frame = requestAnimationFrame(advance);
+}
+
+function revealBookshelfSelection(shelf, card, scroll) {
+    if( scroll.centerShelf ) {
+        shelf.parentElement.followSelection = true;
+        scrollBookshelf(shelf.parentElement, "scrollTop", shelf, {smooth: scroll.smooth});
+    }
+    if( card ) scrollBookshelf(card.parentElement, "scrollLeft", card, scroll);
+}
+
+window.addEventListener("resize", function() {
+    var library = document.querySelector("#systems.bookshelf");
+    if( !library ) return;
+    var smooth = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    for( var row of library.querySelectorAll(".bookshelf-shelf:not(.selected) .bookshelf-track") ) {
+        if( row.shelfAnchor ) alignBookshelfAnchor(rememberBookshelfAnchor(row), smooth);
+    }
+    if( !library.followSelection ) return;
+    var active = library.querySelector(".bookshelf-shelf.selected");
+    if( !active ) return;
+    var card = active.querySelector(".bookshelf-game.selected");
+    var track = card && card.parentElement;
+    var anchor = track && track.shelfAnchor && rememberBookshelfAnchor(track);
+    var centerCover = track && track.shelfScroll && track.shelfScroll.centerCover;
+    stopBookshelfScroll(library);
+    stopBookshelfScroll(track);
+    alignBookshelfAnchor(anchor, smooth);
+    revealBookshelfSelection(active, anchor ? null : card, {centerShelf: true, centerCover: centerCover, smooth: smooth});
+});
+
+function showBookshelfSelection(shelf) {
+    var card = shelf.querySelector(".bookshelf-game.selected");
+    var caption = shelf.querySelector(".bookshelf-title");
+    caption.textContent = "";
+    if( card ) {
+        var name = document.createElement("span");
+        name.className = "bookshelf-name";
+        name.textContent = decodeURIComponent(card.getAttribute("data-game"));
+        if( card.shelfContext ) {
+            var context = document.createElement("span");
+            context.className = "bookshelf-context";
+            context.textContent = " " + card.shelfContext;
+            name.appendChild(context);
+        }
+        caption.appendChild(name);
+        var metadata = card.querySelectorAll(".current-save, .playtime");
+        if( metadata.length ) {
+            var details = document.createElement("div");
+            details.className = "bookshelf-details";
+            for( var item of metadata ) details.appendChild(item.cloneNode(true));
+            caption.appendChild(details);
+        }
+        card.tabIndex = 0;
+        card.setAttribute("aria-current", "true");
+    }
+    return card;
+}
+
+function nearestBookshelfCover(track, snapAtEnds) {
+    var cards = track.querySelectorAll(".bookshelf-game:not(.hidden)");
+    if( snapAtEnds && track.scrollWidth > track.clientWidth ) {
+        if( track.scrollLeft <= 1 ) return cards[0];
+        if( track.scrollWidth - track.clientWidth - track.scrollLeft <= 1 ) return cards[cards.length - 1];
+    }
+    var center = track.scrollLeft + track.clientWidth / 2;
+    var nearest, closest = Infinity;
+    for( var card of cards ) {
+        var distance = Math.abs(card.offsetLeft + card.offsetWidth / 2 - center);
+        if( distance > closest ) break;
+        nearest = card;
+        closest = distance;
+    }
+    return nearest;
+}
+
+// Keep the same cover at its relative screen position as a shelf changes size.
+// A manually browsed row can have its selected game entirely outside the viewport.
+function rememberBookshelfAnchor(track) {
+    var anchor = track.shelfAnchor;
+    if( anchor && anchor.left === track.scrollLeft && !anchor.card.classList.contains("hidden") ) return anchor;
+    var card = track.querySelector(".bookshelf-game.selected:not(.hidden)");
+    if( !card || !track.clientWidth ) return null;
+    var middle = row => row.offsetLeft + row.offsetWidth / 2;
+    var x = middle(card) - track.scrollLeft;
+    if( x < 0 || x > track.clientWidth ) {
+        card = nearestBookshelfCover(track);
+        x = middle(card) - track.scrollLeft;
+    }
+    return track.shelfAnchor = {card: card, fraction: x / track.clientWidth, left: track.scrollLeft};
+}
+
+function alignBookshelfAnchor(anchor, smooth) {
+    if( anchor ) scrollBookshelf(anchor.card.parentElement, "scrollLeft", anchor.card, {smooth: smooth, anchor: anchor});
+}
+
+function selectBookshelfItem(shelf, card, focus, scroll) {
+    shelf.parentElement.pannedTrack = null;
+    var previous = document.querySelector(".bookshelf-shelf.selected");
+    var previousCard = previous && previous.querySelector(".bookshelf-game.selected");
+    var track = shelf.querySelector(".bookshelf-track");
+    var changingShelf = previous && previous !== shelf;
+    var leaving = changingShelf && rememberBookshelfAnchor(previous.querySelector(".bookshelf-track"));
+    var returning = changingShelf && !card && (track.shelfAnchor || track.scrollLeft) && rememberBookshelfAnchor(track);
+    if( card ) track.shelfAnchor = null;
+    if( previousCard ) {
+        previousCard.tabIndex = -1;
+        previousCard.removeAttribute("aria-current");
+    }
+    if( previous ) previous.classList.remove("selected");
+    shelf.classList.add("selected");
+    if( card ) {
+        var old = shelf.querySelector(".bookshelf-game.selected");
+        if( old ) old.classList.remove("selected");
+        card.classList.add("selected");
+    }
+    var selected = showBookshelfSelection(shelf);
+    alignBookshelfAnchor(leaving, scroll.smooth);
+    alignBookshelfAnchor(returning, scroll.smooth);
+    if( card || scroll.centerShelf ) revealBookshelfSelection(shelf, returning ? null : selected, scroll);
+    if( focus ) (selected || shelf.querySelector(".bookshelf-heading button")).focus({preventScroll: true});
+    resetBubbleScreenshots();
+    toggleButtons();
+    saveMenuPosition();
+}
+
+function moveBookshelf(direction, count) {
+    var shelf = document.querySelector(".bookshelf-shelf.selected");
+    if( !shelf ) return;
+    shelf.parentElement.shelfFocusTap = null;
+    menuLaunchTaps.delete("pointer");
+    var horizontal = direction === "Left" || direction === "Right";
+    var items = horizontal ? shelf.querySelectorAll(".bookshelf-game:not(.hidden)") : shelf.parentElement.children;
+    if( !items.length ) return;
+    var current = horizontal ? shelf.querySelector(".bookshelf-game.selected") : shelf;
+    var offset = (direction === "Left" || direction === "Up" ? -1 : 1) * (count || 1);
+    var next = items[getIndex(Array.prototype.indexOf.call(items, current), items, offset)];
+    var smooth = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    selectBookshelfItem(horizontal ? shelf : next, horizontal ? next : null, !!document.activeElement.closest(".bookshelf"),
+        {centerShelf: true, smooth: smooth});
+}
+
+function clickBookshelf(event) {
+    if( disableMenuControls ) return;
+    var root = event.currentTarget;
+    var control = event.target.closest(".bookshelf-game, .bookshelf-heading button");
+    var previous = root.shelfFocusTap;
+    root.shelfFocusTap = null;
+    // Follow a moving shelf on a double-click. On a settled shelf the next cover
+    // can occupy exactly the spot where its neighbor was just clicked.
+    var repeat = event.detail > 0 && previous && performance.now() - previous.time <= DOUBLE_TAP_TIME &&
+        (!control || control === previous.control || (previous.changedShelf && root.shelfScroll)) &&
+        Math.hypot(event.clientX - previous.x, event.clientY - previous.y) <= 6 &&
+        previous.control.closest(".bookshelf-shelf.selected") &&
+        !previous.control.matches(".bookshelf-game:not(.selected)");
+    if( repeat ) control = previous.control;
+    if( !control ) return;
+    event.stopPropagation();
+    var card = control.matches(".bookshelf-game") ? control : null;
+    var shelf = control.closest(".system");
+    var inactive = !shelf.classList.contains("selected");
+    var selectionChanged = inactive || (card !== null && !card.classList.contains("selected"));
+    // A heading also supports direct keyboard activation through its native button.
+    var focusOnly = selectionChanged && (card !== null || event.detail > 0);
+    if( focusOnly && event.detail > 0 ) root.shelfFocusTap = {control, changedShelf: inactive, x: event.clientX, y: event.clientY, time: performance.now()};
+    // A Recent shortcut and its source cover can launch the same game from different shelves.
+    if( selectionChanged ) menuLaunchTaps.delete("pointer");
+    var center = inactive || (repeat && !!root.shelfScroll);
+    var smooth = (selectionChanged || repeat) && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    selectBookshelfItem(shelf, card, !!card || repeat, {centerShelf: center, smooth: smooth});
+    activateMenuItem("pointer", card || systemLaunchTarget(control), !focusOnly, event.detail);
+}
+
 /**
  * Draw the page.
  * @param {Object} startSystem - An object with a system key for the system to start on and an array of objects with system keys and games for games to start on.
@@ -1529,6 +1898,9 @@ function gameSourceSystem(element) {
  * @param {Object} startSystem.openFolders - An object containing a key for each system, and an array of gameDictEntries as values that are folders that should be opened.
  */
 function draw( startSystem ) {
+    finishBookshelfFolders(document.getElementById("systems"));
+    var bookshelf = isBookshelfView();
+    document.body.classList.toggle("bookshelf-mode", bookshelf);
     var systemKeys = Object.keys(systemsDict);
     var recentSystems = new Map();
     if( !currentSearch ) {
@@ -1539,8 +1911,11 @@ function draw( startSystem ) {
         }
         addRecentSystem(RECENT_SYSTEM, "Recent", getRecentGames(systemsDict));
         if( !isServer ) addRecentSystem("local-recent", "Local Recent", getLocalRecentGames(systemsDict));
-        var recentIndex = systemKeys.findIndex(key => key > RECENT_SYSTEM);
-        systemKeys.splice(recentIndex < 0 ? systemKeys.length : recentIndex, 0, ...recentSystems.keys());
+        if( bookshelf ) systemKeys.unshift(...Array.from(recentSystems.keys()).reverse());
+        else {
+            var recentIndex = systemKeys.findIndex(key => key > RECENT_SYSTEM);
+            systemKeys.splice(recentIndex < 0 ? systemKeys.length : recentIndex, 0, ...recentSystems.keys());
+        }
     }
     var systemElements = [];
 
@@ -1589,7 +1964,7 @@ function draw( startSystem ) {
             }
         }
         // manually hide all games above the selected game...
-        if( selectedGameElement ) {
+        if( selectedGameElement && !bookshelf ) {
             var j=0;
             var prevGame = selectedGameElement.previousElementSibling;
             while( prevGame ) {
@@ -1610,6 +1985,8 @@ function draw( startSystem ) {
 
         // Append the games list element to the system
         systemElement.appendChild(gamesElement);
+        if( bookshelf ) prepareBookshelf(systemElement, gamesElement, systemKey,
+            recentSystem ? recentSystem.title : shelfNames[systemKey] || systemKey);
 
         // Add the system element to the list of systems
         systemElements.push(systemElement);
@@ -1618,6 +1995,206 @@ function draw( startSystem ) {
     // Draw the menu
     // The menu will basically be a loop
     var startIndex = Math.max(0, startSystem ? systemKeys.indexOf(startSystem.system) : -1);
+    if( bookshelf ) drawBookshelves(systemElements, startIndex);
+    else drawCarousel(systemElements, startIndex);
+
+    document.querySelector("#ip").innerText = ip;
+    toggleButtons();
+    saveMenuPosition();
+    if( !bookshelf ) {
+        setMarquee();
+        displayGamePreview();
+    }
+    handleRemoteMode();
+}
+
+function enableBookshelfScrolling(root) {
+    function interruptScroll(element) {
+        root.pannedTrack = null;
+        root.shelfFocusTap = null;
+        menuLaunchTaps.delete("pointer");
+        stopBookshelfScroll(element);
+    }
+    root.onpointerdown = function(event) {
+        var scroller = event.target;
+        if( scroller !== root && !scroller.matches(".bookshelf-track") ) return;
+        // Leave taps on the content alone. Dragging a scrollbar takes over its axis.
+        var bounds = scroller.getBoundingClientRect();
+        var x = event.clientX - bounds.left - scroller.clientLeft;
+        var y = event.clientY - bounds.top - scroller.clientTop;
+        if( x >= 0 && x < scroller.clientWidth && y >= 0 && y < scroller.clientHeight ) return;
+        interruptScroll(scroller);
+        if( scroller === root ) root.followSelection = false;
+    };
+
+    var wheelDistance = 0, lastDelta = 0, lastWheelTime = 0;
+    root.addEventListener("wheel", function(event) {
+        if( disableMenuControls || event.ctrlKey ) return;
+        root.pannedTrack = null;
+        if( event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY) ) {
+            var track = event.target.closest(".bookshelf-track");
+            interruptScroll(track);
+            // At a row boundary a diagonal wheel can pass its Y delta to the library.
+            // Keep native horizontal scrolling when the row has room for the gesture.
+            if( event.deltaY ) {
+                var side = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+                if( event.deltaMode === 1 ) side *= 16;
+                if( event.deltaMode === 2 && track ) side *= track.clientWidth;
+                var room = track && (side < 0 ? track.scrollLeft : track.scrollWidth - track.clientWidth - track.scrollLeft);
+                if( !track || Math.abs(side) >= room ) {
+                    event.preventDefault();
+                    if( track ) track.scrollLeft += side;
+                }
+            }
+            return;
+        }
+        if( !event.deltaY ) return;
+        event.preventDefault();
+        var unit = event.deltaMode === 1 ? SCROLL_NEEDED : event.deltaMode === 2 ? root.clientHeight : 1;
+        var delta = event.deltaY * unit;
+        // Mouse notches repeat a fixed delta. Let smaller trackpad deltas accumulate,
+        // then ignore the inertial tail until a pause or a change of direction.
+        var notch = !event.deltaX && Math.abs(delta) >= SCROLL_NEEDED && (event.deltaMode !== 0 || delta === lastDelta);
+        if( event.timeStamp - lastWheelTime > 160 || delta * lastDelta < 0 || notch ) wheelDistance = 0;
+        lastDelta = delta;
+        lastWheelTime = event.timeStamp;
+        if( Math.abs(wheelDistance) >= SCROLL_NEEDED ) return;
+        wheelDistance += delta;
+        if( Math.abs(wheelDistance) >= SCROLL_NEEDED ) moveBookshelf(delta > 0 ? "Down" : "Up", 1);
+    }, {passive: false});
+
+    var swipe, settleTimer;
+    function snapAfterPan() {
+        var track = root.pannedTrack;
+        if( !track || swipe ) return;
+        clearTimeout(settleTimer);
+        root.pannedTrack = null;
+        if( disableMenuControls || !track.isConnected ) return;
+        var card = nearestBookshelfCover(track, true);
+        if( card ) selectBookshelfItem(track.parentElement, card, root.contains(document.activeElement),
+            {centerShelf: true, centerCover: true, smooth: !window.matchMedia("(prefers-reduced-motion: reduce)").matches});
+    }
+    // Momentum continues after touchend. Older browsers need a quiet interval in place of scrollend.
+    function waitForPan() {
+        clearTimeout(settleTimer);
+        settleTimer = setTimeout(snapAfterPan, 160);
+    }
+    root.addEventListener("scroll", function(event) {
+        if( event.target !== root.pannedTrack || swipe ) return;
+        if( "onscrollend" in event.target ) clearTimeout(settleTimer);
+        else waitForPan();
+    }, true);
+    root.addEventListener("scrollend", function(event) {
+        if( event.target === root.pannedTrack ) snapAfterPan();
+    }, true);
+    root.addEventListener("touchstart", function(event) {
+        clearTimeout(settleTimer);
+        var track = event.target.closest(".bookshelf-track");
+        if( event.touches.length !== 1 || root.pannedTrack !== track ) root.pannedTrack = null;
+        swipe = event.touches.length === 1 ? {x: event.touches[0].clientX, y: event.touches[0].clientY, track: track} : null;
+    }, {passive: true});
+    root.addEventListener("touchmove", function(event) {
+        if( event.touches.length !== 1 ) swipe = null;
+        if( !swipe || disableMenuControls ) return;
+        var dx = event.touches[0].clientX - swipe.x;
+        var dy = event.touches[0].clientY - swipe.y;
+        if( !swipe.axis ) {
+            if( Math.max(Math.abs(dx), Math.abs(dy)) < 8 ) return;
+            swipe.axis = Math.abs(dx) > Math.abs(dy) ? "x" : "y";
+            if( swipe.axis === "x" && swipe.track && swipe.track.scrollWidth > swipe.track.clientWidth ) {
+                interruptScroll(swipe.track);
+                root.pannedTrack = swipe.track;
+            } else interruptScroll();
+        }
+        if( swipe.axis === "x" && root.pannedTrack ) return; // Native pan, including fling velocity.
+        if( event.cancelable ) event.preventDefault();
+        if( swipe.axis === "y" && !swipe.moved && Math.abs(dy) >= TOUCH_NEEDED ) {
+            swipe.moved = true;
+            moveBookshelf(dy < 0 ? "Down" : "Up", 1);
+        }
+    }, {passive: false});
+    root.addEventListener("touchend", function() {
+        swipe = null;
+        if( root.pannedTrack ) waitForPan();
+    }, {passive: true});
+    root.addEventListener("touchcancel", function() {
+        swipe = null;
+        root.pannedTrack = null;
+        clearTimeout(settleTimer);
+    }, {passive: true});
+}
+
+function drawBookshelves(systemElements, startIndex) {
+    var oldRoot = document.getElementById("systems");
+    var root = document.createElement("div");
+    root.id = "systems";
+    root.className = "bookshelf";
+    root.onclick = clickBookshelf;
+    enableBookshelfScrolling(root);
+    var active = systemElements[startIndex];
+    if( currentSearch && !active.querySelector(".bookshelf-game") ) active = systemElements.find(s => s.querySelector(".bookshelf-game")) || active;
+    active.classList.add("selected");
+    for( var shelf of systemElements ) root.appendChild(shelf);
+    var keepScroll = oldRoot.classList.contains("bookshelf") && oldRoot.shelfSearch === currentSearch &&
+        oldRoot.shelfSort === window.localStorage.guystationMenuSort;
+    var scrollTop = oldRoot.scrollTop;
+    var rowOffsets = new Map();
+    if( keepScroll ) for( var track of oldRoot.querySelectorAll(".bookshelf-track") ) {
+        var viewed = track.shelfAnchor || track.scrollLeft || track.parentElement.classList.contains("selected");
+        var browsing = viewed && (!track.shelfScroll || track.shelfScroll.anchor);
+        rowOffsets.set(track.parentElement.dataset.system, {left: track.scrollLeft, anchor: browsing && rememberBookshelfAnchor(track)});
+    }
+    var oldActive = oldRoot.querySelector(".system.selected");
+    var sameShelf = keepScroll && oldActive && active.getAttribute("data-system") === oldActive.getAttribute("data-system");
+    var center = !sameShelf || oldRoot.followSelection && (oldRoot.shelfScroll ||
+        Math.abs(scrollTop - bookshelfScrollTarget(oldRoot, "scrollTop", oldActive, scrollTop)) <= 2);
+    var newCard = active.querySelector(".bookshelf-game.selected");
+    var oldCard = sameShelf && oldActive.querySelector(".bookshelf-game.selected");
+    function sameGame(a, b) {
+        return a && b ? a.dataset.game === b.dataset.game && a.dataset.parents === b.dataset.parents &&
+            a.dataset.sourceSystem === b.dataset.sourceSystem : a === b;
+    }
+    var sameSelection = sameShelf && sameGame(oldCard, newCard);
+    var oldMotion = oldCard && oldCard.parentElement.shelfScroll;
+    var hadFocus = oldRoot.contains(document.activeElement);
+    var focusedHeading = hadFocus && document.activeElement.closest(".bookshelf-heading");
+    var focusedShelf = focusedHeading && systemElements.find(shelf => shelf.dataset.system === focusedHeading.parentElement.dataset.system);
+    root.shelfSearch = currentSearch;
+    root.shelfSort = window.localStorage.guystationMenuSort;
+    // Include the caption before measuring the new shelf, even during a catalog refresh.
+    showBookshelfSelection(active);
+    oldRoot.replaceWith(root);
+    for( var row of root.querySelectorAll(".bookshelf-track") ) {
+        var saved = rowOffsets.get(row.parentElement.dataset.system);
+        if( !saved ) {
+            // Position a fresh shelf before its first visit, while its covers are still small.
+            if( row.parentElement !== active ) {
+                var selected = row.querySelector(".bookshelf-game.selected:not(.hidden)");
+                if( selected && selected !== row.querySelector(".bookshelf-game:not(.hidden)") ) {
+                    row.shelfAnchor = {card: selected, fraction: 0.5};
+                    alignBookshelfAnchor(row.shelfAnchor, false);
+                }
+            }
+            continue;
+        }
+        row.scrollLeft = saved.left;
+        if( saved.anchor && (row.parentElement !== active || sameSelection) ) {
+            var match = Array.from(row.querySelectorAll(".bookshelf-game:not(.hidden)")).find(el => sameGame(el, saved.anchor.card));
+            if( match ) {
+                row.shelfAnchor = {card: match, fraction: saved.anchor.fraction, left: row.scrollLeft};
+                alignBookshelfAnchor(row.shelfAnchor, false);
+            }
+        }
+    }
+    if( sameShelf ) root.scrollTop = scrollTop;
+    var revealCard = !sameSelection || (oldMotion && !oldMotion.anchor);
+    if( center || revealCard ) revealBookshelfSelection(active, revealCard ? newCard : null,
+        {centerShelf: center, centerCover: sameSelection && oldMotion && oldMotion.centerCover});
+    if( focusedShelf ) focusedShelf.querySelector(".bookshelf-heading button").focus({preventScroll: true});
+    else if( hadFocus ) (newCard || active.querySelector(".bookshelf-heading button")).focus({preventScroll: true});
+}
+
+function drawCarousel(systemElements, startIndex) {
     // Calculate the appropriate expand counts on each side
     expandCountLeft = Math.ceil(EXPAND_COUNT/systemElements.length) * systemElements.length;
     expandCountRight = expandCountLeft - 1;
@@ -1651,8 +2228,7 @@ function draw( startSystem ) {
     var clickToMoveOrLaunch = function(e) {
         if( !disableMenuControls ) {
             var spacesMoved = clickToMove(this);
-            var target = remoteModeAppliesToSystem(gameSourceSystem(this)) ? this.closest(".system").querySelector(".game.selected") : this;
-            activateMenuItem("pointer", target, !spacesMoved, e.detail);
+            activateMenuItem("pointer", systemLaunchTarget(this), !spacesMoved, e.detail);
             e.stopPropagation();
         }
     }
@@ -1692,15 +2268,6 @@ function draw( startSystem ) {
     systemElements[startIndex].classList.add("selected");
 
     document.querySelector("#systems").replaceWith(systemsElementNew);
-
-    // Draw the ip
-    document.querySelector("#ip").innerText = ip;
-
-    toggleButtons();
-    saveMenuPosition();
-    setMarquee();
-    displayGamePreview();
-    handleRemoteMode();
 }
 
 /**
@@ -1833,34 +2400,20 @@ function populateGames(system, games, startSystem, gamesElement, hidden, parents
 
         var gameElement = createGameElement(system, game, curParents, curParents);
 
-        /* Begin Search Override */
-        // see if there is a search, if so, check if this element matches
-        if( currentSearch && termsMatch(currentSearch, game.game) ) {
-            hidden = false;
-        }
-        else if(currentSearch) {
-            hidden = true;
-        }
-        /* End Search Override */
-        
-        // Make sure all the selected games parent folders are shown (only if there is no search)
-        // this is really only necessary when a game is moved on update as far as I know, since in all other
-        // times, the menus should have been opened manually (causing startSystem.openFolders to take care of them)
-        // we are checking if this is a folder in the selectedGame's parent list
+        var rowHidden = currentSearch ? !termsMatch(currentSearch, game.game) : hidden;
         var tempHidden = true;
-        if( !currentSearch && startSystem.games && startSystem.games[system] && startSystem.games[system].parents ) { // check for parents, some problems caused when first in list and deleting
-            var tmpCurParents = curParents.slice(0);
-            tmpCurParents.push(gamesKeys[j]);
-            if( startSystem.system == system && startSystem.games[system].parents.startsWith(parentsArrayToString(tmpCurParents)) ) {
-                hidden = false; // show self
-                tempHidden = false; // show immediate children too
-                // arrow indication
-                gameElement.classList.add("children-showing");   
+        // A restored or moved selection must be visible through its exact ancestor folders.
+        if( !currentSearch && game.isFolder && startSystem.system === system && startGameParentsString ) {
+            var folderPath = parentsArrayToString(curParents.concat(game.game));
+            if( startGameParentsString === folderPath || startGameParentsString.startsWith(folderPath + UUID) ) {
+                rowHidden = false;
+                tempHidden = false;
+                gameElement.classList.add("children-showing");
             }
         }
 
         // note if there are no parents string then we'll look for something top level
-        if( !hidden ) {
+        if( !rowHidden ) {
             if( j==startGameIndex ) {
                 gameElement.classList.add("selected");
             }
@@ -1877,7 +2430,7 @@ function populateGames(system, games, startSystem, gamesElement, hidden, parents
                 for( var i=0; i<startSystem.openFolders[system].length; i++ ) {
                     var curTestItem = startSystem.openFolders[system][i];
                     if( curTestItem.game == game.game && JSON.stringify(curParents) == JSON.stringify(curTestItem.parents) ) {
-                        if( !hidden ) tempHidden = false;
+                        if( !rowHidden ) tempHidden = false;
                         // arrow indication
                         // even if it is a hidden open folder, once visible, it's children will be too
                         gameElement.classList.add("children-showing");
@@ -2063,6 +2616,117 @@ function saveMenuPosition() {
     window.localStorage.guystationStartSystem = JSON.stringify(generateStartSystem());
 }
 
+function finishBookshelfFolders(root) {
+    for( var row of root.querySelectorAll(".bookshelf-folding") ) {
+        var animation = row.folderAnimation;
+        if( animation ) {
+            animation.cancel();
+            animation.oncancel();
+        }
+    }
+}
+
+// Keep each cover at its normal size as the space it occupies opens or closes.
+function animateBookshelfFolder(track, folder, changed, open) {
+    var gap = parseFloat(getComputedStyle(track).columnGap);
+    var widths = changed.map(row => row.offsetWidth);
+    var root = track.closest(".bookshelf");
+    var preserveScroll = false;
+    var manualScroll = () => { preserveScroll = true; };
+    root.addEventListener("wheel", manualScroll, {passive: true});
+    root.addEventListener("pointerdown", manualScroll, {passive: true});
+    var reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    var onMotionChange = () => { if( reducedMotion.matches ) finishBookshelfFolders(track); };
+    reducedMotion.addListener(onMotionChange);
+    var timing = {duration: 220, easing: "ease-in-out", direction: open ? "normal" : "reverse"};
+    var animations = changed.map(function(row, index) {
+        var motion = row.folderAnimation;
+        if( motion ) {
+            motion.reverse();
+            if( motion.background ) motion.background.reverse();
+            return motion.settled;
+        }
+        motion = row.animate([
+            {marginRight: -(widths[index] + gap) + "px", clipPath: "inset(0 100% 0 0)", opacity: 0},
+            {marginRight: "0px", clipPath: "inset(0 0% 0 0)", opacity: 1}
+        ], timing);
+        if( row.folderBackground ) {
+            motion.background = row.folderBackground.animate([
+                {clipPath: "inset(0 100% 0 0)"},
+                {clipPath: "inset(-100% " + (-gap / 2) + "px)"}
+            ], timing);
+        }
+        row.folderAnimation = motion;
+        motion.settled = new Promise(resolve => {
+            motion.onfinish = motion.oncancel = function() {
+                if( row.folderAnimation !== motion || (motion.playState !== "finished" && motion.playState !== "idle") ) return;
+                row.classList.remove("bookshelf-folding");
+                if( motion.background ) motion.background.cancel();
+                if( row.folderBackground ) row.folderBackground.hidden = row.classList.contains("hidden");
+                row.removeAttribute("inert");
+                delete row.folderAnimation;
+                resolve();
+            };
+        });
+        return motion.settled;
+    });
+    var settled = Promise.all(animations);
+    track.folderTransition = settled;
+    settled.then(function() {
+        root.removeEventListener("wheel", manualScroll);
+        root.removeEventListener("pointerdown", manualScroll);
+        reducedMotion.removeListener(onMotionChange);
+        if( track.folderTransition !== settled ) return;
+        delete track.folderTransition;
+        // Directional input may select a cover before it reaches its final position.
+        var shelf = track.parentElement;
+        var card = track.querySelector(".bookshelf-game.selected:not(.hidden)");
+        if( !preserveScroll && track.isConnected && shelf.classList.contains("selected") && card && card !== folder ) {
+            revealBookshelfSelection(shelf, showBookshelfSelection(shelf), {smooth: !reducedMotion.matches});
+        }
+    });
+}
+
+// Each track lists a folder immediately before its descendants. Keep nested
+// expansion state when an outer folder closes, including in carousel copies.
+function toggleMenuFolder(folder) {
+    var system = folder.closest(".system").getAttribute("data-system");
+    var parents = folder.getAttribute("data-parents");
+    var name = folder.getAttribute("data-game");
+    var path = parents ? parents + UUID + name : name;
+    var open = !folder.classList.contains("children-showing");
+    for( var track of document.querySelectorAll(".system .games") ) {
+        if( track.parentElement.getAttribute("data-system") !== system ) continue;
+        var visibleFolders = new Set();
+        var animate = track.classList.contains("bookshelf-track") && typeof track.animate === "function" &&
+            window.matchMedia("(prefers-reduced-motion: no-preference)").matches;
+        var changed = [];
+        for( var row of track.children ) {
+            var rowParents = row.getAttribute("data-parents");
+            if( rowParents === null ) continue;
+            var rowName = row.getAttribute("data-game");
+            if( rowParents === parents && rowName === name ) {
+                row.classList.toggle("children-showing", open);
+                if( row.hasAttribute("aria-expanded") ) row.setAttribute("aria-expanded", open);
+                if( open ) visibleFolders.add(path);
+            } else if( rowParents === path || rowParents.startsWith(path + UUID) ) {
+                var visible = visibleFolders.has(rowParents);
+                if( animate && row.classList.contains("hidden") === visible ) {
+                    row.classList.add("bookshelf-folding");
+                    row.toggleAttribute("inert", !visible);
+                    changed.push(row);
+                }
+                row.classList.toggle("hidden", !visible);
+                if( row.folderBackground ) row.folderBackground.hidden = !visible && !row.classList.contains("bookshelf-folding");
+                if( visible && row.classList.contains("children-showing") ) visibleFolders.add(rowParents + UUID + rowName);
+            }
+        }
+        if( track.classList.contains("bookshelf-track") ) updateBookshelfCoverLayout(track);
+        if( changed.length ) animateBookshelfFolder(track, folder, changed, open);
+    }
+    saveMenuPosition();
+}
+
 /**
  * Toggle what buttons are available to click.
  */
@@ -2081,50 +2745,10 @@ function toggleButtons() {
         launchGameButton.classList.remove("inactive");
         launchGameButton.onclick = function(e) { 
             e.stopPropagation();
-            var selectedSystem = document.querySelector(".system.selected").getAttribute("data-system");
             var selectedGameElement = document.querySelector(".system.selected .game.selected");
             if( selectedGameElement ) {
                 if( selectedGameElement.hasAttribute("data-is-folder") ) {
-                    var parents = selectedGameElement.getAttribute("data-parents");
-                    var game = decodeURIComponent(selectedGameElement.getAttribute("data-game"));
-
-                    var likewiseElements = document.querySelectorAll('.system[data-system="'+selectedSystem+'"] .game[data-parents="'+parents+'"][data-game="'+encodeURIComponent(game)+'"]');
-                    likewiseElements.forEach( function(gameElement) {
-                        if( parents ) {
-                            parents += UUID;
-                        }
-                        else {
-                            parents = "";
-                        }
-                        parents += encodeURIComponent(game);
-                        var children = document.querySelectorAll('.system[data-system="'+selectedSystem+'"] .game[data-parents^="'+parents+'"]');
-                        if( gameElement.classList.contains("children-showing") ) {
-                            // note the difference that cghildnre is anything that starts with here
-                            gameElement.classList.remove("children-showing");
-                            children.forEach( function(element) {
-                                element.classList.add("hidden");
-                            });
-                        }
-                        else {
-                            gameElement.classList.add("children-showing");
-                            children.forEach( function(element) {
-                                // look at all the submenus and only open if they are open
-                                var shouldOpen = true;
-                                var myParents = parentsStringToArray( element.getAttribute("data-parents") );
-                                var tmpParents = [];
-                                for( var i=0; i<myParents.length; i++ ) {
-                                    var parent = document.querySelector('.system[data-system="'+selectedSystem+'"] .game[data-game="'+encodeURIComponent(myParents[i])+'"][data-parents="'+parentsArrayToString(tmpParents)+'"]');
-                                    if( !parent.classList.contains("children-showing") ) {
-                                        shouldOpen = false;
-                                        break;
-                                    }
-                                    tmpParents.push(myParents[i]);
-                                }
-                                if( shouldOpen ) element.classList.remove("hidden");
-                            });
-                        }
-                    } );
-                    saveMenuPosition(); // Save what folders are now open/closed
+                    toggleMenuFolder(selectedGameElement);
                 }
                 else {
                     launchMenuGameOnServer(selectedGameElement);
@@ -2331,14 +2955,10 @@ function getOpenFolders(games, arr, parents, system, oldSystemName, newSystemNam
                     lookingSystem = oldSystemName;
                 }
                 // check if we need to update parents while we look, because what we updated was a folder
-                else {
-                    var newParentsPlusNewFolderName = newParents.slice(0);
-                    newParentsPlusNewFolderName.push( newGameName ) ;
-                    var oldParentsPlusOldFolderName = oldParents.slice(0);
-                    oldParentsPlusOldFolderName.push( oldGameName );
-                    // check to see if the current item had the updated folder as part of its parents
-                    if( parentsArrayToString(curParents).startsWith( parentsArrayToString(newParentsPlusNewFolderName) ) ) {
-                        lookingParents = parentsStringToArray( parentsArrayToString(curParents).replace( parentsArrayToString(newParentsPlusNewFolderName), parentsArrayToString(oldParentsPlusOldFolderName) ) );
+                else if( system === newSystemName ) {
+                    var movedFolder = newParents.concat(newGameName);
+                    if( movedFolder.every((part, index) => part === curParents[index]) ) {
+                        lookingParents = oldParents.concat(oldGameName, curParents.slice(movedFolder.length));
                         lookingSystem = oldSystemName;
                     }
                 }
@@ -2346,9 +2966,7 @@ function getOpenFolders(games, arr, parents, system, oldSystemName, newSystemNam
 
             var lookingElement = document.querySelector('.system[data-system="'+lookingSystem+'"] .game[data-game="'+encodeURIComponent(lookingGame)+'"][data-parents="'+parentsArrayToString(lookingParents)+'"]');
             if( lookingElement && lookingElement.classList.contains("children-showing") ) {
-                var cpyGameEntry = JSON.parse( JSON.stringify(gameEntry ));
-                cpyGameEntry.parents = curParents.slice(0);
-                arr.push(cpyGameEntry);
+                arr.push({game: gameEntry.game, parents: curParents.slice()});
             }
 
             curParents.push( gameEntry.game );
@@ -2406,19 +3024,10 @@ function generateStartSystem( oldSystemName, newSystemName, oldGameName, newGame
             // which is fine
             // deleting an item might also delete a playlist(s) if it was the last item in the list(s) which might result in the previous/next sibling being removed. In this case, we restart at the top but should we?
             if( systems[i].getAttribute("data-system") == oldSystemName && selectedGame == oldGameName && selectedParents == parentsArrayToString(oldParents) && (newGameName === null || oldSystemName != newSystemName) ) {
-                if( selectedGameElement.previousElementSibling ) {
-                    selectedGameElement = selectedGameElement.previousElementSibling;
-                    selectedGame = decodeURIComponent(selectedGameElement.getAttribute("data-game"));
-                }
-                else if( selectedGame.nextElementSibling ) {
-                    selectedGameElement = selectedGameElement.nextElementSibling;
-                    selectedGame = decodeURIComponent(selectedGameElement.getAttribute("data-game"));
-                }
-                // No games left
-                else {
-                    selectedGame = null;
-                    selectedGameElement = null;
-                }
+                var siblings = selectedGameElement.parentElement.querySelectorAll(".game");
+                var position = Array.prototype.indexOf.call(siblings, selectedGameElement);
+                selectedGameElement = siblings[position - 1] || siblings[position + 1] || null;
+                selectedGame = selectedGameElement && decodeURIComponent(selectedGameElement.getAttribute("data-game"));
             }
             // If the game name is updated, we'll have to change it
             else if( systems[i].getAttribute("data-system") == oldSystemName && selectedGame == oldGameName && selectedParents == parentsArrayToString(oldParents) ) {
@@ -3555,7 +4164,7 @@ function playNextMedia(offset) {
             }
         }
         if( form.hasAttribute("data-is-server-launched") && newGame !== game ) {
-            launchGame( system, newGame, parents );
+            launchGame( system, newGame, parents, null, false, game );
         } else {
             form.playTrack(newGame);
         }
@@ -5640,6 +6249,14 @@ function registerNotification() {
 	})
 }
 
+function isBookshelfView() {
+    return !window.localStorage || window.localStorage.guystationMenuView !== "classic";
+}
+
+function requireManualQuitBeforeSwitching() {
+    return window.localStorage.guystationRequireManualQuit === "true";
+}
+
 /**
  * Display power options.
  */
@@ -5724,14 +6341,39 @@ function displayPowerOptions() {
             }, closeModal);
         }
     }) );
+    var settingsButton = createButton("Settings", displaySettings);
+    settingsButton.id = "open-settings";
+    form.appendChild(settingsButton);
+    launchModal(form);
+}
+
+// Reflect a save in another tab while preserving edits in an open dialog.
+function syncSettingsCheckbox(id, saved) {
+    var checkbox = document.querySelector(".modal #" + id);
+    if( !checkbox ) return;
+    if( checkbox.checked === checkbox.defaultChecked ) checkbox.checked = saved;
+    checkbox.defaultChecked = saved;
+}
+
+function displaySettings() {
+    var form = document.createElement("div");
+    form.id = "settings-form";
+    form.appendChild(createFormTitle("Settings"));
+    form.appendChild(document.createElement("h3")).textContent = "Browser";
+    var classicView = createInput(!isBookshelfView(), "classic-view", "Classic view", "checkbox");
+    var classicInput = classicView.querySelector("input");
+    form.appendChild(classicView);
+    var manualQuit = createInput(requireManualQuitBeforeSwitching(), "require-manual-quit", "Require Quit", "checkbox");
+    var manualQuitInput = manualQuit.querySelector("input");
+    form.appendChild(manualQuit);
+    form.appendChild(document.createElement("h3")).textContent = "System";
+    launchModal(form);
     makeRequest("GET", "/settings", {}, function(responseText) {
+        if( !form.closest(".modal") ) return;
         var json = JSON.parse(responseText);
         var label = createInput( json.windowed, "windowed-checkbox", "Windowed: ", "checkbox" );
         var input = label.querySelector("input");
 
-        var warning = createWarning("Settings");
-        warning.classList.add("clear", "break");
-        form.appendChild( warning );
         form.appendChild(label);
         var dedicated = createInput(json.dedicatedMenuWindow === true, "dedicated-menu-window", "Dedicated menu window", "checkbox");
         form.appendChild(dedicated);
@@ -5753,36 +6395,65 @@ function displayPowerOptions() {
         form.appendChild( motionDetectSection );
         // End motion detect game section
 
-        var button = createButton( "Update", function() {
+        function stationSettings() {
             var motionDetectGame = null;
             if( motionDetectInput.checked ) {
-                var systemSelect = document.querySelector(".modal #power-options-form #system-select");
-                var gameSelect = document.querySelector(".modal #power-options-form #game-select");
-                var parents = extractParentsFromFolderMenu();
                 motionDetectGame = {
-                    system: systemSelect.options[systemSelect.selectedIndex].value,
-                    game: gameSelect.options[gameSelect.selectedIndex].value,
-                    parents: parents
+                    system: form.querySelector("#system-select").value,
+                    game: form.querySelector("#game-select").value,
+                    parents: extractParentsFromFolderMenu(false, form)
                 };
             }
-            var buttonRef = this;
-            makeRequest("PUT", "/settings", {
-                settings: {
-                    windowed: input.checked,
-                    dedicatedMenuWindow: dedicated.querySelector("input").checked,
-                    motionDetectGame: motionDetectGame
+            return {
+                windowed: input.checked,
+                dedicatedMenuWindow: dedicated.querySelector("input").checked,
+                motionDetectGame: motionDetectGame
+            };
+        }
+        var savedStation = stationSettings();
+        var button = createButton("Update", function() {
+            if( button.disabled ) return;
+            var next = stationSettings();
+            var changes = {};
+            for( var key of Object.keys(next) ) {
+                if( JSON.stringify(next[key]) !== JSON.stringify(savedStation[key]) ) changes[key] = next[key];
+            }
+            if( changes.motionDetectGame && !changes.motionDetectGame.game ) {
+                alertError("Choose a game for motion detection");
+                return;
+            }
+            var classic = classicInput.checked;
+            var quit = manualQuitInput.checked;
+            var updateView = classic !== classicInput.defaultChecked;
+            var updateQuit = quit !== manualQuitInput.defaultChecked;
+            function saved() {
+                button.disabled = false;
+                savedStation = next;
+                if( updateQuit ) {
+                    window.localStorage.guystationRequireManualQuit = quit;
+                    manualQuitInput.defaultChecked = quit;
                 }
-            }, function() {
+                if( updateView ) {
+                    window.localStorage.guystationMenuView = classic ? "classic" : "bookshelf";
+                    classicInput.defaultChecked = classic;
+                    redraw(null, null, null, null, null, null, true);
+                }
                 alertSuccess("Settings updated");
-            }, function() {
+            }
+            // A browser-only edit needs no station write or motion detector restart.
+            if( !Object.keys(changes).length ) { saved(); return; }
+            button.disabled = true;
+            makeRequest("PUT", "/settings", {settings: changes, omitSystems: true}, saved, function() {
+                button.disabled = false;
                 alertError("Could not update settings");
-            }, null, null, null, buttonRef );
+            });
         });
         button.setAttribute("id", "update-settings-button");
 
         form.appendChild(button);
-    })
-    launchModal( form );
+    }, function() {
+        if( form.closest(".modal") ) alertError("Could not load station settings");
+    });
 }
 
 /**
@@ -7242,6 +7913,11 @@ function remoteModeAppliesToSystem(system) {
     return !isServer && (system === "browser" || system === "media") && window.localStorage.guystationRemoteMode === "true";
 }
 
+function systemLaunchTarget(control) {
+    var shelf = control.closest(".system");
+    return remoteModeAppliesToSystem(shelf.dataset.system) ? shelf.querySelector(".game.selected") : control;
+}
+
 function isLocalBrowserLink(siteUrl) {
     if( !siteUrl ) return false;
     var url;
@@ -7356,17 +8032,23 @@ function requestMenuScreencast(tap) {
  * @param {Array<string>} parents - The parents of the game to launch.
  * @param {Function} [callback] - The optional callback function.
  * @param {boolean} [withScreencast] - Open the viewer for an explicit server launch, including on touch clients.
+ * @param {string} [previousMediaTrack] - The track the open media player is advancing from.
  * @returns {Promise<boolean>} Whether the requested game launched successfully.
  */
-function launchGame( system, game, parents, callback, withScreencast ) {
+function launchGame( system, game, parents, callback, withScreencast, previousMediaTrack ) {
     if( makingRequest ) return Promise.resolve(false);
+    var target = {system: system, game: game, parents: parents};
+    if( requireManualQuitBeforeSwitching() ) {
+        target.requireManualQuit = true;
+        if( previousMediaTrack ) target.previousMediaTrack = previousMediaTrack;
+    }
     return new Promise(function(resolve) {
         var openedViewer;
         function complete() {
             if( makingRequest ) { resolve(false); return; }
             startRequest(); // Most other functions do this prior since they need to do other things
             var doLaunch = function() {
-                makeRequest( "POST", "/launch", { "system": system, "game": game, "parents": parents },
+                makeRequest( "POST", "/launch", target,
                 function( responseText ) {
                     var response = JSON.parse(responseText);
                     if( response.itemLaunched !== false ) rememberLocalLaunch(response.systems || systemsDict, system, game, parents);
@@ -7374,9 +8056,10 @@ function launchGame( system, game, parents, callback, withScreencast ) {
                     if( openedViewer ) remoteModeViewer = openedViewer;
                     standardSuccess(response, "Game launched", null, null, null, null, null, null, true);
                     resolve(true);
-                    if( callback ) callback();
+                    if( callback ) callback(response);
                 },
                 function(responseText) {
+                    if( target.requireManualQuit && openedViewer && document.querySelector(".modal #remote-screencast-form") === openedViewer ) closeModal(true);
                     standardFailure(responseText);
                     resolve(false);
                 });
@@ -7387,14 +8070,27 @@ function launchGame( system, game, parents, callback, withScreencast ) {
                 autoloadEzProfiles( doLaunch );
             }
         }
-        if( !isServer && (withScreencast || (window.localStorage.guystationRemoteMode === "true" && !isTouch())) ) {
-            var existingViewer = document.querySelector(".modal #remote-screencast-form");
-            displayPreferredScreencast(function() {
-                if( !existingViewer ) openedViewer = document.querySelector(".modal #remote-screencast-form");
-                complete();
-            }, function() { resolve(false); });
+        function prepareLaunch() {
+            if( !isServer && (withScreencast || (window.localStorage.guystationRemoteMode === "true" && !isTouch())) ) {
+                var existingViewer = document.querySelector(".modal #remote-screencast-form");
+                displayPreferredScreencast(function() {
+                    if( !existingViewer ) openedViewer = document.querySelector(".modal #remote-screencast-form");
+                    complete();
+                }, function() { resolve(false); });
+            }
+            else complete();
         }
-        else complete();
+        if( target.requireManualQuit ) {
+            startRequest();
+            makeRequest("POST", "/launch/check", Object.assign({omitSystems: true}, target), function() {
+                endRequest();
+                prepareLaunch();
+            }, function(responseText) {
+                standardFailure(responseText);
+                resolve(false);
+            });
+        }
+        else prepareLaunch();
     });
 }
 
@@ -7594,8 +8290,19 @@ function standardFailure( responseText, async ) {
  * Start making a request.
  */
 function startRequest() {
+    if( !makingRequest ) {
+        headerMarqueeTimeout = setTimeout(function() {
+            var wordmark = document.getElementById("wordmark");
+            var bounds = wordmark.getBoundingClientRect();
+            var speed = HEADER_MARQUEE_PIXELS_PER_SECOND;
+            // Start the train at its resting position along the full route across the screen.
+            wordmark.style.setProperty("--wordmark-left", bounds.left + "px");
+            wordmark.style.animationDuration = (window.innerWidth + bounds.width) / speed + "s";
+            wordmark.style.animationDelay = -(window.innerWidth - bounds.left) / speed + "s";
+            document.body.classList.add("loading-train");
+        }, HEADER_MARQUEE_TIMEOUT_TIME);
+    }
     makingRequest = true;
-    addMarquee(document.querySelector("h1"),document.querySelector("body"), true);
     var modal = document.querySelector(".modal");
     if( modal ) {
         var buttons = modal.querySelectorAll("button");
@@ -7610,7 +8317,8 @@ function startRequest() {
  */
 function endRequest() {
     makingRequest = false;
-    removeMarquee(true);
+    clearTimeout(headerMarqueeTimeout);
+    document.body.classList.remove("loading-train");
     var modal = document.querySelector(".modal");
     if( modal ) {
         var buttons = modal.querySelectorAll("button");
@@ -7674,8 +8382,11 @@ function makeRequest(type, url, parameters, callback, errorCallback, useFormData
         }
         button.classList.add("uploading");
         xhttp.upload.onprogress = function(event) {
-            if( !event.lengthComputable || !event.total ) return;
-            var percent = Math.floor(event.loaded * 100 / event.total) + "%";
+            var total = event.lengthComputable && event.total;
+            var fileSize = useFormData && parameters.file && parameters.file.size;
+            if( !total && !fileSize ) return;
+            // With only the file size, loaded also counts multipart headers. Wait for load to show 100%.
+            var percent = Math.min(total ? 100 : 99, Math.floor(event.loaded * 100 / (total || fileSize))) + "%";
             if( useFormData ) button.textContent = "Uploading " + percent;
             button.style.setProperty("--upload-progress", percent);
         };
@@ -8070,8 +8781,7 @@ function moveGamepadMenu(index, now) {
     else if( held("Up") || held("Axis Y-") ) direction = "Up";
     else if( held("Down") || held("Axis Y+") ) direction = "Down";
     if( !shouldRepeatMenuMove(repeat.move, direction, now) ) return;
-    if( direction === "Right" || direction === "Left" ) moveMenu(direction === "Right" ? -1 : 1);
-    else moveSubMenu(direction === "Up" ? -1 : 1);
+    moveMenuDirection(direction);
 }
 
 /**
@@ -8203,9 +8913,10 @@ function setMenuMotionDetectGame(selection) {
             }
             if (imageScore >= IMAGE_SCORE_THRESHOLD) {
                 if( setOnce ) {
-                    if( !document.hidden && !document.querySelector(".playing") ) {
-                        motionDetectGameLaunched = true;
-                        launchGame(selection.system, selection.game, selection.parents);
+                    if( !document.hidden && !makingRequest && !document.querySelector(".playing") ) {
+                        launchGame(selection.system, selection.game, selection.parents, function(response) {
+                            motionDetectGameLaunched = response.itemLaunched === true;
+                        });
                     }
                     motionDetectGameStillCounter = 0;
                 }
@@ -8256,6 +8967,7 @@ function getTouches(evt) {
  * @param {Event} evt - the touch event.
  */
 function handleTouchStart(evt) {
+    if( isBookshelfView() ) return;
     clearTimeout(touchResetTimeout);
     const firstTouch = getTouches(evt)[0];                                      
     xDown = firstTouch.clientX;                                      
@@ -8268,7 +8980,7 @@ function handleTouchStart(evt) {
  * @param {Event} evt - The touch event.
  */
 function handleTouchMove(evt) {
-    if ( ! xDown || ! yDown || disableMenuControls ) {
+    if ( ! xDown || ! yDown || disableMenuControls || isBookshelfView() ) {
         return;
     }
 
@@ -8334,7 +9046,7 @@ window.addEventListener("wheel", event => scrollWheel(event), { passive: false }
  * @param {Event} event - The scroll event.
  */
 function scrollWheel( event ) {
-    
+    if( isBookshelfView() ) return; // The bookshelf handles gestures inside its own viewport.
     if( event.target.classList.contains("game-preview-summary") ) return;
     if( disableMenuControls ) return;
 

@@ -202,6 +202,28 @@ async function checkLocalCatalog() {
         assert.deepStrictEqual(probed, []);
         assert.deepStrictEqual(await fsExtra.readJson(meta("Browser bookmark")), {siteUrl});
 
+        const titlePreview = catalog.mediaPreview;
+        const site = "https://watch.pbs.org/live";
+        const siteIcon = {url: "/systems/media/previews/site.png", width: 32, height: 32};
+        const cover = {url: "/systems/browser/games/Own%20cover/cover.jpg", width: 500, height: 750};
+        const iconCalls = [];
+        catalog.mediaPreview = async (url, title, fetchTitle, system, fetchIcon) => {
+            iconCalls.push({url, fetchTitle, fetchIcon});
+            return {favicon: true, cover: siteIcon};
+        };
+        delete catalog.process.env.GUYSTATION_TMDB_READ_TOKEN;
+        await fsExtra.outputJson(meta("Station"), {siteUrl: site});
+        await fsExtra.outputJson(meta("Own cover"), {siteUrl: site, cover});
+        const bookmarks = await catalog.generateGames("browser", ["Station", "Own cover"], [], false, true);
+        assert.deepStrictEqual(iconCalls[0], {url: site, fetchTitle: false, fetchIcon: true});
+        assert.strictEqual(bookmarks.Station.favicon, true);
+        assert.deepStrictEqual(bookmarks.Station.cover, siteIcon);
+        assert.deepStrictEqual(bookmarks["Own cover"].cover, cover);
+        assert(!bookmarks["Own cover"].favicon);
+        assert.deepStrictEqual(await fsExtra.readJson(meta("Station")), {siteUrl: site});
+        catalog.mediaPreview = titlePreview;
+        catalog.process.env.GUYSTATION_TMDB_READ_TOKEN = "test";
+
         const sharedRom = "/home/other/External movie.mp4";
         await fsExtra.outputJson(meta("Read only"), {rom: sharedRom, mediaSourceUrl: previousSource});
         catalog.sambaOn = true;

@@ -3,102 +3,66 @@
 var frame = 1;
 var dogMoveRate = 20;
 var playTimeout;
-// These need to match the css
-var MENU_OPEN_TIME = 500;
-
-// On resize take care of the dog position
-window.onresize = function() {
-    var functions = document.querySelector("#functions");
-    if( functions && functions.classList.contains("open") ) {
-        var playerWrapper = document.querySelector(".player-wrapper");
-        var newRight = Math.floor(getFunctionsAddedPixels() + parseInt(playerWrapper.getAttribute("data-original-right").replace("px","")));        
-        var playerRight = parseInt(playerWrapper.style.right.replace("px",""));
-        if( playerRight != newRight ) {
-            if( playerRight > newRight ) {
-                playerWrapper.querySelector(".player").classList.add("player-flipped");
-            }
-            playerWrapper.style.right = newRight;
-            clearTimeout(playTimeout);
-            playTimeout = setTimeout(play, dogMoveRate);
-            setTimeout( function() {
-                clearTimeout(playTimeout);
-                playTimeout = null;
-                var player = document.querySelector(".player");
-                player.innerHTML = "";
-                drawDog(0,0,player);
-                playerWrapper.querySelector(".player").classList.remove("player-flipped");
-            }, MENU_OPEN_TIME ); // Make sure this matches the css
-        }
-    }
-}
 
 /**
- * Get the difference between the number of pixels between the left side of the functions menu
- * and the right side of the screen when the functions menu is open and when it is closed.
- */
-function getFunctionsAddedPixels() {
-    var functions = document.querySelector("#functions");
-    var dummyFunctions = functions.cloneNode(true);
-    dummyFunctions.classList.remove("open");
-    //dummyFunctions.style.visible = false;
-    document.body.appendChild(dummyFunctions);
-    var addedPixelsFromOpeningFunctions = new WebKitCSSMatrix(window.getComputedStyle(dummyFunctions).getPropertyValue("transform")).m41;
-    document.body.removeChild(dummyFunctions);
-    return addedPixelsFromOpeningFunctions;
-}
-
-/**
- * Add the dog to the screen.
+ * Add Cocoa and connect the menu button to the controls tray.
  */
 function addDog() {
-    container = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    var container = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     container.classList.add("player");
-    var wrapper = document.createElement("div");
+    container.setAttribute("aria-hidden", "true");
+    var functions = document.getElementById("functions");
+    var wrapper = document.createElement("button");
+    wrapper.type = "button";
     wrapper.classList.add("player-wrapper");
+    wrapper.setAttribute("aria-label", "Menu controls");
+    wrapper.setAttribute("aria-controls", "functions");
+    wrapper.setAttribute("aria-expanded", "false");
+    functions.setAttribute("inert", "");
     wrapper.appendChild(container);
-    document.body.appendChild(wrapper);
+    functions.parentElement.insertBefore(wrapper, functions);
     drawDog(0, 0, container);
 
-    // When the dog is click
-    wrapper.onclick = function(e) {
-        if( !disableMenuControls ) {
-            var functions = document.querySelector("#functions");
-            var playerWrapper = document.querySelector(".player-wrapper");
-
-            // If the menu is closed, open it
-            if( !functions.classList.contains("open") ) {
-                functions.classList.add("open");
-                // New right is current right plus the number of pixels that will be added by the functions menu coming out (should be 98% of the element width)
-                playerWrapper.setAttribute("data-original-right", window.getComputedStyle(playerWrapper).getPropertyValue("right"));
-                playerWrapper.style.right = parseInt(window.getComputedStyle(playerWrapper).getPropertyValue("right").replace("px","")) + Math.floor(new WebKitCSSMatrix(window.getComputedStyle(functions).getPropertyValue("transform")).m41) + "px";
-                playTimeout = setTimeout(play, dogMoveRate);
-                setTimeout( function() {
-                    clearTimeout(playTimeout);
-                    playTimeout = null;
-                    var player = document.querySelector(".player");
-                    player.innerHTML = "";
-                    drawDog(0,0,player);
-                }, MENU_OPEN_TIME ); // Make sure this matches the css
-            }
-            // If the menu is open, close it
-            else {
-                playerWrapper.querySelector(".player").classList.add("player-flipped");
-                functions.classList.remove("open");
-                playerWrapper.style.right = playerWrapper.getAttribute("data-original-right");
-                playTimeout = setTimeout(play, dogMoveRate);
-                setTimeout( function() {
-                    clearTimeout(playTimeout);
-                    playTimeout = null;
-                    var player = document.querySelector(".player");
-                    player.innerHTML = "";
-                    drawDog(0,0,player);
-                    playerWrapper.querySelector(".player").classList.remove("player-flipped");
-                }, MENU_OPEN_TIME ); // Make sure this matches the css
-            }
-            e.stopPropagation();
-
-        }
+    // A short viewport can scroll the open controls without moving the library behind them.
+    for( var gesture of ["wheel", "touchstart", "touchmove"] ) {
+        functions.addEventListener(gesture, event => event.stopPropagation(), {passive: true});
     }
+
+    // Native button keys belong to Cocoa, including in the classic game menu.
+    wrapper.onkeydown = function(event) {
+        if( event.key === "Enter" || event.key === " " ) event.stopPropagation();
+    };
+    wrapper.onclick = function(event) {
+        if( disableMenuControls ) return;
+        var open = functions.classList.toggle("open");
+        wrapper.setAttribute("aria-expanded", open);
+        if( open ) {
+            functions.removeAttribute("inert");
+            functions.scrollLeft = 0;
+            functions.scrollTop = 0;
+        } else {
+            functions.setAttribute("inert", "");
+        }
+        if( event.detail ) wrapper.blur();
+        event.stopPropagation();
+    };
+
+    // Let the same CSS width place the tray and Cocoa, including during rotation.
+    wrapper.addEventListener("transitionstart", function(event) {
+        if( event.target !== wrapper || event.propertyName !== "right" ) return;
+        clearTimeout(playTimeout);
+        container.classList.toggle("player-flipped", !functions.classList.contains("open"));
+        play();
+    });
+    function stopWalking(event) {
+        if( event.target !== wrapper || event.propertyName !== "right" ) return;
+        clearTimeout(playTimeout);
+        container.classList.remove("player-flipped");
+        container.textContent = "";
+        drawDog(0, 0, container);
+    }
+    wrapper.addEventListener("transitionend", stopWalking);
+    wrapper.addEventListener("transitioncancel", stopWalking);
 }
 
 /**

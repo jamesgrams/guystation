@@ -17,7 +17,7 @@ async function check(url, itemTitle, system, expected, verify = async () => { th
     }, verify);
     try {
         for (const source of ["https://cars.com", "https://www.youtube.com/results", "/movie/Cars.mp4"]) {
-            assert.ok(!await cached(source, "Cars", true, "browser"));
+            assert.ok(!await cached(source, "Cars", true, "browser", false));
         }
         assert.ok(!await cached(url, "   ", true, "media"));
         assert.ok(!await cached(url, itemTitle, false, system));
@@ -160,6 +160,64 @@ async function checkRefreshFailure() {
     }
 }
 
+async function checkBrowserIconCache(extension) {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gs-browser-icons-"));
+    const origin = "https://watch.pbs.org";
+    const missingOrigin = "https://missing.pbs.org";
+    const channel = origin + "/channel/one?private=one";
+    const second = origin + "/channel/two?private=two";
+    const image = extension === ".jpg" ? Buffer.from("ffd8ffe000040000ffc2000b080020002001011100ffd9", "hex") :
+        await fs.readFile(path.join(__dirname, "../assets/icons/favicon-32x32.png"));
+    const origins = [], titles = [];
+    let finishIcon, onLookup, onUpdate;
+    const started = new Promise(resolve => { onLookup = resolve; });
+    const changed = new Promise(resolve => { onUpdate = resolve; });
+    const cached = createMediaPreviews(dir, onUpdate, async candidate => {
+        titles.push(candidate.title);
+        return null;
+    }, undefined, async source => {
+        origins.push(source);
+        if (source === missingOrigin) return null;
+        await new Promise(resolve => { finishIcon = resolve; onLookup(); });
+        return {image, width: 32, height: 32, extension};
+    });
+    try {
+        assert.ok(!await cached(missingOrigin, "Missing site icon", false, "browser", true));
+        const noArtwork = await Promise.all([
+            cached(channel, "Channel One", false, "browser", true),
+            cached(second, "Channel Two", false, "browser", true)
+        ]);
+        assert(noArtwork.every(value => !value));
+        await started;
+        assert.deepStrictEqual(origins, [missingOrigin, origin]);
+        assert.deepStrictEqual(titles, []);
+        finishIcon();
+        await changed;
+        assert.ok(!await cached(missingOrigin + "/again", "Same site", false, "browser", true));
+        assert.deepStrictEqual(origins, [missingOrigin, origin]);
+
+        // A restarted station can read the shared icon without downloading it or saving bookmark URLs.
+        const readOnly = createMediaPreviews(dir, () => assert.fail("Unexpected update"));
+        const first = await readOnly(channel, "Channel One", false, "browser", false);
+        assert.strictEqual(first.favicon, true);
+        assert.strictEqual(first.tmdb, undefined);
+        assert.deepStrictEqual([first.cover.width, first.cover.height], [32, 32]);
+        const filename = path.join(dir, path.basename(first.cover.url));
+        assert.strictEqual(path.extname(filename), extension);
+        assert.deepStrictEqual(await fs.readFile(filename), image);
+        assert.deepStrictEqual(await readOnly(second, "Channel Two", false, "browser", false), first);
+        assert.ok(!await readOnly(channel, "Channel One", false, "media", false));
+        assert.ok(!await readOnly("https://other.example.com", "Channel One", false, "browser", false));
+        for (const name of (await fs.readdir(dir)).filter(name => name.endsWith(".json"))) {
+            assert(!(await fs.readFile(path.join(dir, name), "utf8")).includes("private="));
+        }
+        await fs.unlink(filename);
+        assert.ok(!await readOnly(channel, "Channel One", false, "browser", false));
+    } finally {
+        await fs.remove(dir);
+    }
+}
+
 const deadline = setTimeout(() => {
     console.error("Timed out waiting for the preview cache");
     process.exitCode = 1;
@@ -177,5 +235,6 @@ Promise.all([
             assert.strictEqual(id, "abcdefghijk");
             return {type: "movie", title: "Verified movie"};
         }),
-    checkLegacyCache(), checkMissCache("browser"), checkMissCache("media"), checkRefreshFailure()
+    checkLegacyCache(), checkMissCache("browser"), checkMissCache("media"), checkRefreshFailure(),
+    checkBrowserIconCache(".png"), checkBrowserIconCache(".jpg")
 ]).catch(error => { console.error(error); process.exitCode = 1; }).finally(() => clearTimeout(deadline));

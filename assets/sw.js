@@ -9,6 +9,7 @@ self.addEventListener('message', function(event){
 
 self.addEventListener('install', event => {
     console.log('Service Worker installing.');
+    event.waitUntil(self.skipWaiting());
     setInterval( syncMessages, 5000 );
 });
   
@@ -17,6 +18,8 @@ self.addEventListener('activate', event => {
 });
 
 self.addEventListener('fetch', event => {
+    // Forwarding a multipart game upload through fetch() hides native XHR upload progress.
+    if( event.request.method !== 'GET' ) return;
     event.respondWith( fetch(event.request) );
 });
 

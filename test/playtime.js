@@ -21,7 +21,7 @@ async function run() {
         generateGameMetaDataLocation: location, updateMetadataFile, console
     });
     for( const name of ["startUpdatePlaytime", "stopUpdatePlaytime", "updateGameMetaData", "getTotalPlaytime",
-        "recordItemLaunch", "getGameDictEntry", "isInvalidGame"] ) {
+        "recordItemLaunch", "getGameDictEntry", "isInvalidGame", "isBeingPlayed", "manualQuitConflict"] ) {
         vm.runInContext(source.match(new RegExp("^ *(?:async )?function " + name + "\\([^]*?^\\}", "m"))[0], server);
     }
 
@@ -51,20 +51,20 @@ async function run() {
         assert.strictEqual((await fs.stat(first)).mode & 0o777, 0o640);
 
         const routes = {};
-        let launchError = false, response, actionResult;
+        let launchError = false, response, actionResult, launchCalls = 0;
         Object.assign(server, {
             app: {post: (name, fn) => { routes[name] = fn; }}, sambaOn: false, requestLocked: false,
-            launchGame: async () => launchError, getData: async () => {},
+            launchGame: async () => { launchCalls++; return launchError; }, getData: async () => {},
             writeActionResponse: (req, res, error, result) => { response = error; actionResult = result; },
             MEDIA: "media", BROWSER: "browser", STATUS_DOWNLOADING: "downloading", STATUS_ROM_FAILED: "failed",
-            ERROR_MESSAGES: { noGame: "missing item" }, currentSystem: "nes",
+            ERROR_MESSAGES: { noGame: "missing item", gameBeingPlayed: "Please quit the current game first" }, currentSystem: "nes",
             systemsDict: {media: {games: {Album: {isPlaylist: true, games: {alias: {rom: "track.mp3"}}}}}}
         });
-        for( const route of ["/launch", "/recent"] ) {
+        for( const route of ["/launch", "/launch/check", "/recent"] ) {
             const start = source.indexOf('app.post("' + route + '"');
             vm.runInContext(source.slice(start, source.indexOf("\n});", start) + 4), server);
         }
-        const post = (route, system, game, parents) => routes[route]({body: {system, game, parents}}, {});
+        const post = (route, system, game, parents, extra) => routes[route]({body: {system, game, parents, ...extra}}, {});
         server.currentEmulator = {pid: 1, exitCode: 1};
         await post("/launch", "nes", "First", ["Folder"]);
         assert.strictEqual(actionResult.itemLaunched, false);
@@ -77,6 +77,47 @@ async function run() {
         await post("/launch", "nes", "First", ["Folder"]);
         assert.strictEqual(actionResult.itemLaunched, true);
         assert.strictEqual((await fs.readJson(first)).lastLaunched, now);
+
+        // Another client can start a game between checking the station and submitting the launch.
+        const guarded = {requireManualQuit: true};
+        const beforeGuard = launchCalls;
+        server.currentEmulator = null;
+        await post("/launch/check", "nes", "First", ["Folder"], guarded);
+        assert(!response);
+        Object.assign(server, {currentEmulator: {pid: 1, exitCode: null}, currentGame: "First", currentParentsString: "Elsewhere"});
+        await post("/launch", "nes", "First", ["Folder"], guarded);
+        assert.strictEqual(response, server.ERROR_MESSAGES.gameBeingPlayed);
+        assert.strictEqual(launchCalls, beforeGuard);
+        assert.strictEqual(server.requestLocked, false);
+        for( const [system, title, parents, conflict] of [
+            ["nes", "First", ["Elsewhere"], false],
+            ["nes", "Other title", ["Elsewhere"], true],
+            ["psp", "First", ["Elsewhere"], true],
+            ["nes", null, [], true]
+        ] ) {
+            await post("/launch/check", system, title, parents, guarded);
+            assert.strictEqual(Boolean(response), conflict);
+        }
+        await post("/launch", "nes", "First", ["Folder"]);
+        assert.strictEqual(launchCalls, beforeGuard + 1);
+        server.currentEmulator = null;
+        await post("/launch", "nes", "First", ["Folder"], guarded);
+        assert.strictEqual(launchCalls, beforeGuard + 2);
+
+        // The album is a resume target; the mounted player can also advance from its actual track.
+        const albumGames = server.systemsDict.media.games.Album.games;
+        albumGames.next = {rom: "next.mp3"};
+        Object.assign(server, {currentEmulator: true, currentSystem: "media", currentGame: "alias", currentParentsString: "Album"});
+        await post("/launch/check", "media", "Album", [], guarded);
+        assert(!response);
+        await post("/launch/check", "media", "next", ["Album"], guarded);
+        assert(response);
+        await post("/launch/check", "media", "next", ["Album"], {...guarded, previousMediaTrack: "alias"});
+        assert(!response);
+        await post("/launch/check", "media", "next", ["Album"], {...guarded, previousMediaTrack: "old"});
+        assert(response);
+        await post("/launch/check", "media", "next", ["Another album"], {...guarded, previousMediaTrack: "alias"});
+        assert(response);
 
         // A client's playlist track records the playlist itself. Unknown media is rejected.
         const album = location("media", "Album", []);
