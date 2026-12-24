@@ -18,7 +18,14 @@ async function run() {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "guystation-tvs-"));
     const file = path.join(dir, "remotes.json");
     let changes = 0;
-    const launch = () => createTvRemoteRouter(file, () => { changes++; });
+    const mediaCalls = [];
+    const mediaState = {title: "Film", paused: true, volume: 0.6};
+    let mediaError;
+    const launch = () => createTvRemoteRouter(file, () => { changes++; }, undefined, async action => {
+        mediaCalls.push(action);
+        if( mediaError ) throw mediaError;
+        return mediaState;
+    });
     let router = launch();
     app.use("/tv-remote", (req, res, next) => router(req, res, next));
     const server = app.listen(0, "127.0.0.1");
@@ -120,6 +127,24 @@ async function run() {
         assert.strictEqual((await post(tv, "https://example.org")).code, 403);
         const proxy = {Host: "station.example", "Sec-Fetch-Site": "same-origin"};
         const viaProxy = data => post(data, "https://station.example", "application/json", proxy);
+
+        // The built-in player is available even before the first TV is paired.
+        const media = action => ({id: "guystation", action});
+        assert.strictEqual((await post(media("playPause"), "https://example.org")).code, 403);
+        for( const action of ["wake", "powerOff", "save", "remove", "constructor"] ) {
+            assert.strictEqual((await post(media(action))).code, 400);
+        }
+        const actions = ["status", "playPause", "rewind", "forward", "previous", "next", "mute", "volumeUp", "volumeDown"];
+        for( const action of actions ) {
+            const response = await viaProxy(media(action));
+            assert.strictEqual(response.code, 200);
+            assert.deepStrictEqual(JSON.parse(response.text), mediaState);
+        }
+        assert.deepStrictEqual(mediaCalls, actions);
+        assert.deepStrictEqual(JSON.parse((await post({action: "list"})).text), {remotes: []});
+        assert.strictEqual(fs.existsSync(file), false);
+        assert.strictEqual(changes, 0);
+
         const invalid = {...tv, ip: ""};
         // Reach address validation through an HTTPS-to-HTTP proxy without sending anything to a TV.
         assert.strictEqual((await post(invalid, "https://station.example", "application/json", proxy)).code, 400);
@@ -163,6 +188,14 @@ async function run() {
         assert.deepStrictEqual(reopened, {remotes: [{
             id, name: tv.name, ip: tv.ip, type: tv.type, mac: "02:AB:CD:00:11:FF"
         }]});
+        mediaError = new Error("No media is playing");
+        const idle = await post(media("playPause"));
+        assert.strictEqual(idle.code, 502);
+        assert.strictEqual(JSON.parse(idle.text).error, mediaError.message);
+        mediaError = null;
+        assert.deepStrictEqual(JSON.parse((await post(media("status"))).text), mediaState);
+        assert.deepStrictEqual(JSON.parse((await post({action: "list"})).text), reopened);
+        assert.strictEqual(changes, 1);
         assert.strictEqual((await post({action: "pair", id})).code, 400);
         const edit = {id, action: "save", name: "Bedroom", ip: tv.ip, type: tv.type, mac: ""};
         assert.strictEqual((await post(edit)).code, 200);

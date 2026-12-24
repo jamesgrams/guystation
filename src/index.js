@@ -302,8 +302,6 @@ const MUTE_MODES = {
 const ENSURE_MUTE_TIMEOUT_TIME = 6000;
 const LEFT = "left";
 const RIGHT = "right";
-const GAMEPAD_MOVE_CURSOR_AMOUNT = 25;
-const GAMEPAD_SCROLL_AMOUNT = 50;
 const BROWSER_GAMEPAD_PATH = "browser-gamepad.json";
 const LAUNCH_ONBOARD_COMMAND = "onboard";
 const ENSURE_FLOAT_ONBOARD_COMMAND = "gsettings set org.onboard.window docking-enabled false";
@@ -531,7 +529,8 @@ let ppssppControllersMap;
 const app = express();
 const staticApp = express();
 const switch2Stream = createSwitch2Stream(active => io.emit("switch2-controller-active", active), undefined, goHome);
-const tvRemoteRouter = createTvRemoteRouter(path.join(WORKING_DIR, "tv-remotes.json"), () => io.emit("tv-remotes-changed"));
+const tvRemoteRouter = createTvRemoteRouter(path.join(WORKING_DIR, "tv-remotes.json"),
+    () => io.emit("tv-remotes-changed"), undefined, sendMediaCommand);
 for( const router of [app, staticApp] ) router.use("/stream/switch2", switch2Stream.router);
 for( const router of [app, staticApp] ) router.use("/tv-remote", tvRemoteRouter);
 
@@ -1874,21 +1873,16 @@ async function addGamepadControls( page ) {
             if( frame === page.mainFrame() ) releaseMouse();
         });
         await page.exposeFunction("guystationReleaseMouse", releaseMouse);
-        await page.exposeFunction( "guystationMouse", async (directionX, directionY, button, down) => {
+        await page.exposeFunction( "guystationMouse", async (dx, dy, button, down) => {
             if( !page || page.isClosed() ) {
                 return Promise.resolve( ERROR_MESSAGES.browsePageClosed );
             }
-
-            let { x, y } = robot.getMousePos();
-            if( directionX === LEFT ) x -= GAMEPAD_MOVE_CURSOR_AMOUNT;
-            else if( directionX === RIGHT ) x += GAMEPAD_MOVE_CURSOR_AMOUNT;
-            if( directionY === UP ) y -= GAMEPAD_MOVE_CURSOR_AMOUNT;
-            else if( directionY === DOWN ) y += GAMEPAD_MOVE_CURSOR_AMOUNT;
-
-            const { width, height } = robot.getScreenSize();
-            x = Math.max(0, Math.min(x, width - 1));
-            y = Math.max(0, Math.min(y, height - 1));
+            if( !Number.isInteger(dx) || !Number.isInteger(dy) || Math.abs(dx) > 80 || Math.abs(dy) > 80 ) return false;
             if( button && button !== LEFT && button !== RIGHT ) return false;
+            const position = robot.getMousePos();
+            const { width, height } = robot.getScreenSize();
+            const x = Math.max(0, Math.min(position.x + dx, width - 1));
+            const y = Math.max(0, Math.min(position.y + dy, height - 1));
             if( button && down ) {
                 const generation = mouseGeneration;
                 await moveSharingPromptFrom(x, y);
@@ -1903,22 +1897,6 @@ async function addGamepadControls( page ) {
                 robot.mouseToggle(UP, button);
                 browserMouseButtonOwners.delete(button);
             }
-
-            return Promise.resolve(false);
-        } );
-
-        // scroll
-        await page.exposeFunction( "guystationScroll", async (directionX, directionY) => {
-            if( !page || page.isClosed() ) {
-                return Promise.resolve( ERROR_MESSAGES.browsePageClosed );
-            }
-            let x = 0;
-            let y = 0;
-            if( directionX === LEFT ) x -= GAMEPAD_SCROLL_AMOUNT;
-            else if( directionX === RIGHT ) x += GAMEPAD_SCROLL_AMOUNT;
-            if( directionY === UP ) y -= GAMEPAD_SCROLL_AMOUNT;
-            else if( directionY === DOWN ) y += GAMEPAD_SCROLL_AMOUNT;
-            await page.evaluate( (x,y) => { window.scrollBy({top: y, left: x}) }, x, y );
 
             return Promise.resolve(false);
         } );
@@ -1978,11 +1956,15 @@ async function startBrowserGamepadCursor() {
     if( window !== window.top || document.guystationSetBrowserMapping ) return;
     const previousButtons = new Map();
     const streamShoulders = new Map();
+    const cursorMotion = new Map();
+    const scrollMotion = new Map();
     let forwardingToSwitch = false;
     let joyMapping;
     function resetInput() {
         previousButtons.clear();
         streamShoulders.clear();
+        cursorMotion.clear();
+        scrollMotion.clear();
         return guystationReleaseMouse().catch(() => {});
     }
     document.guystationSetBrowserMapping = function(mapping) {
@@ -2011,8 +1993,54 @@ async function startBrowserGamepadCursor() {
         return held;
     }
 
+    function motionDelta(states, index, x, y, maxSpeed) {
+        const length = Math.hypot(x, y);
+        const deadzone = 0.16;
+        if( length <= deadzone ) {
+            states.delete(index);
+            return [0, 0];
+        }
+
+        const now = performance.now();
+        let motion = states.get(index);
+        if( !motion || now - motion.time > 100 || x * motion.x + y * motion.y <= 0 ) {
+            motion = {start: now, time: now - 10, remainderX: 0, remainderY: 0};
+            states.set(index, motion);
+        }
+        // A light tilt stays precise. Limit initial speed so a D-pad tap or a
+        // quick full-stick push can nudge the cursor before it accelerates.
+        const tilt = (Math.min(1, length) - deadzone) / (1 - deadzone);
+        const ramp = Math.min(1, (now - motion.start) / 400);
+        const speed = Math.min(80 * tilt + (maxSpeed - 80) * tilt * tilt, 60 + (maxSpeed - 60) * ramp * ramp);
+        // Keep even delayed polls within the mouse binding's 80-pixel limit.
+        const distance = speed * Math.min(36, now - motion.time) / 1000;
+        motion.time = now;
+        motion.x = x;
+        motion.y = y;
+        // Preserve subpixel movement between polls and normalize diagonals.
+        motion.remainderX += distance * x / length;
+        motion.remainderY += distance * y / length;
+        const dx = Math.round(motion.remainderX) || 0;
+        const dy = Math.round(motion.remainderY) || 0;
+        motion.remainderX -= dx;
+        motion.remainderY -= dy;
+        return [dx, dy];
+    }
+
     async function handlePad(pad, index) {
         const current = heldButtons(pad);
+        // EZ Config can bind either buttons or signed axes to any direction.
+        function strength(...keys) {
+            let value = 0;
+            for( const key of keys ) {
+                for( const binding of joyMapping[key] || [] ) {
+                    const match = /^(\d+)([+-])$/.exec(binding);
+                    if( match ) value = Math.max(value, (pad.axes[match[1]] || 0) * (match[2] === "+" ? 1 : -1));
+                    else if( current.has(String(binding)) ) return 1;
+                }
+            }
+            return value;
+        }
         // On local Stream, wait for release before treating a lone shoulder as a
         // browser shortcut. L + R belongs to the console even if pressed in sequence.
         const shoulders = document.guystationSwitch2Shoulders && document.guystationSwitch2Shoulders(pad);
@@ -2036,14 +2064,19 @@ async function startBrowserGamepadCursor() {
         if( pressed("R2") || pressed("L2") ) return guystationNavigate(pressed("R2"));
         if( pressed("X") ) return guystationToggleKeyboard();
 
-        const x = held("Right") || held("Axis X+") ? "right" : held("Left") || held("Axis X-") ? "left" : undefined;
-        const y = held("Down") || held("Axis Y+") ? "down" : held("Up") || held("Axis Y-") ? "up" : undefined;
-        if( changed("A") ) await guystationMouse(x, y, "left", held("A"));
-        if( changed("B") ) await guystationMouse(x, y, "right", held("B"));
-        if( (x || y) && !changed("A") && !changed("B") ) await guystationMouse(x, y);
-        const scrollX = held("Axis X2+") ? "right" : held("Axis X2-") ? "left" : undefined;
-        const scrollY = held("Axis Y2+") ? "down" : held("Axis Y2-") ? "up" : undefined;
-        if( scrollX || scrollY ) await guystationScroll(scrollX, scrollY);
+        const [scrollX, scrollY] = motionDelta(scrollMotion, index,
+            strength("Axis X2+") - strength("Axis X2-"), strength("Axis Y2+") - strength("Axis Y2-"), 1600);
+        // Each frame supplies its own small step. Avoid queuing page animations
+        // that would keep scrolling after the stick returns to center.
+        if( scrollX || scrollY ) window.scrollBy({left: scrollX, top: scrollY, behavior: "instant"});
+
+        const [dx, dy] = motionDelta(cursorMotion, index,
+            strength("Right", "Axis X+") - strength("Left", "Axis X-"),
+            strength("Down", "Axis Y+") - strength("Up", "Axis Y-"), 2160);
+        const left = changed("A"), right = changed("B");
+        if( left ) await guystationMouse(dx, dy, "left", held("A"));
+        if( right ) await guystationMouse(left ? 0 : dx, left ? 0 : dy, "right", held("B"));
+        if( (dx || dy) && !left && !right ) await guystationMouse(dx, dy);
     }
 
     async function poll() {
@@ -2059,6 +2092,8 @@ async function startBrowserGamepadCursor() {
                 if( !pads[i] || !pads[i].buttons ) {
                     previousButtons.delete(i);
                     streamShoulders.delete(i);
+                    cursorMotion.delete(i);
+                    scrollMotion.delete(i);
                     continue;
                 }
                 interval = 10;
@@ -2068,7 +2103,8 @@ async function startBrowserGamepadCursor() {
             if( err.name === "SecurityError" ) return;
             console.error(err);
         }
-        setTimeout(poll, interval);
+        if( scrollMotion.size && interval === 10 ) window.requestAnimationFrame(poll);
+        else setTimeout(poll, interval);
     }
     poll();
 }
@@ -5082,6 +5118,16 @@ async function resumeGame() {
 // The remote media option allows media to be played on any device, but we also want it to be played
 // on the host device when launched either locally or remotely. As such, we manipulate the menuPage JavaScript
 // to pull up the remote media function on the host device.
+
+async function sendMediaCommand(action) {
+    if( !menuPage || menuPage.isClosed() ) throw new Error(ERROR_MESSAGES.menuPageClosed);
+    // Only the station's menu owns this player. Never send global media keys to the focused app.
+    try {
+        return await menuPage.evaluate(command => controlStationMedia(command), action);
+    } catch(err) {
+        throw new Error("Could not control the GuyStation media player. Try again.");
+    }
+}
 
 /**
  * Launch remote media like a game

@@ -1,6 +1,8 @@
 "use strict";
 
 window.tvRemotes = (() => {
+    // A built-in choice in Remotes only. TV power settings use the saved TV list.
+    const mediaRemote = {id: "guystation", name: "GuyStation Media"};
     const types = {
         roku: "Roku TV",
         webos: "LG webOS",
@@ -31,7 +33,7 @@ window.tvRemotes = (() => {
             });
             data = await response.json();
         } catch(err) {
-            throw new Error("Could not reach the GuyStation TV remote service.");
+            throw new Error("Could not reach the GuyStation remote service.");
         }
         if( !response.ok ) throw new Error(data.error || "The TV did not respond.");
         return data;
@@ -65,7 +67,7 @@ window.tvRemotes = (() => {
         const changed = JSON.stringify(remotes) !== JSON.stringify(next);
         remotes = next;
         if( !localStorage.guystationTvRemotes ) {
-            if( !remotes.some(r => r.id === localStorage.guystationLastRemote) ) {
+            if( localStorage.guystationLastRemote !== mediaRemote.id && !remotes.some(r => r.id === localStorage.guystationLastRemote) ) {
                 localStorage.removeItem("guystationLastRemote");
             }
             if( !remotes.some(r => r.id === localStorage.guystationWakeRemote && canWake(r)) ) {
@@ -152,9 +154,7 @@ window.tvRemotes = (() => {
             const signal = pending.signal;
             const edit = document.createElement("form");
             edit.className = "tv-editor";
-            // Show the first TV added elsewhere unless the user has started editing.
-            onListChanged = remotes.length ? null : () => show();
-            edit.oninput = () => { onListChanged = null; };
+            onListChanged = null;
             panel.appendChild(edit);
             const type = document.createElement("select");
             type.id = "tv-type";
@@ -182,11 +182,9 @@ window.tvRemotes = (() => {
             actions.className = "tv-row";
             const submit = createButton(previous ? "Save" : "Add Remote");
             submit.type = "submit";
-            if( list().length ) {
-                const cancel = createButton("Cancel", () => show(previous && previous.id));
-                cancel.type = "button";
-                actions.appendChild(cancel);
-            }
+            const cancel = createButton("Cancel", () => show(previous && previous.id));
+            cancel.type = "button";
+            actions.appendChild(cancel);
             actions.appendChild(submit);
             edit.append(hint, actions);
             const sameTV = () => previous && previous.type === type.value && previous.ip === ip.value.trim();
@@ -249,10 +247,9 @@ window.tvRemotes = (() => {
         }
 
         function show(id = localStorage.guystationLastRemote) {
-            const remotes = list();
-            if( !remotes.length ) return editor();
+            const remotes = [mediaRemote, ...list()];
             reset();
-            const remote = remotes.find(r => r.id === id) || remotes[0];
+            const remote = remotes.find(r => r.id === id) || mediaRemote;
             localStorage.guystationLastRemote = remote.id;
             onListChanged = () => show(remote.id);
             const signal = pending.signal;
@@ -264,9 +261,9 @@ window.tvRemotes = (() => {
             };
             const toolbar = row("tv-toolbar");
             const selector = document.createElement("select");
-            selector.setAttribute("aria-label", "Current TV");
+            selector.setAttribute("aria-label", "Current Remote");
             for( const r of remotes ) {
-                const duplicate = remotes.some(other => other.id !== r.id && other.name === r.name);
+                const duplicate = r !== mediaRemote && remotes.some(other => other.id !== r.id && other.name === r.name);
                 selector.add(new Option(duplicate ? r.name + " (" + r.ip + ")" : r.name, r.id));
             }
             selector.value = remote.id;
@@ -278,10 +275,11 @@ window.tvRemotes = (() => {
                 button.setAttribute("aria-label", label);
                 return button;
             }
-            toolbar.append(iconButton("plus", "Add Remote", () => editor()), iconButton("edit", "Edit Remote", () => editor(remote)));
+            toolbar.appendChild(iconButton("plus", "Add Remote", () => editor()));
+            if( remote !== mediaRemote ) toolbar.appendChild(iconButton("edit", "Edit Remote", () => editor(remote)));
 
             // Preserve rapid navigation taps in order, discarding stale presses on disconnect.
-            let queue = [], busy = false;
+            let queue = [], busy = false, updateMedia;
             async function press(action) {
                 if( queue.length >= 12 ) return;
                 queue.push(action);
@@ -289,7 +287,10 @@ window.tvRemotes = (() => {
                 busy = true;
                 status.textContent = "";
                 try {
-                    while( queue.length && !signal.aborted ) await request({id: remote.id, action: queue.shift()}, signal);
+                    while( queue.length && !signal.aborted ) {
+                        const result = await request({id: remote.id, action: queue.shift()}, signal);
+                        if( updateMedia && !signal.aborted ) updateMedia(result);
+                    }
                 } catch(err) {
                     queue = [];
                     if( !signal.aborted ) notify(err.message);
@@ -301,6 +302,51 @@ window.tvRemotes = (() => {
                 button.dataset.command = action;
                 parent.appendChild(button);
                 return button;
+            }
+            if( remote === mediaRemote ) {
+                const info = document.createElement("div");
+                info.className = "tv-media-info";
+                const name = document.createElement("strong");
+                const details = document.createElement("div");
+                info.append(name, details);
+                panel.appendChild(info);
+                const playback = row("tv-media-playback");
+                const previous = control(playback, "previous", "Previous Track", "step-backward");
+                const rewind = control(playback, "rewind", "−10s");
+                const play = control(playback, "playPause", "Play", "play");
+                const forward = control(playback, "forward", "+10s");
+                const next = control(playback, "next", "Next Track", "step-forward");
+                const volume = row();
+                const quieter = control(volume, "volumeDown", "Volume Down", "volume-low");
+                const mute = control(volume, "mute", "Mute", "volume-xmark");
+                const louder = control(volume, "volumeUp", "Volume Up", "volume-high");
+                function setIcon(button, label, icon) {
+                    button.title = label;
+                    button.setAttribute("aria-label", label);
+                    button.firstElementChild.className = "fas fa-" + icon;
+                }
+                updateMedia = state => {
+                    name.textContent = state.active ? state.title : "No Media Playing";
+                    const canSeek = state.active && state.duration > 0;
+                    const time = canSeek ? formatMediaTime(state.currentTime) + " / " + formatMediaTime(state.duration) + " · " : "";
+                    details.textContent = state.active ? time + (state.volume ? "Volume " + Math.round(state.volume * 100) + "%" : "Muted") : "";
+                    previous.disabled = next.disabled = !state.canSkip;
+                    rewind.disabled = forward.disabled = !canSeek;
+                    play.disabled = mute.disabled = !state.active;
+                    quieter.disabled = !state.active || state.volume === 0;
+                    louder.disabled = !state.active || state.volume === 1;
+                    if( state.active && !state.paused ) setIcon(play, "Pause", "pause");
+                    else setIcon(play, "Play", "play");
+                    if( state.active && !state.volume ) setIcon(mute, "Unmute", "volume-high");
+                    else setIcon(mute, "Mute", "volume-xmark");
+                };
+                updateMedia({});
+                press("status");
+                const refreshPlayer = setInterval(() => {
+                    if( !document.hidden && !busy ) press("status");
+                }, 2000);
+                signal.addEventListener("abort", () => clearInterval(refreshPlayer));
+                return;
             }
             const power = row("tv-power");
             const on = control(power, "wake", "Power On");
@@ -386,11 +432,8 @@ window.tvRemotes = (() => {
         status.textContent = "Loading remotes…";
         const loaded = await refresh();
         if( pending.signal.aborted ) return;
-        if( !loaded ) {
-            notify("Could not load the TV remotes. Reopen Remotes to try again.");
-            return;
-        }
         show();
+        if( !loaded ) notify("Could not load saved TVs. Reopen Remotes to try again.");
     }
 
     return {open, list, canWake, wake, powerOff, refresh, changed};

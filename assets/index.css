@@ -505,6 +505,20 @@ h1 {
     border-color: transparent;
 }
 #tv-remotes-form .tv-toolbar button { flex: 0 0 var(--tv-height); }
+#tv-remotes-form .tv-media-info {
+    margin: 20px 0;
+    text-align: center;
+    overflow-wrap: anywhere;
+    line-height: 1.25;
+}
+#tv-remotes-form .tv-media-info div:not(:empty) {
+    margin-top: 5px;
+    color: #ccc;
+    font-size: 17px;
+    font-variant-numeric: tabular-nums;
+}
+#tv-remotes-form .tv-media-playback button { padding: 4px 0; font-size: clamp(16px, 5vw, 20px); }
+#tv-remotes-form .tv-media-playback [data-command=playPause] { background: white; color: #191919; }
 #tv-remotes-form .tv-power { margin: 15px 0; }
 #tv-remotes-form [data-command=wake] { color: #a8efbd; }
 #tv-remotes-form [data-command=powerOff], #tv-remotes-form .tv-manage button:last-child { color: #ffaca5; }
@@ -1929,7 +1943,8 @@ body {
     max-height: min(75%, 112px);
 }
 
-.bookshelf .bookshelf-layer .bookshelf-animal {
+.bookshelf .bookshelf-layer .bookshelf-animal,
+.bookshelf .bookshelf-layer .bookshelf-stream {
     position: absolute;
     inset: 5% 5% auto;
     width: 90%;
@@ -2168,6 +2183,8 @@ readers do not read off random characters that represent icons */
 .fa-reply:before { content: "\f3e5"; }
 .fa-backward:before { content: "\f04a"; }
 .fa-forward:before { content: "\f04e"; }
+.fa-step-backward:before { content: "\f048"; }
+.fa-step-forward:before { content: "\f051"; }
 .fa-asterisk:before { content: "\f069"; }
 
 .fa-power-off:before {

@@ -1549,14 +1549,44 @@ const bookshelfAnimals = [
     "sloth", "squirrel", "tiger", "toucan", "turtle", "unicorn", "wolf",
     "zebra"
 ];
+const bookshelfAnimalNames = new Map([
+    ["rabbit", "bunny"], ["rabbits", "bunny"], ["hippopotamus", "hippo"], ["rhinoceros", "rhino"],
+    ["falcon", "peregrine-falcon"], ["falcons", "peregrine-falcon"], ["octopi", "octopus"]
+]);
+const bookshelfAnimalPlurals = {bunny: "bunnies", fox: "foxes", mouse: "mice", octopus: "octopuses", sheep: "sheep", wolf: "wolves"};
+for( const animal of bookshelfAnimals ) {
+    bookshelfAnimalNames.set(animal, animal);
+    bookshelfAnimalNames.set(bookshelfAnimalPlurals[animal] || animal + "s", animal);
+}
+
+function bookshelfAnimalInTitle(title) {
+    // Respect word boundaries, including names like DuckTales. Check Red Panda before Panda.
+    var words = title.replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().match(/[a-z]+/g) || [];
+    for( var i = 0; i < words.length; i++ ) {
+        var pair = i + 1 < words.length && bookshelfAnimalNames.get(words[i] + "-" + words[i + 1]);
+        var animal = pair || bookshelfAnimalNames.get(words[i]);
+        if( animal ) return animal;
+    }
+}
+
 const bookshelfColors = [
     "#ffd274", "#93ddc6", "#ffaf9a", "#acccff", "#d5bcff", "#b7df88", "#ffbad5", "#87d8ed",
     "#ffb671", "#a6e2dc", "#edb7ef", "#ecdb8c", "#b9bcff", "#f29f9c", "#a4d4ad", "#9ed2ff"
 ];
 
+function isLocalStreamGame(system, entry) {
+    if( system !== "browser" || !entry.siteUrl || !/^stream$/i.test(menuGameTitle(entry).trim()) ) return false;
+    var url;
+    try { url = new URL(entry.siteUrl, window.location.href); } catch(err) { return false; }
+    if( url.pathname !== "/assets/stream.html" || !/^https?:$/.test(url.protocol) ) return false;
+    return url.origin === window.location.origin ||
+        ((!url.port || url.port === "8080") && ["localhost", "127.0.0.1", "[::1]", ip].includes(url.hostname));
+}
+
 function addBookshelfPlaceholder(tile, system, folders, entry) {
     // Hash the original library path, including folder boundaries, even on Recent and search shelves.
-    var key = JSON.stringify([system, folders, menuGameTitle(entry)]);
+    var title = menuGameTitle(entry);
+    var key = JSON.stringify([system, folders, title]);
     var hash = 2166136261;
     for( var i = 0; i < key.length; i++ ) hash = Math.imul(hash ^ key.charCodeAt(i), 16777619);
     tile.classList.add("bookshelf-placeholder");
@@ -1568,11 +1598,17 @@ function addBookshelfPlaceholder(tile, system, folders, entry) {
     image.draggable = false;
     tile.prepend(image);
     function showAnimal() {
+        var animal = bookshelfAnimalInTitle(title) || bookshelfAnimals[(hash >>> 0) % bookshelfAnimals.length];
         image.className = "bookshelf-animal";
         image.onerror = () => image.remove();
-        image.src = "/assets/animals/" + bookshelfAnimals[(hash >>> 0) % bookshelfAnimals.length] + ".webp";
+        image.src = "/assets/animals/" + animal + ".webp";
     }
-    if( entry.favicon && entry.cover && entry.cover.url ) {
+    if( isLocalStreamGame(system, entry) ) {
+        tile.style.backgroundColor = "#60b6ff";
+        image.className = "bookshelf-stream";
+        image.onerror = showAnimal;
+        image.src = "/assets/stream-controller.webp";
+    } else if( entry.favicon && entry.cover && entry.cover.url ) {
         image.className = "bookshelf-site-icon";
         image.onerror = showAnimal;
         image.src = entry.cover.url;
@@ -2136,22 +2172,30 @@ function enableBookshelfScrolling(root) {
         if( scroller === root ) root.followSelection = false;
     };
 
-    var wheelDistance = 0, lastDelta = 0, lastWheelTime = 0;
+    var wheelDistance = 0, lastDelta = 0, lastWheelTime = 0, wheelPan = false;
     root.addEventListener("wheel", function(event) {
         if( disableMenuControls || event.ctrlKey ) return;
-        root.pannedTrack = null;
-        if( event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY) ) {
+        var track = event.target.closest(".bookshelf-track");
+        var sideways = event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY);
+        // A trackpad flick can end with a few mostly vertical pixels of momentum.
+        var tail = wheelPan && track && root.pannedTrack === track && !event.deltaMode && Math.abs(event.deltaY) < 8;
+        if( sideways || tail ) {
             if( event.target.closest(".bookshelf-context") ) return;
-            var track = event.target.closest(".bookshelf-track");
             interruptScroll(track);
+            wheelDistance = lastDelta = 0;
+            if( track && track.scrollWidth > track.clientWidth ) {
+                root.pannedTrack = track;
+                wheelPan = true;
+                waitForPan();
+            }
             // At a row boundary a diagonal wheel can pass its Y delta to the library.
             // Keep native horizontal scrolling when the row has room for the gesture.
             if( event.deltaY ) {
-                var side = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+                var side = event.shiftKey && Math.abs(event.deltaY) > Math.abs(event.deltaX) ? event.deltaY : event.deltaX;
                 if( event.deltaMode === 1 ) side *= 16;
                 if( event.deltaMode === 2 && track ) side *= track.clientWidth;
                 var room = track && (side < 0 ? track.scrollLeft : track.scrollWidth - track.clientWidth - track.scrollLeft);
-                if( !track || Math.abs(side) >= room ) {
+                if( !sideways || !track || Math.abs(side) >= room ) {
                     event.preventDefault();
                     if( track ) track.scrollLeft += side;
                 }
@@ -2159,6 +2203,8 @@ function enableBookshelfScrolling(root) {
             return;
         }
         if( !event.deltaY ) return;
+        // A small vertical drift must not cancel the snap. Moving to a new shelf will.
+        if( !wheelPan ) root.pannedTrack = null;
         event.preventDefault();
         var unit = event.deltaMode === 1 ? SCROLL_NEEDED : event.deltaMode === 2 ? root.clientHeight : 1;
         var delta = event.deltaY * unit;
@@ -2184,20 +2230,22 @@ function enableBookshelfScrolling(root) {
         if( card ) selectBookshelfItem(track.parentElement, card, root.contains(document.activeElement),
             {centerShelf: true, centerCover: true, smooth: !window.matchMedia("(prefers-reduced-motion: reduce)").matches});
     }
-    // Momentum continues after touchend. Older browsers need a quiet interval in place of scrollend.
+    // Momentum continues after touchend. Wheel input can fire scrollend between
+    // consecutive trackpad deltas, so wait for the whole gesture to go quiet.
     function waitForPan() {
         clearTimeout(settleTimer);
         settleTimer = setTimeout(snapAfterPan, 160);
     }
     root.addEventListener("scroll", function(event) {
         if( event.target !== root.pannedTrack || swipe ) return;
-        if( "onscrollend" in event.target ) clearTimeout(settleTimer);
+        if( !wheelPan && "onscrollend" in event.target ) clearTimeout(settleTimer);
         else waitForPan();
     }, true);
     root.addEventListener("scrollend", function(event) {
-        if( event.target === root.pannedTrack ) snapAfterPan();
+        if( !wheelPan && event.target === root.pannedTrack ) snapAfterPan();
     }, true);
     root.addEventListener("touchstart", function(event) {
+        wheelPan = false;
         clearTimeout(settleTimer);
         var track = event.target.closest(".bookshelf-track");
         if( event.touches.length !== 1 || root.pannedTrack !== track ) root.pannedTrack = null;
@@ -3574,6 +3622,13 @@ function displayRemoteMediaScreenshots() {
     launchModal(form);
 }
 
+function formatMediaTime(seconds) {
+    var hours = Math.floor(seconds / 3600);
+    var minutes = Math.floor(seconds % 3600 / 60);
+    var remaining = Math.floor(seconds % 60);
+    return (hours ? hours + ":" + String(minutes).padStart(2, "0") : minutes) + ":" + String(remaining).padStart(2, "0");
+}
+
 /**
 * Wrap Video Controls
 * @param {HTMLElement} video - The video element.
@@ -3773,15 +3828,13 @@ function wrapVideoControls(video, title, subtitle, next, previous) {
     volumeElement.classList.add("fas", "fa-volume-high");
 
     var lastVolume;
+    videoContainer.toggleVolume = function() {
+        if( video.volume ) lastVolume = video.volume;
+        video.volume = video.volume ? 0 : lastVolume || 1;
+    };
     volumeElement.onclick = function() {
-        if(noClick) return;
-        if( !video.volume ) {
-            video.volume = lastVolume || 1;
-        }
-        else {
-            video.volume = 0;
-        }
-    }
+        if( !noClick ) videoContainer.toggleVolume();
+    };
 
     volumeDiv.appendChild(volumeElement);
     var slider = document.createElement("input");
@@ -4015,22 +4068,8 @@ function wrapVideoControls(video, title, subtitle, next, previous) {
     bottomLayer.appendChild(menu);
 
     // functions
-    function formatTime(seconds) {
-        function padZeros(s) {
-            if( s.toString().length < 2 ) return "0" + s.toString();
-            return s.toString();
-        }
-        var hours = Math.floor(seconds/3600);
-        var minutes = Math.floor((seconds % 3600)/60);
-        var seconds = Math.floor((seconds % 60));
-        var returnVal = [];
-        if( hours ) returnVal.push(hours);
-        returnVal.push(hours ? padZeros(minutes) : minutes);
-        returnVal.push(padZeros(seconds));
-        return returnVal.join(":");
-    }
     function setTimer() {
-        timer.innerText = formatTime(video.currentTime) + " / " + formatTime(video.duration);
+        timer.innerText = formatMediaTime(video.currentTime) + " / " + formatMediaTime(video.duration);
     }
     //setTimer();
     function setTrain() {
@@ -4316,10 +4355,11 @@ function previousMedia() {
 /**
  * Play the next piece of media in a folder.
  * @param {number} offset - The offset of media to play.
+ * @param {HTMLVideoElement} [video] - The station remote can also target a minimized player.
  */
-function playNextMedia(offset) {
+function playNextMedia(offset, video) {
     if( !offset ) offset = 1;
-    var video = document.querySelector(".modal #remote-media-form video");
+    video = video || document.querySelector(".modal #remote-media-form video");
     if( video ) {
         var system = video.getAttribute("data-system");
         var game = decodeURIComponent(video.getAttribute("data-game"));
@@ -4341,11 +4381,53 @@ function playNextMedia(offset) {
             }
         }
         if( form.hasAttribute("data-is-server-launched") && newGame !== game ) {
-            launchGame( system, newGame, parents, null, false, game );
+            return launchGame( system, newGame, parents, null, false, game );
         } else {
             form.playTrack(newGame);
         }
     }
+}
+
+// Called by the server on its own menu page, including when Home has minimized the player.
+async function controlStationMedia(action) {
+    if( !isServer ) return {active: false};
+    function player() {
+        return document.querySelector('.modal #remote-media-form video[data-system="media"]') ||
+            document.querySelector('#remote-media-placeholder #remote-media-form[data-is-server-launched] video');
+    }
+    var video = player();
+    if( !video ) return {active: false};
+    switch( action ) {
+        case "playPause":
+            if( video.paused ) await video.play();
+            else video.pause();
+            break;
+        case "rewind":
+        case "forward":
+            if( Number.isFinite(video.duration) ) {
+                video.currentTime = Math.max(0, Math.min(video.duration, video.currentTime + (action === "forward" ? 10 : -10)));
+            }
+            break;
+        case "previous":
+        case "next":
+            if( await playNextMedia(action === "next" ? 1 : -1, video) === false ) throw new Error("Could not change tracks.");
+            video = player();
+            if( !video ) return {active: false};
+            break;
+        case "volumeDown":
+        case "volumeUp":
+            video.volume = Math.max(0, Math.min(100, Math.round(video.volume * 100) + (action === "volumeUp" ? 5 : -5))) / 100;
+            break;
+        case "mute":
+            video.closest(".video-container").toggleVolume();
+            break;
+    }
+    var form = video.closest("#remote-media-form");
+    return {
+        active: true, title: form.querySelector(".video-title").textContent, paused: video.paused,
+        volume: video.volume, currentTime: video.currentTime, duration: video.duration,
+        canSkip: Number(form.querySelector(".max-position").textContent) > 1
+    };
 }
 
 /**

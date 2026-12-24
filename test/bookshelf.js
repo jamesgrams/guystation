@@ -108,17 +108,59 @@ async function checkBookshelfHeader(page) {
     }
 }
 
+async function checkStreamCover(page) {
+    const result = await page.evaluate(async () => {
+        function render(siteUrl, game = "Stream", system = "browser") {
+            const row = document.createElement("div");
+            addBookshelfCover(row, {game, siteUrl}, system, []);
+            return row.querySelector(".bookshelf-fallback");
+        }
+        const url = "http://localhost/assets/stream.html";
+        const tile = render(url);
+        const icon = tile.querySelector(".bookshelf-stream");
+        icon.loading = "eager";
+        await icon.decode();
+        const others = [render(url, "Steam"), render(url, "Stream", "media"), render("http://localhost/"),
+            render("https://example.org/assets/stream.html"), render("http://localhost:9000/assets/stream.html"),
+            render("http://10.0.5.18/"), render("http://localhost/watch?url=/assets/stream.html")];
+        return {icon: icon.getAttribute("src"), color: tile.style.backgroundColor, title: tile.textContent,
+            relative: !!render("/assets/stream.html?input=1").querySelector(".bookshelf-stream"),
+            others: others.every(el => el.querySelector(".bookshelf-animal") && !el.querySelector(".bookshelf-stream"))};
+    });
+    assert.deepStrictEqual(result, {icon: "/assets/stream-controller.webp", color: "rgb(96, 182, 255)",
+        title: "Stream", relative: true, others: true});
+}
+
 async function checkAnimalCovers(page) {
     const files = fs.readdirSync(path.join(assets, "animals")).filter(name => name.endsWith(".webp"));
     assert.strictEqual(files.length, 50);
     assert.deepStrictEqual(await page.evaluate(() => bookshelfAnimals.map(name => name + ".webp").sort()), files.sort());
+    assert.deepStrictEqual(await page.evaluate(() => [
+        "Peppa Pig", "Mickey Mouse Clubhouse", "DuckTales", "Red Pandas", "Peregrine-Falcon",
+        "Mice and Wolves", "Wolves", "Bunnies", "Rabbit's Adventure", "Cats & Dogs",
+        "Catherine", "Lionheart", "Hotdog", "Education"
+    ].map(title => bookshelfAnimalInTitle(title) || null)), [
+        "pig", "mouse", "duck", "red-panda", "peregrine-falcon",
+        "mouse", "wolf", "bunny", "bunny", "cat", null, null, null, null
+    ]);
+    // The displayed title chooses the animal while the original path still sets the color.
+    assert.deepStrictEqual(await page.evaluate(() => [[], ["Cats"]].map(folders => {
+        const row = document.createElement("div");
+        addBookshelfCover(row, {game: "123", title: "Star Fox 64"}, "n64", folders);
+        const image = row.querySelector(".bookshelf-animal");
+        return [image.getAttribute("src"), image.parentElement.style.backgroundColor];
+    })), [["/assets/animals/fox.webp", "rgb(255, 186, 213)"], ["/assets/animals/fox.webp", "rgb(213, 188, 255)"]]);
     await page.evaluate(async files => {
         const canvas = document.createElement("canvas");
         canvas.width = canvas.height = 32;
         const context = canvas.getContext("2d", {willReadFrequently: true});
         for (const file of files) {
-            const image = new Image();
-            image.src = "/assets/animals/" + file;
+            const row = document.createElement("div");
+            const name = file.slice(0, -5).replace(/-/g, " ").toUpperCase();
+            addBookshelfCover(row, {game: "The " + name + " Adventure"}, "nes", ["Favorites"]);
+            const image = row.querySelector(".bookshelf-animal");
+            if (image.getAttribute("src") !== "/assets/animals/" + file) throw new Error("Wrong animal for " + name);
+            image.loading = "eager";
             await image.decode();
             context.clearRect(0, 0, 32, 32);
             context.drawImage(image, 0, 0, 32, 32);
@@ -135,7 +177,7 @@ async function checkAnimalCovers(page) {
     // collide, so check for variety across a group instead.
     const art = await page.evaluate(() => {
         const systems = ["nes", "snes", "gba", "media", "browser"];
-        const names = ["Bird", "Fox", "Cat", "Dog", "Owl"];
+        const names = ["Bird", "Cloud", "Rain", "Sky", "Sun"];
         for (const id of systems) systemsDict[id].games.Bird = {game: "Bird"};
         for (const name of names) {
             systemsDict.nes.games[name] = {game: name};
@@ -144,7 +186,7 @@ async function checkAnimalCovers(page) {
                 Inner: {game: "Inner", isFolder: true, games: {Bird: {game: "Bird"}}}
             }};
         }
-        const path = ["Games Cat", "Inner"];
+        const path = ["Games Cloud", "Inner"];
         getGamesInFolder(path, "nes").Bird.lastLaunched = Date.now();
         rememberLocalLaunch(systemsDict, "nes", "Bird", path);
         const tile = (system, name, parents = [], layer = ".bookshelf-fallback") => {
@@ -155,7 +197,7 @@ async function checkAnimalCovers(page) {
         };
         redraw();
         const original = tile("nes", "Bird", path);
-        const folder = tile("nes", "Games Cat", [], ".bookshelf-layer");
+        const folder = tile("nes", "Games Cloud", [], ".bookshelf-layer");
         const recent = ["recent", "local-recent"].map(id => tile(id, "Bird", path));
         currentSearch = "Bird";
         redraw(null, null, null, null, null, null, true);
@@ -415,7 +457,7 @@ async function checkSharedRemotes(page, roku, lg) {
     }
 }
 
-async function checkTvRemotes(page) {
+async function checkTvRemotes(page, station) {
     await page.setViewport({width: 390, height: 844, isMobile: true, hasTouch: true});
     await page.reload();
     await page.waitForSelector(".player-wrapper");
@@ -426,10 +468,54 @@ async function checkTvRemotes(page) {
         const result = await response;
         assert(result.ok());
         assert.deepStrictEqual(JSON.parse(result.request().postData()), {action, id});
+        return result.json();
     }
     await page.tap(".player-wrapper");
     await page.waitForFunction(() => document.querySelector("#functions").getBoundingClientRect().right <= innerWidth);
     await page.tap("#tv-remotes");
+    await page.waitForSelector(".modal-shown .tv-media-playback");
+    const selectedRemote = () => page.$eval(".tv-toolbar select", el => el.value);
+    assert.strictEqual(await selectedRemote(), "guystation");
+    assert.deepStrictEqual(await page.evaluate(() => tvRemotes.list()), []);
+    assert.strictEqual(await page.$('[aria-label="Edit Remote"]'), null);
+    assert(await page.$('[data-command="playPause"]:disabled'));
+    assert(await page.$eval(".modal", el => el.scrollWidth === el.clientWidth));
+    await page.tap('[aria-label="Add Remote"]');
+    await page.tap('.tv-editor button[type=button]');
+    assert.strictEqual(await selectedRemote(), "guystation");
+
+    // A separate station page plays a silent clip. Taps on the phone must control that page.
+    await station.evaluate(() => {
+        systemsDict.media.games = {
+            First: {game: "First", rom: "remote.webm"}, Second: {game: "Second", rom: "remote.webm"}
+        };
+        displayRemoteMedia("media", "First", [], true);
+    });
+    await station.waitForFunction(() => document.querySelector("#remote-media-form video").readyState >= 2);
+    await station.evaluate(() => document.querySelector("#remote-media-form video").pause());
+    await page.waitForSelector('.tv-media-info + .tv-row [data-command="playPause"]:enabled');
+    assert.strictEqual(await page.$eval(".tv-media-info strong", el => el.textContent), "First");
+    const media = action => press(action, "guystation");
+    assert.strictEqual((await media("playPause")).paused, false);
+    await station.waitForFunction(() => document.querySelector("#remote-media-form video").currentTime > 0);
+    const paused = await media("playPause");
+    assert(paused.paused);
+    assert(await station.$eval("#remote-media-form video", el => el.paused));
+    assert.strictEqual(await page.$("#remote-media-form"), null);
+    assert(Math.abs((await media("forward")).currentTime - paused.currentTime - 10) < 0.05);
+    assert(Math.abs((await media("rewind")).currentTime - paused.currentTime) < 0.05);
+    assert.strictEqual((await media("rewind")).currentTime, 0);
+    assert.strictEqual((await media("volumeDown")).volume, 0.95);
+    assert.strictEqual((await media("mute")).volume, 0);
+    assert.strictEqual((await media("mute")).volume, 0.95);
+    assert.strictEqual((await media("volumeUp")).volume, 1);
+    assert.strictEqual((await media("next")).title, "Second");
+    assert.strictEqual((await media("previous")).title, "First");
+    await station.evaluate(() => minimizeRemoteMedia());
+    assert.strictEqual((await media("mute")).volume, 0);
+    await page.evaluate(() => tvRemotes.refresh());
+    assert.strictEqual(await page.evaluate(() => localStorage.guystationLastRemote), "guystation");
+    await page.tap('[aria-label="Add Remote"]');
     await page.waitForSelector(".modal-shown #tv-ip");
     assert.strictEqual(await page.$eval("#tv-type", select => select.options[0].text), "Roku TV");
     await page.type("#tv-name", "Den");
@@ -451,6 +537,9 @@ async function checkTvRemotes(page) {
     await press("select", lg.id);
     await page.select(".tv-toolbar select", roku.id);
     assert(await page.$('[data-command="playPause"]'));
+    await page.select(".tv-toolbar select", "guystation");
+    assert(await page.$(".tv-media-playback"));
+    await page.select(".tv-toolbar select", roku.id);
     assert(await page.$eval(".modal", el => el.scrollWidth === el.clientWidth));
     await page.tap(".tv-close");
     await page.waitForFunction(() => !document.querySelector(".dying-modal"));
@@ -458,6 +547,7 @@ async function checkTvRemotes(page) {
     await page.waitForSelector(".modal-shown #open-settings");
     await page.tap("#open-settings");
     await page.waitForSelector("#update-settings-button");
+    assert.strictEqual(await page.$('#wake-tv-remote option[value=guystation], #power-off-tv-remote option[value=guystation]'), null);
     assert.strictEqual(await page.$eval("#wake-tv-remote", el => el.closest("label").querySelector("span").textContent.trim()),
         "Wake TV on Controller Press");
     assert.strictEqual(await page.$eval("#power-off-tv-remote", el => el.closest("label").querySelector("span").textContent.trim()),
@@ -498,6 +588,8 @@ async function run() {
     const io = require("socket.io")(server);
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "gs-tv-browser-"));
     const file = path.join(directory, "tv-remotes.json");
+    const clip = path.join(directory, "remote.webm");
+    let station;
     // Use the real shared list and notification path, substituting only the TVs.
     app.use("/tv-remote", createTvRemoteRouter(file, () => io.emit("tv-remotes-changed"), (remote, action) => {
         if (remote.type === "webos") {
@@ -505,7 +597,7 @@ async function run() {
             assert.strictEqual(remote.key, "fixture-pairing");
         }
         return {mac: "02:11:22:33:44:55"};
-    }));
+    }, action => station.evaluate(command => controlStationMedia(command), action)));
     const status = {status: "success", fullscreenPip: false};
     function getResponse(url) {
         if (url.startsWith("/data")) return Object.assign({systems, systemsDictHash: "fixture",
@@ -528,9 +620,13 @@ async function run() {
     app.use("/assets", express.static(assets));
     app.get("/systems/:system/icon.png", (req, res) => res.sendFile(path.join(assets, "logo.png")));
     app.get("/broken-cover.png", (req, res) => res.sendStatus(404));
-    app.post("/launch", (req, res) => {
+    app.get("/systems/media/games/:game/remote.webm", (req, res) => res.sendFile(clip));
+    app.post("/launch", async (req, res) => {
         const {system, game, parents} = req.body;
         launches.push({system, game, parents});
+        if (station && system === "media") {
+            await station.evaluate(game => displayRemoteMedia("media", game, [], true), game);
+        }
         res.json(status);
     });
     app.post("/recent", (req, res) => res.json(status));
@@ -593,6 +689,14 @@ async function run() {
                 previous = element[axis];
             }
         }, axis);
+        async function checkCoverSnap(selector) {
+            await page.waitForFunction(selector => {
+                const cover = document.querySelector(selector), track = cover.parentElement;
+                const ideal = cover.offsetLeft + cover.offsetWidth / 2 - track.clientWidth / 2;
+                const target = Math.max(0, Math.min(ideal, track.scrollWidth - track.clientWidth));
+                return cover.classList.contains("selected") && Math.abs(target - track.scrollLeft) <= 2;
+            }, {}, selector);
+        }
         async function checkFolder(selector, expanded, child) {
             await page.waitForFunction((selector, expanded, child) => {
                 const row = document.querySelector(selector);
@@ -853,19 +957,37 @@ async function run() {
         await checkFocusedShelf("snes");
         await page.keyboard.press("ArrowUp");
         await checkFocusedShelf("nes");
-        await page.setViewport({width: 390, height: 800});
         const nesTrack = scope("nes") + " .bookshelf-track";
+        await page.setViewport({width: 800, height: 800});
         await checkFocusedShelf("nes");
-        await wheel(await centerPoint(nesTrack), 140, 2);
+        await page.waitForFunction(selector => !document.querySelector(selector).shelfScroll, {}, nesTrack);
+        // A desktop trackpad flick crosses multiple games. Small diagonal deltas
+        // must not move the library or prematurely select an intermediate cover.
+        const trackPoint = await centerPoint(nesTrack);
+        const toFolder = await page.$eval(folder, el =>
+            el.offsetLeft + (el.offsetWidth - el.parentElement.clientWidth) / 2 - el.parentElement.scrollLeft);
+        const beforeOverscroll = await page.$eval("#systems", root => root.scrollTop);
+        for (const fraction of [0.32, 0.25, 0.18, 0.10, 0.05]) await wheel(trackPoint, toFolder * fraction, 3);
+        for (const [dx, dy] of [[2, 8], [1, 8], [1, 3]]) await wheel(trackPoint, dx, dy);
         await page.waitForFunction(selector => document.querySelector(selector).scrollLeft > 0, {}, nesTrack);
         assert.deepStrictEqual(await selected(), ["nes", "Atlas"]);
+        await checkCoverSnap(folder);
+        assert.deepStrictEqual(await selected(), ["nes", "Folder"]);
+        assert.strictEqual(await page.$eval(folder, el => el.getAttribute("aria-expanded")), "false");
+        await page.keyboard.press("ArrowRight");
+        assert.deepStrictEqual(await selected(), ["nes", "Folder Plus"]);
+        await wheel(trackPoint, 1200, 20);
+        await checkCoverSnap(card("nes", "Paper"));
+        await wheel(trackPoint, -1200, 20);
+        await checkCoverSnap(card("nes", "Atlas"));
         await checkFocusedShelf("nes");
-        await page.$eval(nesTrack, row => { row.scrollLeft = row.scrollWidth; });
-        const beforeOverscroll = await page.$eval("#systems", root => root.scrollTop);
-        await wheel(await centerPoint(nesTrack), 80, 20);
-        await settleScroll("#systems", "scrollTop");
         assert.strictEqual(await page.$eval("#systems", root => root.scrollTop), beforeOverscroll);
-        // Preserve a deliberately browsed row even when its selected game is offscreen.
+        assert.strictEqual(launches.length, checkedLaunches);
+        // A programmatic scroll does not change the highlighted game.
+        await page.setViewport({width: 390, height: 800});
+        await checkFocusedShelf("nes");
+        await page.waitForFunction(selector => !document.querySelector(selector).shelfScroll, {}, nesTrack);
+        await page.$eval(nesTrack, row => { row.scrollLeft = row.scrollWidth; });
         const browsedOffset = await page.$eval(nesTrack, track => track.scrollLeft);
         assert(await page.$eval(nesTrack, track => {
             const selected = track.querySelector(".game.selected");
@@ -1335,14 +1457,6 @@ async function run() {
         const swipeGames = await page.$$eval(nesTrack + " .bookshelf-game:not(.hidden)",
             rows => rows.map(row => decodeURIComponent(row.dataset.game)));
         const horizontalStart = await centerPoint(nesTrack);
-        async function checkCoverSnap(selector) {
-            await page.waitForFunction(selector => {
-                const cover = document.querySelector(selector), track = cover.parentElement;
-                const ideal = cover.offsetLeft + cover.offsetWidth / 2 - track.clientWidth / 2;
-                const target = Math.max(0, Math.min(ideal, track.scrollWidth - track.clientWidth));
-                return cover.classList.contains("selected") && Math.abs(target - track.scrollLeft) <= 2;
-            }, {}, selector);
-        }
         for (let i = swipeGames.indexOf((await selected())[1]); i > 0; i--) await page.keyboard.press("ArrowLeft");
         await checkCoverSnap(card("nes", encodeURIComponent(swipeGames[0])));
         // The row follows a held finger while the selection stays on the original cover.
@@ -1766,13 +1880,23 @@ async function run() {
         await checkTitleNavigation(page, launches);
         await checkPipSources(page, pipStarts);
         await checkNarrowTitle(page, swipe);
+        await checkStreamCover(page);
         await checkAnimalCovers(page);
-        await checkTvRemotes(page);
+        require("child_process").execFileSync("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i",
+            "color=s=32x32:r=2", "-t", "60", "-an", "-c:v", "libvpx", "-threads", "1", clip]);
+        station = await (await browser.createIncognitoBrowserContext()).newPage();
+        await station.evaluateOnNewDocument(() => Object.defineProperty(navigator, "getGamepads", {value: () => []}));
+        station.on("pageerror", error => errors.push(error.message));
+        await station.goto("http://guystation.invalid/?is_server=true");
+        await station.waitForSelector(".player-wrapper");
+        await page.bringToFront();
+        await checkTvRemotes(page, station);
         assert.deepStrictEqual(errors, []);
     } finally {
         if (browser) await browser.close();
         await new Promise(resolve => io.close(resolve));
         if (fs.existsSync(file)) fs.unlinkSync(file);
+        if (fs.existsSync(clip)) fs.unlinkSync(clip);
         fs.rmdirSync(directory);
     }
 }

@@ -12,6 +12,7 @@ const {rokuCommand, braviaCommand} = require("./http-remotes");
 const {webosCommand} = require("./webos-remote");
 
 const commands = new Map([["roku", rokuCommand], ["webos", webosCommand], ["bravia", braviaCommand]]);
+const mediaCommands = new Set(["status", "playPause", "previous", "next", "rewind", "forward", "volumeDown", "mute", "volumeUp"]);
 
 function localTV(ip) {
     if( typeof ip !== "string" || !net.isIPv4(ip) || ip.split(".").map(Number).join(".") !== ip ) return false;
@@ -141,7 +142,7 @@ function sendCommand(remote, action) {
     return commands.get(remote.type)(remote, action, wakeTV);
 }
 
-function createTvRemoteRouter(file, onChange = () => {}, send = sendCommand) {
+function createTvRemoteRouter(file, onChange = () => {}, send = sendCommand, sendMedia) {
     const router = express.Router();
     let saved;
 
@@ -182,6 +183,12 @@ function createTvRemoteRouter(file, onChange = () => {}, send = sendCommand) {
     async function handle(body, cancelled) {
         const {id, action} = body;
         if( typeof action !== "string" || action === "pair" ) invalid("Invalid TV remote command.");
+        // The station player is always available, independent of the saved TVs.
+        if( id === "guystation" ) {
+            if( !mediaCommands.has(action) ) invalid("Invalid media command.");
+            if( !sendMedia ) invalid("The GuyStation player is unavailable.", 503);
+            return sendMedia(action);
+        }
         load();
         if( action === "list" ) return {remotes: list()};
         const importing = action === "import";
