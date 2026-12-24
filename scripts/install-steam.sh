@@ -1,6 +1,10 @@
 #!/bin/bash
-# Install Steam for the desktop user who runs GuyStation setup.
+# Install Steam and configure the desktop user's Steam controller preferences.
 set -eu
+
+native_steam_installed() {
+    [[ -x /usr/bin/steam || -x /usr/games/steam ]]
+}
 
 snapd_ready() {
     local version
@@ -97,16 +101,18 @@ main() {
         echo 'Run the Steam installer as your desktop user.' >&2
         return 1
     fi
-    if [[ -x /usr/bin/steam || -x /usr/games/steam ]]; then
+    if native_steam_installed; then
         echo 'Using the existing native Steam installation.'
-        return
-    fi
-    if [[ $(dpkg --print-architecture) != amd64 ]]; then
+    elif [[ $(dpkg --print-architecture) != amd64 ]]; then
         echo "Skipping Steam. Canonical's Steam Snap requires amd64."
         return
+    else
+        install_snap
+        prepare_legacy_snap "$HOME/snap/steam/common/.local/share/Steam" /snap/steam/current
     fi
-    install_snap
-    prepare_legacy_snap "$HOME/snap/steam/common/.local/share/Steam" /snap/steam/current
+    /usr/bin/python3 "$(dirname -- "${BASH_SOURCE[0]}")/steam-controller-settings.py" --setup
 }
 
-if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main; fi
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main
+fi

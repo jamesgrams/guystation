@@ -148,6 +148,13 @@ async function inspectLibrary(uid) {
 
 const linux = {
     readAccount, dispatch, inspectGame, inspectLibrary, isGameReaper,
+    async prepareControllerSettings(account) {
+        const args = ["/usr/bin/python3", path.resolve(__dirname, "../../scripts/steam-controller-settings.py")];
+        const result = process.getuid() === 0
+            ? await exec("/usr/bin/sudo", ["-n", "-H", "-u", account.name, "--", ...args], commandOptions)
+            : await exec(args[0], args.slice(1), commandOptions);
+        if( result.stderr ) console.warn(result.stderr.trim());
+    },
     activate: id => exec("wmctrl", ["-ia", id], commandOptions),
     close: id => exec("wmctrl", ["-ic", id], commandOptions),
     minimize: id => exec("xdotool", ["windowminimize", id], commandOptions),
@@ -168,6 +175,9 @@ function launchSteamLibrary({username, launcher}, platform = linux) {
 async function openSteamSession(appId, username, launcher, platform) {
     if( !["native", "snap"].includes(launcher) ) throw new Error("Unknown Steam launcher");
     const account = await platform.readAccount(username);
+    if( platform.prepareControllerSettings ) {
+        await platform.prepareControllerSettings(account).catch(err => console.warn("Steam controller preferences:", err.message));
+    }
     const library = appId === null;
     const inspect = library ? () => platform.inspectLibrary(account.uid) : () => platform.inspectGame(appId, account.uid);
     async function openWindow() {

@@ -25,7 +25,8 @@ client.isTouch = () => false;
 client.disableMenuControls = true;
 client.socket = { id: "viewer", connected: true };
 const events = [];
-client.sendRTCMessage = ({body}) => events.push([body.controllerNum, body.event.code, Number(body.event.value)]);
+client.sendRTCMessage = ({path, body}) => events.push(path === "/screencast/gamepad" ?
+    [body.controllerNum, body.event.code, Number(body.event.value)] : [path, body.buttons, body.down]);
 const requests = [];
 client.makeRequest = (method, route, params, ok, fail) => {
     assert.strictEqual(route, "/screencast/connect");
@@ -104,3 +105,57 @@ for( const count of [0, 1] ) {
 }
 oldRequest.ok('{"numControllers":4}');
 assert.strictEqual(client.currentConnectedVirtualControllers, 1);
+
+// Default W3C mappings for Switch control, including a layout change during a held D-pad press.
+const standard = {mapping: "standard", buttons: Array.from({length: 17}, () => ({pressed: false})), axes: []};
+pads.splice(0, pads.length, standard);
+client.screencastPadSlots = [];
+client.gamepadButtonsDown = {};
+client.gamepadAxisLastValues = {};
+standard.buttons[12].pressed = true;
+client.manageGamepadInput();
+assert.deepStrictEqual(events.splice(0), [[0, 0x13e, 1]]);
+client.setSwitch2ScreencastActive(true);
+client.manageGamepadInput();
+assert.deepStrictEqual(events.splice(0), [[0, 0x13e, 0], [0, 0x220, 1]]);
+// Standard south/east/west/north are B/A/Y/X on the Nintendo layout.
+for( const [i, code] of [0x131, 0x130, 0x134, 0x133].entries() ) {
+    standard.buttons[i].pressed = true;
+    client.manageGamepadInput();
+    standard.buttons[i].pressed = false;
+    client.manageGamepadInput();
+    assert.deepStrictEqual(events.splice(0), [[0, code, 1], [0, code, 0]]);
+}
+standard.buttons[16].pressed = true;
+client.manageGamepadInput();
+assert.deepStrictEqual(events.splice(0), [[0, 0x13c, 1]]); // Home goes to the console without an Escape.
+pads[0] = null;
+client.manageGamepadInput();
+assert.deepStrictEqual(events.splice(0), [[0, 0x220, 0], [0, 0x13c, 0]]);
+client.screencastControllerMaps[0] = {0: "12", 12: "0"};
+pads[0] = standard;
+standard.buttons[16].pressed = false;
+client.manageGamepadInput();
+assert.deepStrictEqual(events.splice(0), [[0, 0x130, 1]]);
+
+// Linux hid-wiimote exposes north at 2 and west at 3. Keep raw D-pad/Home order.
+pads[0] = null;
+client.manageGamepadInput();
+assert.deepStrictEqual(events.splice(0), [[0, 0x130, 0]]);
+const wiiU = {
+    mapping: "", id: "Nintendo Wii Remote Pro Controller (Vendor: 057e Product: 0330)",
+    buttons: Array.from({length: 17}, () => ({pressed: false})), axes: []
+};
+pads[2] = wiiU;
+delete client.screencastControllerMaps[0];
+wiiU.buttons[0].pressed = wiiU.buttons[13].pressed = true;
+client.manageGamepadInput();
+assert.deepStrictEqual(events.splice(0), [[0, 0x131, 1], [0, 0x220, 1]]);
+client.setSwitch2ScreencastActive(false);
+client.manageGamepadInput();
+assert.deepStrictEqual(events.splice(0), [[0, 0x131, 0], [0, 0x220, 0], [0, 0x130, 1], [0, 0x220, 1]]);
+// Explicit maps continue to win when switching back to console control.
+client.screencastControllerMaps[0] = {0: "0"};
+client.setSwitch2ScreencastActive(true);
+client.manageGamepadInput();
+assert.deepStrictEqual(events.splice(0), [[0, 0x130, 0], [0, 0x220, 0], [0, 0x130, 1], [0, 0x220, 1]]);

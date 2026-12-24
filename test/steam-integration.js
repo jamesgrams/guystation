@@ -201,6 +201,21 @@ async function run() {
         assert.deepStrictEqual(await fs.readJson(history), beforeEdit);
         state.steamLibrary.getClient = async () => null;
         await request("post", "/launch", library, 422);
+
+        // A Samba station launches only its own Steam games, even when its storage host has Steam.
+        Object.assign(state, {sambaOn: true, sambaUrl: "storage", HTTP: "http://", PORT: 8080,
+            sambaCatalogHash: null, sambaSystemMetadata: null, axios: {get: async () => ({data: {
+                systemsDictHash: "storage", systems: {steam: {games: {"30": {game: "30", title: "Storage only"}}}}
+            }})}});
+        state.steamLibrary.scan = async () => games;
+        const beforeLaunch = dispatched.length;
+        await request("post", "/launch", {...first, game: "30"}, 422);
+        assert.strictEqual(dispatched.length, beforeLaunch);
+        const sambaLaunch = await request("post", "/launch", first);
+        assert.deepStrictEqual(Object.keys(sambaLaunch.systems.steam.games), ["10", "20"]);
+        assert(sambaLaunch.systems.steam.games["10"].playing);
+        assert.strictEqual(dispatched[beforeLaunch], "10");
+        await request("post", "/quit", {});
     } finally {
         clearInterval(state.currentPlaytimeInterval);
         if (server) await new Promise(resolve => server.close(resolve));

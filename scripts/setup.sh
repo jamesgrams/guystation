@@ -84,7 +84,7 @@ DEP_BLASTEM="libglew-dev"
 DEP_64="$DEP_GENERAL $DEP_FCEUX $DEP_DESMUME $DEP_VBAM $DEP_MUPEN $DEP_DOLPHIN $DEP_CITRA $DEP_PPSSPP $DEP_SNES9X $DEP_BLASTEM"
 sudo apt-get -y install $DEP_64
 
-# Install the PlayStation frontend and Steam for both setup types.
+# Both setup types install the PlayStation frontend and configure Steam for the desktop user.
 sh "$HOME/guystation/scripts/install-ps1.sh" || exit 1
 bash "$HOME/guystation/scripts/install-steam.sh" || exit 1
 

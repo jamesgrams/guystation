@@ -7,7 +7,7 @@ const fsExtra = require("fs-extra");
 const { readMetadataFile, selectSaveLink, updateMetadataFile } = require("../src/lib/game-files");
 
 const source = fs.readFileSync(path.join(__dirname, "../src/index.js"), "utf8");
-const games = { Example: { rom: "replacement.sfc" } };
+const games = { Example: { rom: "replacement.sfc", playing: true } };
 const localSystems = {
     snes: { config: { files: ["/home/james/.config/snes9x/snes9x.conf"] } },
     ps2: { command: "/home/james/emulator previews/PCSX2" }
@@ -34,6 +34,7 @@ async function run() {
     assert.strictEqual(server.systemsDict.snes.config.files[0], "/srv/player home/.config/snes9x/snes9x.conf");
     assert.strictEqual(server.systemsDict.ps2.command, "/srv/player home/emulator previews/PCSX2");
     assert.strictEqual(server.systemsDict.snes.games.Example.rom, "replacement.sfc");
+    assert(!server.systemsDict.snes.games.Example.playing); // the storage station's active game
     assert.deepStrictEqual(Object.keys(server.systemsDict), ["snes", "ps2"]);
     assert.strictEqual(server.sambaCatalogHash, "server-revision");
 
@@ -55,7 +56,34 @@ async function run() {
     assert.strictEqual(installed.lastLaunched, 789);
     assert.strictEqual(installed.cover.url, "/steam/art/101");
     assert(!JSON.stringify(installed).includes("/private/"));
+    // Steam installs and removals still reach viewers while the larger share scan is paused.
+    const withStorageSteam = server.axios.get;
+    let storageRequests = 0;
+    server.axios.get = async () => { storageRequests++; throw new Error("Storage unavailable"); };
+    server.clientSocketIds = ["viewer"];
+    server.steamLibrary.scan = async () => [{appId: "102", name: "New installation"}];
+    const previousHash = server.systemsDictHash;
+    await server.getData(false, false, true);
+    assert.deepStrictEqual(Object.keys(server.systemsDict.steam.games), ["102"]);
+    assert.notStrictEqual(server.systemsDictHash, previousHash);
     server.steamLibrary.scan = async () => null;
+    await server.getData(false, false, true);
+    assert(!server.systemsDict.steam);
+    assert.strictEqual(storageRequests, 0);
+    assert(server.systemsDict.snes.games.Example);
+
+    server.SYSTEMS_DIR_FULL = "/unavailable/share";
+    server.fsExtra.readdir = async () => { throw new Error("Mount unavailable"); };
+    server.clientSocketIds = [];
+    server.steamLibrary.scan = async () => [{appId: "103", name: "Local offline game"}];
+    await server.getData();
+    assert.strictEqual(storageRequests, 1);
+    assert.deepStrictEqual(Object.keys(server.systemsDict.steam.games), ["103"]);
+    assert(server.systemsDict.snes.games.Example);
+
+    server.steamLibrary.scan = async () => null;
+    server.axios.get = withStorageSteam;
+    await server.getData();
 
     // The storage station can rename or remove the current game between refreshes.
     server.fsExtra.readFile = () => { throw new Error("Unchanged metadata was read again"); };
@@ -96,6 +124,58 @@ async function run() {
     assert.strictEqual(saves.currentSave, "Player save");
     server.fsExtra.readdir = () => { throw new Error("There is no saves directory"); };
     assert.deepStrictEqual(Object.keys((await server.generateSaves("snes", "Example", [])).savesDict), []);
+}
+
+function checkMenuAfterStorageEdit() {
+    const code = fs.readFileSync(path.join(__dirname, "../assets/index.js"), "utf8");
+    const calls = [];
+    class XMLHttpRequest {
+        open(method, url) { calls.push(this); this.method = method; this.url = url; }
+        setRequestHeader() {}
+        send(body) { this.body = body && JSON.parse(body); }
+        finish(status, data) {
+            this.status = status;
+            this.responseText = JSON.stringify(data);
+            this.readyState = 4;
+            this.onreadystatechange();
+        }
+    }
+    const noop = () => {};
+    const player = {steam: {games: {"101": {game: "101", title: "Installed here", lastLaunched: 1}}}};
+    const storage = {steam: {games: {"100": {game: "100", title: "Storage only", lastLaunched: 2}}}};
+    const menu = vm.createContext({XMLHttpRequest, socket: null, sambaUrl: "storage", window: {location: new URL("http://player")},
+        systemsDict: player, systemsDictHash: "player-initial", fullscreenPip: true, redraw: noop, alertSuccess: noop,
+        endRequest: noop, closeModal: noop, RECENT_LIMIT: 20});
+    for( const name of ["makeRequest", "changeSave", "standardSuccess", "getRecentGames", "resolveLocalRecentPath"] ) {
+        vm.runInContext(code.match(new RegExp("^function " + name + "\\([^]*?^\\}", "m"))[0], menu);
+    }
+    function editSave() {
+        menu.changeSave("snes", "Example", "New save", []);
+        const edit = calls.shift();
+        assert.strictEqual(edit.url, "http://storage:8080/save");
+        assert.strictEqual(edit.body.omitSystems, true);
+        // Older storage hosts can still include their whole library.
+        edit.finish(200, {status: "success", systems: storage, systemsDictHash: "storage", fullscreenPip: false});
+        const refresh = calls.shift();
+        assert.strictEqual(refresh.method, "GET");
+        assert.strictEqual(new URL(refresh.url).host, "player:8080");
+        assert.strictEqual(new URL(refresh.url).pathname, "/data");
+        return refresh;
+    }
+    editSave().finish(200, {status: "success", systems: {...player, snes: {games: {Example: {game: "Example"}}}},
+        systemsDictHash: "player-edited", systemsDictHashNoPlaytimeInfo: "player-shape", fullscreenPip: true});
+    assert.deepStrictEqual(Object.keys(menu.systemsDict.steam.games), ["101"]);
+    assert(menu.systemsDict.snes.games.Example);
+    assert.strictEqual(menu.getRecentGames(menu.systemsDict)[0].game.game, "101");
+    assert(!menu.resolveLocalRecentPath(menu.systemsDict, ["steam", "100"]));
+    assert.strictEqual(menu.systemsDictHash, "player-edited");
+    assert.strictEqual(menu.systemsDictHashNoPlaytimeInfo, "player-shape");
+    const before = menu.systemsDict;
+    editSave().finish(503, {status: "failure"});
+    assert.strictEqual(menu.systemsDict, before);
+    assert.strictEqual(menu.systemsDictHash, "player-edited");
+    assert.strictEqual(menu.fullscreenPip, true);
+    assert.deepStrictEqual(calls, []);
 }
 
 async function checkSaveLinks() {
@@ -264,4 +344,5 @@ async function checkLocalCatalog() {
     }
 }
 
+checkMenuAfterStorageEdit();
 Promise.all([run(), checkSaveLinks(), checkLocalCatalog()]).catch(err => { console.error(err); process.exitCode = 1; });

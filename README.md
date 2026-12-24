@@ -31,7 +31,7 @@ GuyStation is designed to run on Ubuntu (working on version 18.04) and to basica
 7. Connect and setup any controllers or other devices that you want to use to control the emulators. 
 8. Add games and have fun! You should be able to access the GuyStation frontend on any device within the same network by going to the IP that GuyStation displays in your browser.
 
-Both setup methods install Steam. To play Steam games, [sign in once on the GuyStation](#steam).
+Quick and Full Build both install Steam and configure its controller settings. Follow the [Steam sign-in steps](#steam) on each station that will play Steam games.
 
 With the server menu focused, press **F11** to enter or leave fullscreen. In the dedicated menu window, open **More → Power** and choose **Enter fullscreen** or **Exit fullscreen**.
 
@@ -73,6 +73,9 @@ With the server menu focused, press **F11** to enter or leave fullscreen. In the
         }
         ```
     * The file `helper/browser-scripts/stream.json` can be added as a browser game. Opening it in GuyStation will take you to a page that will stream connected user media. You can use this if you have a capture device on your GuyStation machine. You will be able to play HDMI/AV content such as another video game system through GuyStation and thus stream that to another device if you like.
+        * **Switch 2 controller forwarding** advertises one Pro Controller per connected gamepad, up to one per configured outgoing Bluetooth Classic adapter. Your Wii U pads can share the normal GuyStation Bluetooth adapter. For the first pairing, open **Stream** on the server and **Controllers → Change Grip/Order** on the Switch 2. Each player presses **L + R** on their own pad, including pads forwarded by a screencast client. On later visits, use **L + R** in Stream with the console awake. If it does not reconnect, open **Change Grip/Order** again. Tap **Home** once for the Switch HOME menu, hold it for quick settings, or double-tap within half a second to return everyone to GuyStation. Closing Stream releases the outgoing adapters.
+        * Setup requires x86-64 Ubuntu with KVM. The tested spare adapter is a CSR `0a12:0001`. Identify the spare and normal USB ports with `ls -l /sys/class/bluetooth` before and after plugging in the spare. Install `bluez python3-dbus build-essential pkg-config libdbus-1-dev libgirepository1.0-dev libcairo2-dev kmod cpio ubuntu-keyring` and Python 3.11 with development headers and venv support, or use [uv](https://docs.astral.sh/uv/getting-started/installation/) available to `sudo` to supply Python. From the GuyStation directory run `sudo sh scripts/setup-switch2.sh SWITCH_USB_PORT NORMAL_USB_PORT` (for example `1-1.2 3-4`). To upgrade an older controller setup, rerun the same command and pair once to save the console. Keep the adapters in their configured ports.
+        * For multiplayer, append the USB ports of any additional outgoing adapters after the normal port, e.g. `sudo sh scripts/setup-switch2.sh FIRST_SWITCH_PORT NORMAL_PORT SECOND_SWITCH_PORT`. Each outgoing adapter needs its own Bluetooth address.
     * The file `helper/browser-scripts/stream-remote.json` can be used as a browser game to pull up a stream on another guystation. Just be sure to set the url to the right IP address. Make sure the regular stream is called `Stream` if you use this script.
     * GuyStation has additional functionality that allows you to use a gamepad to navigate the browser (click, move mouse, scroll, back, forward, show/hide on-screen keyboard). Simply use EZ controller configuration for browser to set up the controls.
     * If you paste a URL into the Search bar, GuyStation will open that URL.
@@ -247,15 +250,25 @@ This version of BlastEm changes the default screenshot key to S. Additionally, i
 
 ### Steam
 
-On an existing GuyStation, run `bash scripts/install-steam.sh` from the GuyStation folder to add Steam. Quick and Full Build run this step for you. GuyStation supports the native Linux client and Canonical’s Steam Snap. [Steam for Linux requirements](https://github.com/ValveSoftware/steam-for-linux#hardware-and-software-requirements)
+Quick and Full Build run the Steam installer as your desktop user. It uses your existing native Steam client or installs Canonical’s Steam Snap on amd64. On an existing GuyStation, exit Steam and run `bash scripts/install-steam.sh` from the GuyStation folder to apply the same setup. [Steam for Linux requirements](https://github.com/ValveSoftware/steam-for-linux#hardware-and-software-requirements)
 
 1. On the GuyStation that will run the games, open **Steam** from Ubuntu’s applications menu as your usual desktop user. For the Snap, you can also run `snap run steam` in a desktop terminal. Let Steam finish its first update.
 2. Sign in to your Steam account and complete Steam Guard if prompted. Select **Remember me** if you want Steam to stay signed in after a reboot.
-3. In Steam’s **Library**, choose a game and click **Install**. When the download finishes, return to GuyStation. The game appears on its Steam shelf automatically.
+3. In Steam’s **Library**, choose a game and click **Install**. When the download finishes, choose **Steam → Exit** once. Open the game or the Steam Library from GuyStation.
+
+Setup sets these three preferences to `0` for each signed-in Steam account on the station.
+
+| Steam preference | What changes |
+| --- | --- |
+| `Controller_CheckGuideButton` | Turns off Steam’s shortcut that brings Steam to the front when you press Home/Guide. |
+| `ControllerConnectNotificationToast` | Hides Steam’s pop-up when a controller connects or disconnects. |
+| `ControllerConnectNotificationSound` | Mutes the Steam sound for those controller notifications. |
+
+Setup applies the preferences while Steam is closed. If Steam is running during setup, or you sign in to a new account later, GuyStation applies them the next time it starts Steam after you exit the client.
 
 On older Ubuntu 18.04 stations, Steam’s first update may report “Couldn't set up the Steam Runtime.” Close the error, run `bash scripts/install-steam.sh` again from the GuyStation folder, then reopen Steam.
 
-The read-only shelf includes games and demos installed in any Steam library on that station. Select a cover to play, or click the selected Steam system icon to open the desktop Library. Manage installations in Steam. Steam and the game handle controllers and saves. **Home** returns to GuyStation and stops counting playtime. The game may keep running until you choose **Quit**.
+The read-only shelf includes installed Steam games and demos. In Samba mode, each station still lists its own Steam library. Select a cover to play, or click the selected Steam system icon to open the desktop Library. Manage installations in Steam. Steam and the game handle controllers and saves. **Home** returns to GuyStation and stops counting playtime. The game may keep running until you choose **Quit**.
 
 ## Backwards Compatibility
 Some emulators have Backwards compability. From what I understand, VisualBoyAdvance-M supports Game Boy Color and Game Boy Games (like the Game Boy Advance). Use the PlayStation 1 menu for PCSX-Reloaded and the PlayStation 2 menu for PCSX2. Dolphin could be thought of as a Wii emulator with backwards compability for the GameCube (like the Wii), however they are two seperate menu options since the Wii requires some extra commands due to the structure it uses for save games. Citra does not support DS games.

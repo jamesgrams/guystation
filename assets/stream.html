@@ -14,90 +14,160 @@
             body.mouse-hidden {
                 cursor: none;
             }
+            #capture-feedback {
+                position: fixed;
+                top: 50%;
+                right: 50%;
+                transform: translate(50%, -50%);
+                max-width: min(24rem, 85vw);
+                padding: 0.65rem 0.85rem;
+                border-radius: 0.6rem;
+                color: white;
+                background: rgba(18, 18, 20, 0.9);
+                font: 16px/1.4 sans-serif;
+                text-align: center;
+            }
+            #capture-feedback button {
+                margin-top: 0.5em;
+                padding: 0.35em 0.75em;
+                border: 1px solid currentColor;
+                border-radius: 0.35em;
+                background: transparent;
+                color: white;
+                font: inherit;
+            }
         </style>
     </head>
     <body>
         <video autoplay="true"></video>
+        <section id="capture-feedback" hidden>
+            <div id="capture-status" role="status"></div>
+            <button id="capture-retry" type="button">Retry</button>
+        </section>
     </body>
     <script>
-        // Start streaming
-	    navigator.mediaDevices.getUserMedia({"audio": {echoCancellation: false,noiseSuppression: false,autoGainControl: false},"video": { width: {ideal: 1920}, height: {ideal:1080} }}).then( function(stream) {
-            var video = document.querySelector("video");
-            document.querySelector("video").srcObject = stream;
-
-            // Make sure the microphone is set up right so we get sound while streaming (streaming would have chrome think we want to use the monitor as we are already as the input to this page)
-            makeRequest( "GET", "/stream/microphone", {} );
-
-            // mouse hide
+        let streamCaptureReady = Promise.resolve();
+        function startStreamCapture() {
+            const video = document.querySelector("video");
+            const feedback = document.getElementById("capture-feedback");
+            const status = document.getElementById("capture-status");
+            const retry = document.getElementById("capture-retry");
+            const devices = navigator.mediaDevices;
+            let current, previousVideo, previousAudio, opening = false, closed = false;
+            let finishStartup = () => {}, autoRetry = false, permissionDenied = false, scan = 0;
+            let checkAfterOpen = false;
             var mouseHideTimeout;
             function resetMouseHide() {
                 clearTimeout(mouseHideTimeout);
                 document.body.classList.remove("mouse-hidden");
-                mouseHideTimeout = setTimeout( function() {
+                if( feedback.hidden ) mouseHideTimeout = setTimeout( function() {
                     document.body.classList.add("mouse-hidden");
                 }, 2000 );
             }
-            resetMouseHide();
             document.body.onmousemove = resetMouseHide;
             document.body.onmousedown = resetMouseHide;
-        });
 
-        /**
-         * Make a request.
-         * @param {string} type - "GET" or "POST".
-         * @param {string} url - The url to make the request to.
-         * @param {object} parameters - An object with keys being parameter keys and values being parameter values to send with the request.
-         * @param {function} callback - Callback function to run upon request completion.
-         * @param {boolean} useFormData - True if we should use form data instead of json.
-         */
-        function makeRequest(type, url, parameters, callback, errorCallback, useFormData) {
-            var parameterKeys = Object.keys(parameters);
-
-            var hostname = window.location.hostname;
-            url = "http://" + hostname + ":8080" + url;
-            if( type == "GET" && parameterKeys.length ) {
-                var parameterArray = [];
-                for( var i=0; i<parameterKeys.length; i++ ) {
-                    parameterArray.push( parameterKeys[i] + "=" + parameters[parameterKeys[i]] );
-                }
-                url = url + "?" + parameterArray.join("&");
+            function notice(message) {
+                status.textContent = message;
+                feedback.hidden = !message;
+                resetMouseHide();
             }
-        
-            var xhttp = new XMLHttpRequest();
-            xhttp.open(type, url, true);
-
-            if( type != "GET" && parameterKeys.length ) {
-                if( !useFormData ) {
-                    xhttp.setRequestHeader("Content-type", "application/json");
-                }
-            } 
-
-            xhttp.onreadystatechange = function() {
-                if( this.readyState == 4 ) {
-                    if( this.status == 200 ) {
-                        if( callback ) { callback(this.responseText); }
-                    }
-                    else {
-                        if( errorCallback ) { errorCallback(this.responseText); }
-                    }
-                }
-            }    
-            if( type != "GET" && Object.keys(parameters).length ) {
-                var sendParameters;
-                if( useFormData ) {
-                    sendParameters = new FormData();
-                    for ( var key in parameters ) {
-                        sendParameters.append(key, parameters[key]);
-                    }
-                }
-                else {
-                    sendParameters = JSON.stringify(parameters);
-                }
-                xhttp.send( sendParameters );
+            function release() {
+                if( current ) current.getTracks().forEach(track => track.stop());
+                current = null;
+                video.srcObject = null;
+                finishStartup();
             }
-            else {
-                xhttp.send();
+            function remember(track) {
+                return {id: track.getSettings().deviceId, label: track.label, kind: track.kind + "input"};
             }
+            function matching(list, saved) {
+                if( !saved ) return;
+                const inputs = list.filter(d => d.kind === saved.kind);
+                const byId = inputs.find(d => saved.id && d.deviceId === saved.id);
+                const byLabel = inputs.filter(d => saved.label && d.label === saved.label);
+                return byId || (byLabel.length === 1 ? byLabel[0] : null);
+            }
+            function disconnected(stream) {
+                if( current !== stream ) return;
+                release();
+                notice("Capture device disconnected.");
+            }
+            async function open(list) {
+                if( current || opening || closed ) return;
+                scan++;
+                opening = true;
+                retry.disabled = true;
+                streamCaptureReady = new Promise(resolve => { finishStartup = resolve; });
+                try {
+                    const audio = {echoCancellation: false, noiseSuppression: false, autoGainControl: false};
+                    const capture = {width: {ideal: 1920}, height: {ideal: 1080}};
+                    if( previousVideo || previousAudio ) {
+                        list = list || await devices.enumerateDevices();
+                        const camera = matching(list, previousVideo), mic = matching(list, previousAudio);
+                        if( camera ) capture.deviceId = {exact: camera.deviceId};
+                        if( mic ) audio.deviceId = {exact: mic.deviceId};
+                    }
+                    const stream = await devices.getUserMedia({audio, video: capture});
+                    if( closed ) { stream.getTracks().forEach(track => track.stop()); return; }
+                    current = stream;
+                    previousVideo = remember(stream.getVideoTracks()[0]);
+                    previousAudio = remember(stream.getAudioTracks()[0]);
+                    for( const track of stream.getTracks() ) {
+                        track.addEventListener("ended", () => { disconnected(stream); checkDevices(); }, {once: true});
+                    }
+                    video.srcObject = stream;
+                    // Restore the capture input after Chrome opens its audio track.
+                    fetch("http://" + location.hostname + ":8080/stream/microphone").catch(() => {});
+                } catch(err) {
+                    release();
+                    permissionDenied = err.name === "NotAllowedError" || err.name === "SecurityError";
+                    notice(permissionDenied ? "Camera or microphone access was denied." :
+                        previousVideo ? "Capture device disconnected." : "Capture device unavailable.");
+                } finally {
+                    opening = false;
+                    retry.disabled = false;
+                    if( checkAfterOpen ) { checkAfterOpen = false; checkDevices(); }
+                }
+            }
+            async function checkDevices() {
+                if( !previousVideo || closed || permissionDenied ) return;
+                const check = ++scan;
+                let list;
+                try { list = await devices.enumerateDevices(); } catch(err) { return; }
+                if( check !== scan || closed || permissionDenied ) return;
+                if( opening ) checkAfterOpen = true;
+                const missing = [previousVideo, previousAudio].some(saved =>
+                    saved.id && !list.some(d => d.kind === saved.kind && d.deviceId === saved.id));
+                if( current && missing ) disconnected(current);
+                if( current ) return;
+                if( !matching(list, previousVideo) || !matching(list, previousAudio) ) { autoRetry = true; return; }
+                if( autoRetry && !opening ) { autoRetry = false; open(list); }
+            }
+            video.addEventListener("loadeddata", () => {
+                if( !current ) return;
+                finishStartup();
+                autoRetry = true;
+                notice("");
+            });
+            video.addEventListener("error", () => {
+                if( current ) { release(); notice("Capture video unavailable."); }
+            });
+            retry.addEventListener("click", () => { permissionDenied = false; open(); });
+            window.addEventListener("pagehide", () => { closed = true; release(); });
+            window.addEventListener("pageshow", event => {
+                if( event.persisted ) { closed = false; checkDevices(); }
+            });
+            if( !devices || !devices.getUserMedia ) {
+                notice("Capture is unavailable in this browser.");
+                retry.disabled = true;
+                return;
+            }
+            devices.addEventListener("devicechange", checkDevices);
+            open();
         }
+        startStreamCapture();
+
     </script>
+    <script src="switch2-stream.js"></script>
 </html>

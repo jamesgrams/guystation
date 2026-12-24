@@ -12,6 +12,7 @@ const fsExtra = require('fs-extra');
 const { findLaunchRom, selectSaveLink, readMetadataFile, updateMetadataFile } = require("./lib/game-files");
 const {createMediaPreviews} = require("./lib/media-previews");
 const {createPipVideo} = require("./lib/pip-video");
+const {createSwitch2Stream} = require("./lib/switch2-stream");
 const {createSteamLibrary} = require("./lib/steam-library");
 const {launchSteamSession, launchSteamLibrary} = require("./lib/steam-session");
 const {eligibleMediaVideo} = require("./lib/media-video");
@@ -525,6 +526,8 @@ let ppssppControllersMap;
 
 const app = express();
 const staticApp = express();
+const switch2Stream = createSwitch2Stream(active => io.emit("switch2-controller-active", active), undefined, goHome);
+for( const router of [app, staticApp] ) router.use("/stream/switch2", switch2Stream.router);
 
 // Middleware to allow cors from any origin
 app.use(function(req, res, next) {
@@ -1443,11 +1446,12 @@ async function startGuystation() {
 async function stopGuystation() {
     if( stoppingGuystation ) return;
     stoppingGuystation = true;
+    if( expressStatic ) expressStatic.close();
+    if( expressDynamic ) expressDynamic.close();
+    await switch2Stream.stop();
     if( muteSubscription ) muteSubscription.kill();
     clearTimeout(ensureMuteTimeout);
     if( hotwordRecording ) hotwordRecording.stop();
-    if( expressDynamic ) expressDynamic.close();
-    if( expressStatic ) expressStatic.close();
     if( socketsServer ) socketsServer.close();
     try {
         if( browser && browser.isConnected() ) await browser.close();
@@ -1950,9 +1954,12 @@ async function addGamepadControls( page ) {
 async function startBrowserGamepadCursor() {
     if( window !== window.top || document.guystationSetBrowserMapping ) return;
     const previousButtons = new Map();
+    const streamShoulders = new Map();
+    let forwardingToSwitch = false;
     let joyMapping;
     function resetInput() {
         previousButtons.clear();
+        streamShoulders.clear();
         return guystationReleaseMouse().catch(() => {});
     }
     document.guystationSetBrowserMapping = function(mapping) {
@@ -1983,6 +1990,18 @@ async function startBrowserGamepadCursor() {
 
     async function handlePad(pad, index) {
         const current = heldButtons(pad);
+        // On local Stream, wait for release before treating a lone shoulder as a
+        // browser shortcut. L + R belongs to the console even if pressed in sequence.
+        const shoulders = document.guystationSwitch2Shoulders && document.guystationSwitch2Shoulders(pad);
+        if( shoulders != null ) {
+            const last = streamShoulders.get(index);
+            current.delete("4");
+            current.delete("5");
+            if( last === 1 && !(shoulders & 1) ) current.add("4");
+            if( last === 2 && !(shoulders & 2) ) current.add("5");
+            if( shoulders ) streamShoulders.set(index, last === 3 ? 3 : shoulders);
+            else streamShoulders.delete(index);
+        }
         // A button held while bringing a Browser window forward is not a new click.
         const previous = previousButtons.get(index) || current;
         previousButtons.set(index, current);
@@ -2007,11 +2026,16 @@ async function startBrowserGamepadCursor() {
     async function poll() {
         let interval = 50;
         try {
+            if( !!document.guystationSwitch2Active !== forwardingToSwitch ) {
+                forwardingToSwitch = !!document.guystationSwitch2Active;
+                await resetInput();
+            }
             const getPads = navigator.getGamepads || navigator.webkitGetGamepads;
-            const pads = getPads && document.hasFocus() ? getPads.call(navigator) : [];
+            const pads = !forwardingToSwitch && getPads && document.hasFocus() ? getPads.call(navigator) : [];
             for( let i = 0; i < pads.length; i++ ) {
                 if( !pads[i] || !pads[i].buttons ) {
                     previousButtons.delete(i);
+                    streamShoulders.delete(i);
                     continue;
                 }
                 interval = 10;
@@ -2323,17 +2347,27 @@ async function refreshSambaLaunchData() {
  * @param {boolean} [nonessential] - True if it is not essential that we update (saves processing).
  */
 async function getData( startup, noPlaying, nonessential ) {
-    const installedSteam = await steamLibrary.scan().catch(err => {
-        console.warn("Could not scan the local Steam library", err.message);
-        return null;
-    });
-    const steamRevision = JSON.stringify(installedSteam);
-    if( nonessential && clientSocketIds.length && steamRevision === steamCatalogRevision && !catalogPreviewsChanged ) return systemsDict;
-    catalogPreviewsChanged = false;
-    // Reset the data
     let newSystemsDict = {};
+    async function scanSteam() {
+        return steamLibrary.scan().catch(err => {
+            console.warn("Could not scan the local Steam library", err.message);
+            return null;
+        });
+    }
+    if( nonessential && clientSocketIds.length && !catalogPreviewsChanged && steamCatalogRevision !== undefined ) {
+        const installedSteam = await scanSteam();
+        if( JSON.stringify(installedSteam) === steamCatalogRevision ) return systemsDict;
+        // Avoid rescanning a mounted library during screencast just to update a local Steam installation.
+        newSystemsDict = {...systemsDict};
+        await publishCatalog(installedSteam);
+        return;
+    }
+    catalogPreviewsChanged = false;
 
-    async function publishCatalog() {
+    async function publishCatalog(installedSteam) {
+        if( installedSteam === undefined ) installedSteam = await scanSteam();
+        // A previous catalog can contain a shelf for a Steam installation that was removed.
+        delete newSystemsDict.steam;
         if( installedSteam ) {
             let history = {};
             try { history = await readMetadataFile(steamHistoryPath); }
@@ -2353,7 +2387,7 @@ async function getData( startup, noPlaying, nonessential ) {
         }
         systemsDict = newSystemsDict;
         setSystemsDictHash();
-        steamCatalogRevision = steamRevision;
+        steamCatalogRevision = JSON.stringify(installedSteam);
     }
 
     function setSystemsDictHash() {
@@ -2390,21 +2424,21 @@ async function getData( startup, noPlaying, nonessential ) {
     // samba mode, rather than reading files on a remote server (slow), ask for the information we need from the samba host
     if( sambaOn ) {
         try {
-            let json = await axios.get( HTTP + sambaUrl + ":" + PORT + "/data?noPlaying=1" + (nonessential ? "&nonessential=1" : ""), { timeout: 5000 } );
-            json = json.data;
-            // Every station discovers its own installed Steam games, including Samba players.
-            delete json.systems.steam;
+            const {data: json} = await axios.get( HTTP + sambaUrl + ":" + PORT + "/data" + (nonessential ? "?nonessential=1" : ""), { timeout: 5000 } );
+            const sharedSystems = Object.keys(json.systems).filter(system => system !== "steam");
             // Use the server's game catalog and resolve emulator commands and settings for this player.
             let metadata = sambaSystemMetadata;
             if( !metadata || !sambaCatalogHash || sambaCatalogHash !== json.systemsDictHash ) {
-                metadata = new Map(await Promise.all(Object.keys(json.systems).map(async system =>
+                metadata = new Map(await Promise.all(sharedSystems.map(async system =>
                     [system, await readSystemMetadata(system)])));
             }
-            for( const [system, remote] of Object.entries(json.systems) ) {
-                newSystemsDict[system] = { ...metadata.get(system), system, games: remote.games };
+            for( const system of sharedSystems ) {
+                const games = json.systems[system].games;
+                deleteKeyRecursive(games, "playing");
+                newSystemsDict[system] = { ...metadata.get(system), system, games };
             }
 
-            setCurrentPlaying();
+            if( !noPlaying ) setCurrentPlaying();
             await publishCatalog();
             sambaCatalogHash = json.systemsDictHash;
             sambaSystemMetadata = metadata;
@@ -2412,40 +2446,38 @@ async function getData( startup, noPlaying, nonessential ) {
         }
         catch(err) {
             sambaCatalogHash = null;
+            newSystemsDict = {};
             console.log(err);
         }
     }
 
-    // Read all the systems
-    let systems = await fsExtra.readdir( SYSTEMS_DIR_FULL );
-    // For each system
-    for( let system of systems ) {
-        if( system === "steam" ) continue;
-
-        // Read the metadata
-        const systemData = await readSystemMetadata(system);
-        // The key is the name of the system
-        systemData.system = system;
-
-        // Read all the games
-        let games = [];
-        let gamesDir = generateGamesDir(system);
-        try {
-            games = (await fsExtra.readdir(generateGamesDir(system), {withFileTypes: true})).filter(file => file.isDirectory()).map(dir => dir.name);
+    try {
+        for( const system of await fsExtra.readdir(SYSTEMS_DIR_FULL) ) {
+            if( system === "steam" ) continue;
+            const systemData = await readSystemMetadata(system);
+            systemData.system = system;
+            let games = [];
+            const gamesDir = generateGamesDir(system);
+            try {
+                games = (await fsExtra.readdir(gamesDir, {withFileTypes: true})).filter(file => file.isDirectory()).map(dir => dir.name);
+            }
+            catch( err ) {
+                if( !sambaOn ) await fsExtra.mkdir(gamesDir);
+            }
+            systemData.games = await generateGames(system, games, [], startup, noPlaying);
+            if( !noPlaying && isBeingPlayed(system, null, []) ) systemData.playing = true;
+            newSystemsDict[system] = systemData;
         }
-        catch( err ) {
-            if( !sambaOn ) await fsExtra.mkdir( gamesDir );
+    } catch(err) {
+        if( !sambaOn ) throw err;
+        // Keep the last shared games when the mount is offline. Steam remains independently usable.
+        console.warn("Could not read the mounted library", err.message);
+        newSystemsDict = JSON.parse(JSON.stringify(systemsDict));
+        for( const system of Object.values(newSystemsDict) ) {
+            delete system.playing;
+            deleteKeyRecursive(system.games, "playing");
         }
-        // Create the games dictionary - the key will be the name of the game
-        let gamesDict = await generateGames( system, games, [], startup, noPlaying );
-        
-        // Set the games for this system
-        systemData.games = gamesDict;
-
-        if( !noPlaying && isBeingPlayed( system, null, [] ) ) systemData.playing = true;
-
-        // Add this system to the dictionary of systems
-        newSystemsDict[system] = systemData;
+        if( !noPlaying ) setCurrentPlaying();
     }
 
     await publishCatalog();
@@ -6364,7 +6396,7 @@ ioHook.on("keydown", async function(event) {
             // that's OK, the user may be using the computer for something else
             // A glitch may have left them not focused, but usually not
             try {
-                if( currentEmulator || fullscreenPip ) await goHome();
+                if( (currentEmulator || fullscreenPip) && !await switch2Stream.consumesMappedEscape() ) await goHome();
             }
             catch(err) { console.error(err); }
             finally { hookLocked = false; }
@@ -6388,6 +6420,7 @@ let disconnectControllerTimeouts = {};
 let ffmpegProcess = null;
 let feedStream = false;
 io.on('connection', function(socket) {
+    socket.emit("switch2-controller-active", switch2Stream.isActive());
     socket.on("connect-screencast-streamer", function() {
         if( !serverSocketId && cancelStreamingTimeouts.size ) {
             console.log("screencast streamer connected");

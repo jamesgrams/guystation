@@ -11,9 +11,15 @@ const options = {appId: "440", username: "player", launcher: "snap"};
 function fixture() {
     const child = new EventEmitter(), calls = [];
     const state = {alive: false, windows: []};
+    let preparedFor;
     const platform = {
         readAccount: async name => ({name, uid: 1000}),
+        async prepareControllerSettings(account) {
+            await delay(1);
+            preparedFor = account;
+        },
         async dispatch(account, launcher, appId) {
+            assert.strictEqual(preparedFor, account, "prepare the player's settings before opening a game or the Library");
             calls.push([account.name, launcher, appId]);
             setTimeout(() => child.emit("exit", 0), 1);
             return child;

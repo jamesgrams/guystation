@@ -1,0 +1,64 @@
+#!/bin/busybox sh
+# PID 1 of the diskless Switch controller guest.
+[ "$$" -eq 1 ] || exit 1
+set -eu
+export PATH=/run/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C PYTHONDONTWRITEBYTECODE=1
+/bin/busybox mkdir -p /run/bin /dev /sys /proc
+/bin/busybox --install -s /run/bin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+exec </dev/ttyS0 >/dev/ttyS0 2>&1
+trap 'poweroff -f' EXIT
+mkdir -p /run/dbus /var/lib/dbus /var/lib/bluetooth /etc/bluetooth
+/load-radio-modules
+address= usb_id= selftest= store=
+for option in $(cat /proc/cmdline); do
+    case "$option" in
+        gs.addr=*) address=${option#*=};;
+        gs.usbid=*) usb_id=${option#*=};;
+        gs.selftest=1) selftest=1;;
+        gs.store=1) store=1;;
+    esac
+done
+if [ -n "$store" ]; then
+    mount -t 9p -o trans=virtio,version=9p2000.L,nodev,noexec,nosuid gspair /var/lib/bluetooth
+    chmod 700 /var/lib/bluetooth
+fi
+if [ -z "$selftest" ]; then
+    count=0
+    while [ ! -d /sys/class/bluetooth/hci0 ]; do
+        count=$((count+1))
+        [ "$count" -lt 100 ] || { echo "Dedicated USB adapter did not appear"; exit 1; }
+        sleep .1
+    done
+    usb=$(readlink -f /sys/class/bluetooth/hci0)
+    while [ "$usb" != / ] && [ ! -f "$usb/idVendor" ]; do usb=$(dirname "$usb"); done
+    actual="$(cat "$usb/idVendor"):$(cat "$usb/idProduct"):$(cat "$usb/bcdDevice")"
+    [ "$usb_id" = "$actual" ] || { echo "Unexpected USB adapter"; exit 1; }
+    cat > /etc/bluetooth/main.conf <<EOF
+[General]
+Name=Pro Controller
+Class=0x000508
+DeviceID=usb:$actual
+ControllerMode=bredr
+EOF
+fi
+dbus-uuidgen --ensure=/etc/machine-id
+dbus-daemon --system --fork
+/usr/lib/bluetooth/bluetoothd --compat '--noplugin=*' --nodetach &
+count=0
+until dbus-send --system --print-reply --dest=org.bluez / org.freedesktop.DBus.ObjectManager.GetManagedObjects >/dev/null 2>&1; do
+    count=$((count+1))
+    [ "$count" -lt 100 ] || { echo "Bluetooth service did not start"; exit 1; }
+    sleep .1
+done
+if [ -n "$selftest" ]; then
+    [ -z "$store" ] || echo ok > /var/lib/bluetooth/selftest
+    python3 -c 'import ctypes, dbus, runpy, socket; ctypes.CDLL("libbluetooth.so.3"); runpy.run_path("/opt/guystation/switch2-guest.py"); s=socket.socket(38,socket.SOCK_SEQPACKET); s.bind(("hash","cmac(aes)")); s.close()'
+    [ -c /dev/ttyS1 ]
+    [ -d /sys/bus/usb/devices/usb1 ]
+    echo "Switch controller guest ready ($(uname -r), BlueZ $(/usr/lib/bluetooth/bluetoothd --version))"
+else
+    python3 -Bu /opt/guystation/switch2-guest.py --address "$address" --usb-id "$usb_id"
+fi

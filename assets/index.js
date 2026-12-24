@@ -465,6 +465,12 @@ var rtmpRecorder = null;
 var rtmpStatusInterval = null;
 var currentConnectedVirtualControllers = 0;
 var screencastPadSlots = [];
+var switch2ScreencastActive = false;
+var switch2ScreencastButtonMaps = new Map();
+// Forward physical buttons to their corresponding Nintendo labels on the virtual pad.
+// Standard face buttons arrive in B/A/Y/X order on a Nintendo layout, raw Wii U in B/A/X/Y.
+var switch2StandardButtonMap = {0: 1, 1: 0, 2: 3, 3: 2, 10: 11, 11: 12, 12: 13, 13: 14, 14: 15, 15: 16, 16: 10};
+var switch2RawWiiUButtonMap = {0: 1, 1: 0};
 var autoExpandScreencastPads = null;
 var screencastViewerId;
 var touchCount = 0;
@@ -1015,6 +1021,7 @@ function load() {
         setTimeout( reloadMessages, RELOAD_MESSAGES_INTERVAL );
 
         socket = io.connect( window.location.protocol+"//"+window.location.hostname+":3000");
+        socket.on("switch2-controller-active", setSwitch2ScreencastActive);
         socket.on("connect", function() {
             console.log("socket connected")
             if( didRestart ) window.location.reload();
@@ -8541,6 +8548,9 @@ function endRequest() {
  * @param {HTMLButtonElement} [button] - The button that shows request progress.
  */
 function makeRequest(type, url, parameters, callback, errorCallback, useFormData, sambaMode, noWebsockets, button) {
+    var storageEdit = sambaMode && sambaUrl && type !== "GET";
+    // Writes belong on the storage host. Its Steam shelf and playing state belong to that host too.
+    if( storageEdit ) parameters.omitSystems = true;
     parameters.systemsDictHash = systemsDictHash;
     var parameterKeys = Object.keys(parameters);
 
@@ -8612,7 +8622,13 @@ function makeRequest(type, url, parameters, callback, errorCallback, useFormData
                 button.classList.remove("uploading");
             }
             if( this.status == 200 ) {
-                if( callback ) { callback(this.responseText); }
+                if( callback && storageEdit ) {
+                    // Read the edited library through the station that will actually launch the game.
+                    // If that read fails, keep its last catalog. The write itself already succeeded.
+                    makeRequest("GET", "/data", {}, callback, function() {
+                        callback(JSON.stringify({status: "success", fullscreenPip: fullscreenPip}));
+                    }, false, false, true);
+                } else if( callback ) { callback(this.responseText); }
             }
             else {
                 if( errorCallback ) { errorCallback(this.responseText); }
@@ -8656,6 +8672,10 @@ function sendButtonsToServer( clientButton, down, clientControllerNum, actualCon
     var scMapKeys = Object.keys(screencastControllerMap); // the keys here are the buttons for the fake controller created on the server, the values are the buttons on the client controller
     var serverButtonsForClientButton = scMapKeys.filter( el => screencastControllerMap[el] == clientButton );
     if( !screencastControllerMap[clientButton] && !clientButton.toString().match(/\+|\-/) && ( ( clientButton.toString().match(/^a/) && parseInt(clientButton.replace("a","")) < Object.keys(AXISCODES).length ) || ( !clientButton.toString().match(/^a/) && parseInt(clientButton) < Object.keys(PADCODES).length ) ) ) serverButtonsForClientButton.push( clientButton ); // if nothing is mapped for this button on the server, send this button. this means 2 == 2 as we intentionally left that blank - sent so long as it is not an axis to a button.
+    var switchMap = switch2ScreencastButtonMaps.get(actualControllerNum);
+    if( switch2ScreencastActive && !scMapKeys.length && switchMap && switchMap[clientButton] !== undefined ) {
+        serverButtonsForClientButton = [switchMap[clientButton]];
+    }
     // also make sure it is a valid server button range
     try {
         if( !clientButton.toString().match(/^a/) ) {
@@ -8664,7 +8684,7 @@ function sendButtonsToServer( clientButton, down, clientControllerNum, actualCon
                 var buttonCode = Object.values(PADCODES)[serverButtonsForClientButton[k]];
                 sendRTCMessage( {"path": "/screencast/gamepad", "body": { "event": { "type": 0x01, "code": buttonCode, "value": down !== undefined ? down : gamepadButtonsDown[actualControllerNum][clientButton] }, "id": socket.id, "controllerNum": clientControllerNum, "counter": screencastCounter, "timestamp": Date.now() } } );
                 screencastCounter++;
-                if( buttonCode == PADCODES["🏠"] ) {
+                if( buttonCode == PADCODES["🏠"] && !switch2ScreencastActive ) {
                     sendRTCMessage( { "path": "/screencast/buttons", "body": { "down": down !== undefined ? down : gamepadButtonsDown[actualControllerNum][clientButton], "buttons": [27], "counter": screencastCounter, "timestamp": Date.now() } } );
                     screencastCounter++;
                 }
@@ -8701,6 +8721,13 @@ function releaseScreencastPad(slot, index) {
     }
     delete gamepadButtonsDown[index];
     delete gamepadAxisLastValues[index];
+}
+
+function setSwitch2ScreencastActive(active) {
+    if( switch2ScreencastActive === active ) return;
+    // Release with the old layout before the next poll sends held controls in the new one.
+    screencastPadSlots.forEach((index, slot) => releaseScreencastPad(slot, index));
+    switch2ScreencastActive = active;
 }
 
 function captureGamepadBinding(form, pad, index, now) {
@@ -8770,7 +8797,10 @@ function manageGamepadInput() {
             var pad = gamepads[index];
             if( focused && pad && pad.connected !== false ) continue;
             releaseScreencastPad(slot, index);
-            if( !pad || pad.connected === false ) delete screencastPadSlots[slot];
+            if( !pad || pad.connected === false ) {
+                delete screencastPadSlots[slot];
+                switch2ScreencastButtonMaps.delete(index);
+            }
         }
         for (var i=0; gamepads && i<gamepads.length; i++) {
             var gp = gamepads[i];
@@ -8798,6 +8828,10 @@ function manageGamepadInput() {
             // controller 1 will go to controller 1 and 2 will go to 2, if one, then both will go to one.
             var clientControllerNum = -1;
             if( isScreencast && currentConnectedVirtualControllers ) {
+                if( gp.mapping === "standard" ) switch2ScreencastButtonMaps.set(i, switch2StandardButtonMap);
+                else if( /Nintendo Wii Remote Pro Controller|Vendor: 057e Product: 0330/i.test(gp.id) ) {
+                    switch2ScreencastButtonMaps.set(i, switch2RawWiiUButtonMap);
+                } else switch2ScreencastButtonMaps.delete(i);
                 slot = screencastPadSlots.indexOf(i);
                 if( slot === -1 ) {
                     slot = screencastPadSlots.findIndex(index => index == null);
@@ -9031,7 +9065,7 @@ function speechInput() {
                 if( currentSystem ) getGamesInFolderRecursive(currentSystem.games, arr, []);
                 var found = currentSystem && lookForMatch(arr, currentSystem.system);
                 if( !found ) {
-                    var keys = Object.keys(systemsDict);
+                    var keys = Object.keys(tempDict);
                     for( var i=0; i<keys.length; i++ ) {
                         arr = [];
                         getGamesInFolderRecursive( tempDict[keys[i]].games, arr, [] );
@@ -9556,6 +9590,7 @@ function stopConnectionToPeer( isStreamer, id, useIdAsSocketId, tryAgain ) {
         document.querySelectorAll(".black-background .key-button").forEach(button => button.releaseTouches());
         screencastPadSlots.forEach((index, slot) => releaseScreencastPad(slot, index));
         screencastPadSlots = [];
+        switch2ScreencastButtonMaps.clear();
         autoExpandScreencastPads = null;
         currentConnectedVirtualControllers = 0;
     }
