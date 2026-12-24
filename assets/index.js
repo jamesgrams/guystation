@@ -6,6 +6,8 @@ var QUIT_TIME = 2500; // Time to hold escape to quit a game
 var SCREENCAST_TIME = 5000; // Time to hold enter to screencast a game in fullscreen.
 var GAMEPAD_INTERVAL = 500;
 var GAMEPAD_INPUT_INTERVAL = 10;
+var TV_WAKE_COOLDOWN_MS = 10000;
+var TV_DISCONNECT_DELAY_MS = 1500;
 var SCREENCAST_GAMEPAD_INPUT_INTERVAL = 4;
 var REDRAW_INTERVAL = 10000;
 var FOCUS_NEXT_INTERVAL = 500;
@@ -444,6 +446,9 @@ var nonSaveSystems = ["browser", "media","pc", "dos", "steam"];
 var keyboardMenuRepeat = {};
 var gamepadMenuRepeats = [];
 var gamepadPollTimeout;
+var tvWake = {id: "", buttons: []};
+var tvPowerOff = {id: "", pads: new Set()};
+var localTvPadCount = null;
 var currentSearch = "";
 var searchTimeout;
 var marqueeTimeoutTitle;
@@ -843,14 +848,27 @@ function startTime() {
 }
 
 window.addEventListener('load', load );
-window.addEventListener("gamepadconnected", function() {
+window.addEventListener("gamepadconnected", function(event) {
+    if( tvPowerOff.id && event && isLocalTvController(event.gamepad) ) {
+        tvPowerOff.pads.add(event.gamepad.index);
+        tvPowerOff.deadline = 0;
+    }
     if( autoExpandScreencastPads ) autoExpandScreencastPads();
     if( gamepadPollTimeout === undefined ) return;
     // Browsers can expose a pad for the first time while its activation button is down.
     clearTimeout(gamepadPollTimeout);
     manageGamepadInput();
 });
+window.addEventListener("gamepaddisconnected", function(event) {
+    delete tvWake.buttons[event.gamepad.index];
+    if( tvPowerOff.id && isLocalTvController(event.gamepad) &&
+        tvPowerOff.pads.delete(event.gamepad.index) && !tvPowerOff.pads.size ) {
+        scheduleTvPowerOff();
+    }
+});
+document.addEventListener("visibilitychange", suspendTvDisconnectPolling);
 window.addEventListener("blur", function() {
+    suspendTvDisconnectPolling();
     pendingDpadAxis = null;
     keyboardMenuRepeat = {};
     gamepadMenuRepeats.length = 0;
@@ -892,11 +910,15 @@ function load() {
     if( urlParams.has("smb") ) {
         sambaUrl = urlParams.get("smb");
     }
+    if( window.tvRemotes ) window.tvRemotes.refresh();
     window.addEventListener("storage", function(event) {
         var viewChanged = event.key === "guystationMenuView" || event.key === null;
         if( viewChanged ) syncSettingsCheckbox("classic-view", !isBookshelfView());
         if( event.key === "guystationRequireManualQuit" || event.key === null ) {
             syncSettingsCheckbox("require-manual-quit", requireManualQuitBeforeSwitching());
+        }
+        if( event.key === "guystationWakeRemote" || event.key === "guystationPowerOffRemote" || event.key === null ) {
+            syncTvWakeSettings();
         }
         if( (viewChanged || (!isServer && event.key === LOCAL_RECENT_KEY)) && document.querySelector(".system.selected") ) {
             redraw(null, null, null, null, null, null, true);
@@ -1022,6 +1044,10 @@ function load() {
 
         socket = io.connect( window.location.protocol+"//"+window.location.hostname+":3000");
         socket.on("switch2-controller-active", setSwitch2ScreencastActive);
+        if( window.tvRemotes ) {
+            socket.on("tv-remotes-changed", window.tvRemotes.changed);
+            socket.on("reconnect", window.tvRemotes.changed);
+        }
         socket.on("connect", function() {
             console.log("socket connected")
             if( didRestart ) window.location.reload();
@@ -1323,6 +1349,13 @@ function enableControls() {
         if( event.key === "Escape" || event.keyCode === 27 ) {
             var player = document.querySelector(".modal #remote-media-form");
             if( player && player.remoteModeHome ) player.remoteModeHome("Escape", false);
+            // A dialog can open between a menu press and its release.
+            if( escapeDown !== null || !disableMenuControls ) {
+                clearTimeout(escapeDown);
+                escapeDown = null;
+                buttonsUp.keyboard["27"] = true;
+                return;
+            }
         }
         // The menu consumed this press, even if its viewer took focus before the release.
         if( event.keyCode === 32 && menuSpaceStartingCast ) {
@@ -1342,12 +1375,6 @@ function enableControls() {
                 // Enter
                 case 13:
                     buttonsUp.keyboard["13"] = true;
-                    break;
-                // Escape
-                case 27:
-                    buttonsUp.keyboard["27"] = true;
-                    clearTimeout(escapeDown);
-                    escapeDown = null;
                     break;
                 // Spacebar
                 case 32:
@@ -2969,6 +2996,11 @@ function toggleButtons() {
 
     // Always allow messaging
     messaging.onclick = function(e) { e.stopPropagation(); if( !document.querySelector("#messaging-form") ) displayMessaging(); }
+
+    document.getElementById("tv-remotes").onclick = function(e) {
+        e.stopPropagation();
+        if( !document.querySelector(".modal #tv-remotes-form") ) window.tvRemotes.open();
+    };
 
     // Always allow power controls
     document.getElementById("power-options").onclick = function(e) { e.stopPropagation(); if( !document.querySelector("#power-options-form") ) displayPowerOptions(); }
@@ -4977,13 +5009,13 @@ function getAndUpdateCurrentAutoloadProfiles() {
 /**
  * Read the browser's gamepad slots, including any empty slots.
  */
-function getClientGamepads() {
+function getClientGamepads(unavailable = []) {
     var read = navigator.getGamepads || navigator.webkitGetGamepads;
     try {
-        return read && read.call(navigator) || [];
+        return read && read.call(navigator) || unavailable;
     }
     catch(err) {
-        if( err.name === "SecurityError" ) return [];
+        if( err.name === "SecurityError" || err.name === "NotAllowedError" ) return unavailable;
         throw err;
     }
 }
@@ -6554,17 +6586,58 @@ function syncSettingsCheckbox(id, saved) {
     checkbox.defaultChecked = saved;
 }
 
+function syncTvWakeSettings(form) {
+    if( !window.tvRemotes ) return;
+    var all = window.tvRemotes.list();
+    var remotes = all.filter(window.tvRemotes.canWake);
+    var saved = window.localStorage.guystationWakeRemote;
+    if( !remotes.some(remote => remote.id === saved) ) saved = "";
+    if( saved !== tvWake.id ) tvWake = {id: saved, buttons: [], next: 0, pending: false};
+    var powerOff = window.localStorage.guystationPowerOffRemote;
+    if( !all.some(remote => remote.id === powerOff) ) powerOff = "";
+    if( powerOff !== tvPowerOff.id ) tvPowerOff = {id: powerOff, pads: new Set()};
+    form = form || document.querySelector(".modal #settings-form");
+    if( !form ) return;
+    syncTvRemoteSelect(form.querySelector("#wake-tv-remote"), remotes, saved, all.length);
+    syncTvRemoteSelect(form.querySelector("#power-off-tv-remote"), all, powerOff, all.length);
+}
+
+function syncTvRemoteSelect(select, remotes, saved, hasRemotes) {
+    var edited = select.dataset.savedValue !== undefined && select.value !== select.dataset.savedValue;
+    var value = edited ? select.value : saved;
+    select.options.length = 0;
+    var hint = hasRemotes ? "Set up wake in Remotes" : "Add a TV in Remotes";
+    select.add(new Option(remotes.length ? "Off" : hint, ""));
+    for( var remote of remotes ) {
+        var duplicate = remotes.some(other => other.id !== remote.id && other.name === remote.name);
+        select.add(new Option(duplicate ? remote.name + " (" + remote.ip + ")" : remote.name, remote.id));
+    }
+    select.disabled = !remotes.length;
+    select.value = remotes.some(remote => remote.id === value) ? value : saved;
+    select.dataset.savedValue = saved;
+}
+
 function displaySettings() {
     var form = document.createElement("div");
     form.id = "settings-form";
     form.appendChild(createFormTitle("Settings"));
     form.appendChild(document.createElement("h3")).textContent = "Browser";
-    var classicView = createInput(!isBookshelfView(), "classic-view", "Classic view", "checkbox");
+    var classicView = createInput(!isBookshelfView(), "classic-view", "Classic View", "checkbox");
     var classicInput = classicView.querySelector("input");
     form.appendChild(classicView);
     var manualQuit = createInput(requireManualQuitBeforeSwitching(), "require-manual-quit", "Require Quit", "checkbox");
     var manualQuitInput = manualQuit.querySelector("input");
     form.appendChild(manualQuit);
+    var tvSettings = {};
+    if( window.tvRemotes ) {
+        var wakeMenu = createMenu(null, [], "wake-tv-remote", "Wake TV on Controller Press");
+        var powerOffMenu = createMenu(null, [], "power-off-tv-remote", "Power Off TV When All Controllers Disconnect");
+        tvSettings.guystationWakeRemote = wakeMenu.querySelector("select");
+        tvSettings.guystationPowerOffRemote = powerOffMenu.querySelector("select");
+        form.append(wakeMenu, powerOffMenu);
+        syncTvWakeSettings(form);
+        window.tvRemotes.refresh();
+    }
     form.appendChild(document.createElement("h3")).textContent = "System";
     launchModal(form);
     makeRequest("GET", "/settings", {}, function(responseText) {
@@ -6574,7 +6647,7 @@ function displaySettings() {
         var input = label.querySelector("input");
 
         form.appendChild(label);
-        var dedicated = createInput(json.dedicatedMenuWindow === true, "dedicated-menu-window", "Dedicated menu window", "checkbox");
+        var dedicated = createInput(json.dedicatedMenuWindow === true, "dedicated-menu-window", "Dedicated Menu Window", "checkbox");
         form.appendChild(dedicated);
 
         // Create the motion detect game section
@@ -6626,6 +6699,10 @@ function displaySettings() {
             var quit = manualQuitInput.checked;
             var updateView = classic !== classicInput.defaultChecked;
             var updateQuit = quit !== manualQuitInput.defaultChecked;
+            var tvChanges = {};
+            for( var [preference, select] of Object.entries(tvSettings) ) {
+                if( select.value !== select.dataset.savedValue ) tvChanges[preference] = select.value;
+            }
             function saved() {
                 button.disabled = false;
                 savedStation = next;
@@ -6633,6 +6710,11 @@ function displaySettings() {
                     window.localStorage.guystationRequireManualQuit = quit;
                     manualQuitInput.defaultChecked = quit;
                 }
+                for( var [preference, value] of Object.entries(tvChanges) ) {
+                    if( value ) window.localStorage[preference] = value;
+                    else window.localStorage.removeItem(preference);
+                }
+                if( Object.keys(tvChanges).length ) syncTvWakeSettings(form);
                 if( updateView ) {
                     window.localStorage.guystationMenuView = classic ? "classic" : "bookshelf";
                     classicInput.defaultChecked = classic;
@@ -8763,18 +8845,126 @@ function captureGamepadBinding(form, pad, index, now) {
     focusNextInput(inputs[inputs.indexOf(input) + 1]);
 }
 
+// Keep a request tied to its original selection if the user changes TVs mid-wake.
+async function requestTvWake(selection, now) {
+    selection.pending = true;
+    selection.next = now + TV_WAKE_COOLDOWN_MS;
+    try {
+        if( tvPowerOff.id === selection.id && tvPowerOff.pending ) await tvPowerOff.pending;
+        if( selection === tvWake ) await window.tvRemotes.wake(selection.id);
+    } catch(err) {
+        selection.next = 0;
+        console.warn("TV wake failed", err.message);
+    } finally {
+        selection.pending = false;
+    }
+}
+
+// A viewer's virtual pad on the server must not control the server's TV.
+function isLocalTvController(pad) {
+    return pad && !/GuyStation Gamepad|Vendor: 0003 Product: 0003/i.test(pad.id);
+}
+
+function scheduleTvPowerOff() {
+    tvPowerOff.confirmed = true;
+    tvPowerOff.deadline = performance.now() + TV_DISCONNECT_DELAY_MS;
+}
+
+// The server menu can see a Bluetooth connection even if the button that
+// established it was released before the browser received a gamepad.
+function localTvGamepadsChanged(snapshot) {
+    var previous = localTvPadCount;
+    localTvPadCount = snapshot ? snapshot.count : null;
+    if( !snapshot ) return;
+    if( localTvPadCount ) {
+        tvPowerOff.deadline = 0;
+        tvPowerOff.confirmed = false;
+        var now = performance.now();
+        if( !snapshot.initial && snapshot.bluetoothConnected && tvWake.id &&
+            !tvWake.pending && now >= tvWake.next ) requestTvWake(tvWake, now);
+    } else if( !snapshot.initial && previous > 0 && tvPowerOff.id ) {
+        tvPowerOff.pads.clear();
+        scheduleTvPowerOff();
+    }
+}
+
+// Some browsers hide their gamepad list while a game or another tab has focus.
+// Only a real disconnect event can confirm the last pad went away in that case.
+function suspendTvDisconnectPolling() {
+    tvPowerOff.foreground = false;
+    if( !tvPowerOff.confirmed ) tvPowerOff.deadline = 0;
+}
+
+function powerOffTvOnDisconnect(gamepads, foreground, now) {
+    var state = tvPowerOff;
+    if( !state.id ) return;
+    if( !gamepads && localTvPadCount === null ) {
+        state.pads.clear();
+        state.deadline = 0;
+        state.foreground = false;
+        return;
+    }
+    var hadPads = state.pads.size > 0;
+    if( foreground ) state.pads.clear();
+    for( var i = 0; gamepads && i < gamepads.length; i++ ) {
+        var pad = gamepads[i];
+        if( isLocalTvController(pad) && pad.connected !== false ) state.pads.add(i);
+    }
+    if( state.pads.size || localTvPadCount > 0 ) {
+        state.deadline = 0;
+        state.confirmed = false;
+    } else if( foreground && state.foreground && hadPads ) {
+        state.deadline = now + TV_DISCONNECT_DELAY_MS;
+    } else if( !foreground && !state.confirmed ) {
+        state.deadline = 0;
+    }
+    state.foreground = foreground;
+    if( !state.deadline || now < state.deadline || state.pending || (state.id === tvWake.id && tvWake.pending) ) return;
+    state.deadline = 0;
+    if( state.id === tvWake.id ) tvWake.next = 0;
+    state.pending = window.tvRemotes.powerOff(state.id)
+        .catch(err => console.warn("TV power off failed", err.message))
+        .finally(() => { state.pending = null; });
+}
+
+function wakeTvOnControllerPress(gamepads, now) {
+    if( !tvWake.id ) return;
+    tvWake.buttons.length = gamepads.length;
+    var pressed = false;
+    for( var i = 0; i < gamepads.length; i++ ) {
+        var pad = gamepads[i];
+        if( !isLocalTvController(pad) || pad.connected === false ) {
+            delete tvWake.buttons[i];
+            continue;
+        }
+        var previous = tvWake.buttons[i];
+        if( !previous || previous.id !== pad.id ) {
+            previous = tvWake.buttons[i] = {id: pad.id, buttons: []};
+        }
+        for( var j = 0; j < pad.buttons.length; j++ ) {
+            var down = buttonPressed(pad.buttons[j]);
+            if( down && !previous.buttons[j] ) pressed = true;
+            previous.buttons[j] = down;
+        }
+    }
+    if( pressed && !tvWake.pending && now >= tvWake.next ) requestTvWake(tvWake, now);
+}
+
 /**
  * Manage gamepad input.
  */
 function manageGamepadInput() {
     var nextPoll = GAMEPAD_INTERVAL;
     try {
-        var gamepads = getClientGamepads();
+        var gamepads = getClientGamepads(null);
         var focused = document.hasFocus();
         var isScreencast = focused && document.querySelector(".screencast-wrapper");
         var isJoypadConfigForm = focused && document.querySelector("#joypad-config-form");
         var isMedia = focused && document.querySelector(".modal #remote-media-form");
         var now = performance.now();
+        powerOffTvOnDisconnect(gamepads, focused && !document.hidden, now);
+        gamepads = gamepads || [];
+        wakeTvOnControllerPress(gamepads, now);
         if( pendingDpadAxis ) {
             var pendingPad = gamepads[pendingDpadAxis.index];
             if( !isJoypadConfigForm || pendingDpadAxis.input !== document.activeElement ||

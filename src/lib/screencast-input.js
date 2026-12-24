@@ -20,8 +20,9 @@ class ScreencastInputQueue {
     }
 
     // Finish already received transitions, including releases, before retiring this queue.
-    end() {
+    end(onDrained) {
         this.ended = true;
+        this.onDrained = onDrained;
         this.drain();
     }
 
@@ -67,6 +68,7 @@ class ScreencastInputQueue {
         }
         finally {
             this.running = false;
+            if( this.ended && this.onDrained ) this.onDrained();
         }
     }
 }

@@ -1,0 +1,397 @@
+"use strict";
+
+window.tvRemotes = (() => {
+    const types = {
+        roku: "Roku TV",
+        webos: "LG webOS",
+        bravia: "Sony BRAVIA"
+    };
+    const help = {
+        roku: "Enable Control by mobile apps in Roku’s advanced system settings. For wake, turn on Fast TV Start under System → Power.",
+        webos: "Accept the pairing prompt on your TV. For wake, enable Turn On via Wi-Fi under Mobile TV On or TV On With Mobile, or enable Wake on LAN.",
+        bravia: "Enable IP control with a pre-shared key on the TV. Turn on Remote Start for wake."
+    };
+
+    let remotes = [], loading, stale, onListChanged;
+
+    function list() {
+        return remotes;
+    }
+
+    function canWake(remote) {
+        return remote.type !== "webos" || !!remote.mac;
+    }
+
+    async function request(body, signal) {
+        let response, data;
+        try {
+            response = await fetch("/tv-remote", {
+                method: "POST", mode: "same-origin", headers: {"Content-Type": "application/json"},
+                body: JSON.stringify(body), signal
+            });
+            data = await response.json();
+        } catch(err) {
+            throw new Error("Could not reach the GuyStation TV remote service.");
+        }
+        if( !response.ok ) throw new Error(data.error || "The TV did not respond.");
+        return data;
+    }
+
+    // Import the old per-browser list once. A second browser may already have
+    // added the same TV, so use the ID returned by the station for each choice.
+    async function migrate() {
+        const legacy = localStorage.guystationTvRemotes;
+        if( !legacy ) return;
+        const remaining = [];
+        for( const remote of JSON.parse(legacy) ) {
+            try {
+                const {id, name, type, ip, mac, key} = remote;
+                const result = await request({action: "import", id, name, type, ip, mac, key});
+                if( !result.id ) throw new Error("Missing remote ID.");
+                for( const preference of ["guystationLastRemote", "guystationWakeRemote", "guystationPowerOffRemote"] ) {
+                    if( localStorage[preference] === id ) localStorage[preference] = result.id;
+                }
+            } catch(err) {
+                remaining.push(remote);
+                console.warn("Could not import a TV remote", err.message);
+            }
+        }
+        if( localStorage.guystationTvRemotes !== legacy ) return;
+        if( remaining.length ) localStorage.guystationTvRemotes = JSON.stringify(remaining);
+        else localStorage.removeItem("guystationTvRemotes");
+    }
+
+    function updateList(next) {
+        const changed = JSON.stringify(remotes) !== JSON.stringify(next);
+        remotes = next;
+        if( !localStorage.guystationTvRemotes ) {
+            if( !remotes.some(r => r.id === localStorage.guystationLastRemote) ) {
+                localStorage.removeItem("guystationLastRemote");
+            }
+            if( !remotes.some(r => r.id === localStorage.guystationWakeRemote && canWake(r)) ) {
+                localStorage.removeItem("guystationWakeRemote");
+            }
+            if( !remotes.some(r => r.id === localStorage.guystationPowerOffRemote) ) {
+                localStorage.removeItem("guystationPowerOffRemote");
+            }
+        }
+        syncTvWakeSettings();
+        if( changed && onListChanged ) onListChanged();
+    }
+
+    async function loadList() {
+        try {
+            await migrate();
+        } catch(err) {
+            // Keep the originals for a retry without blocking other shared TVs.
+            console.warn("Could not import saved TV remotes", err.message);
+        }
+        do {
+            stale = false;
+            const result = await request({action: "list"});
+            if( !stale ) updateList(result.remotes);
+        } while( stale );
+    }
+
+    function refresh() {
+        if( !loading ) {
+            loading = loadList().then(() => true, err => {
+                console.warn("Could not load TV remotes", err.message);
+                return false;
+            }).finally(() => { loading = null; });
+        }
+        return loading;
+    }
+
+    // Do not let an older list response overwrite a change made on another device.
+    function changed() {
+        if( loading ) stale = true;
+        else refresh();
+    }
+
+    async function wake(id) {
+        const remote = remotes.find(r => r.id === id);
+        if( remote && canWake(remote) ) await request({id, action: "wake"});
+    }
+
+    async function powerOff(id) {
+        if( remotes.some(remote => remote.id === id) ) await request({id, action: "powerOff"});
+    }
+
+    async function open() {
+        const form = document.createElement("div");
+        form.id = "tv-remotes-form";
+        form.setAttribute("role", "dialog");
+        form.setAttribute("aria-label", "Remotes");
+        const title = createFormTitle("Remotes");
+        const close = createButton('<i class="fas fa-times"></i>', () => closeModal());
+        close.className = "tv-close";
+        close.setAttribute("aria-label", "Close Remotes");
+        const panel = document.createElement("div");
+        const status = document.createElement("div");
+        status.className = "tv-status";
+        status.setAttribute("role", "status");
+        form.append(title, close, panel, status);
+        let pending = new AbortController();
+
+        function notify(message) {
+            status.textContent = message;
+            status.scrollIntoView({block: "nearest"});
+        }
+
+        function reset() {
+            if( pending ) pending.abort();
+            pending = new AbortController();
+            panel.textContent = "";
+            status.textContent = "";
+            if( form.parentElement ) form.parentElement.scrollTop = 0;
+        }
+
+        function editor(previous) {
+            reset();
+            const signal = pending.signal;
+            const edit = document.createElement("form");
+            edit.className = "tv-editor";
+            // Show the first TV added elsewhere unless the user has started editing.
+            onListChanged = remotes.length ? null : () => show();
+            edit.oninput = () => { onListChanged = null; };
+            panel.appendChild(edit);
+            const type = document.createElement("select");
+            type.id = "tv-type";
+            for( const [value, label] of Object.entries(types) ) type.add(new Option(label, value));
+            if( previous ) type.value = previous.type;
+            edit.appendChild(addLabel(type, "TV Type"));
+            function field(id, label, placeholder, value, kind = "text") {
+                const wrapper = createInput(value, "tv-" + id, label, kind);
+                edit.appendChild(wrapper);
+                const input = wrapper.querySelector("input");
+                input.placeholder = placeholder;
+                input.autocomplete = "off";
+                input.spellcheck = false;
+                return input;
+            }
+            const name = field("name", "Name", "Living room", previous && previous.name);
+            name.maxLength = 48;
+            const ip = field("ip", "TV IP Address", "192.168.1.25", previous && previous.ip);
+            ip.required = true;
+            ip.inputMode = "decimal";
+            const key = field("key", "Pre-Shared Key", "Enter the key set on your TV", "", "password");
+            const mac = field("mac", "MAC Address for Wake", "Auto-detect if available", previous && previous.mac);
+            const hint = document.createElement("p");
+            const actions = document.createElement("div");
+            actions.className = "tv-row";
+            const submit = createButton(previous ? "Save" : "Add Remote");
+            submit.type = "submit";
+            if( list().length ) {
+                const cancel = createButton("Cancel", () => show(previous && previous.id));
+                cancel.type = "button";
+                actions.appendChild(cancel);
+            }
+            actions.appendChild(submit);
+            edit.append(hint, actions);
+            const sameTV = () => previous && previous.type === type.value && previous.ip === ip.value.trim();
+            let editedMac = false;
+            mac.oninput = () => { editedMac = true; };
+            function updateFields() {
+                const sony = type.value === "bravia";
+                if( !editedMac ) mac.value = sameTV() && previous.mac || "";
+                key.parentElement.hidden = !sony;
+                key.required = sony && !sameTV();
+                key.placeholder = sameTV() ? "Keep saved key" : "Enter the key set on your TV";
+                hint.textContent = help[type.value];
+            }
+            type.onchange = updateFields;
+            ip.oninput = updateFields;
+            updateFields();
+
+            async function store(pairAgain) {
+                if( submit.disabled || !edit.reportValidity() ) return;
+                onListChanged = null;
+                const remote = {
+                    action: "save", id: previous && previous.id, pairAgain,
+                    name: name.value.trim() || types[type.value],
+                    type: type.value, ip: ip.value.trim(), mac: mac.value.trim()
+                };
+                if( remote.type === "bravia" && key.value ) remote.key = key.value;
+                submit.disabled = true;
+                try {
+                    if( pairAgain || !sameTV() || remote.key ) {
+                        notify(remote.type === "webos" ? "Accept the pairing request on the LG TV…" : "Connecting to the TV…");
+                    }
+                    const result = await request(remote, signal);
+                    if( signal.aborted ) return;
+                    updateList(result.remotes);
+                    show(result.id);
+                } catch(err) {
+                    if( !signal.aborted ) notify(err.message);
+                } finally { submit.disabled = false; }
+            }
+            edit.onsubmit = e => { e.preventDefault(); store(false); };
+            if( previous ) {
+                const manage = document.createElement("div");
+                manage.className = "tv-row tv-manage";
+                if( previous.type === "webos" ) manage.appendChild(createButton("Pair Again", () => store(true)));
+                const remove = createButton("Remove", async () => {
+                    if( submit.disabled || !confirm("Remove " + previous.name + " from this GuyStation for everyone?") ) return;
+                    submit.disabled = true;
+                    try {
+                        const result = await request({action: "remove", id: previous.id}, signal);
+                        if( signal.aborted ) return;
+                        updateList(result.remotes);
+                        show();
+                    } catch(err) {
+                        if( !signal.aborted ) notify(err.message);
+                    } finally { submit.disabled = false; }
+                });
+                manage.appendChild(remove);
+                panel.appendChild(manage);
+            }
+        }
+
+        function show(id = localStorage.guystationLastRemote) {
+            const remotes = list();
+            if( !remotes.length ) return editor();
+            reset();
+            const remote = remotes.find(r => r.id === id) || remotes[0];
+            localStorage.guystationLastRemote = remote.id;
+            onListChanged = () => show(remote.id);
+            const signal = pending.signal;
+            const row = (extra = "") => {
+                const div = document.createElement("div");
+                div.className = "tv-row " + extra;
+                panel.appendChild(div);
+                return div;
+            };
+            const toolbar = row("tv-toolbar");
+            const selector = document.createElement("select");
+            selector.setAttribute("aria-label", "Current TV");
+            for( const r of remotes ) {
+                const duplicate = remotes.some(other => other.id !== r.id && other.name === r.name);
+                selector.add(new Option(duplicate ? r.name + " (" + r.ip + ")" : r.name, r.id));
+            }
+            selector.value = remote.id;
+            selector.onchange = () => show(selector.value);
+            toolbar.appendChild(selector);
+            function iconButton(icon, label, handler) {
+                const button = createButton('<i class="fas fa-' + icon + '" aria-hidden="true"></i>', handler);
+                button.title = label;
+                button.setAttribute("aria-label", label);
+                return button;
+            }
+            toolbar.append(iconButton("plus", "Add Remote", () => editor()), iconButton("edit", "Edit Remote", () => editor(remote)));
+
+            // Preserve rapid navigation taps in order, discarding stale presses on disconnect.
+            let queue = [], busy = false;
+            async function press(action) {
+                if( queue.length >= 12 ) return;
+                queue.push(action);
+                if( busy ) return;
+                busy = true;
+                status.textContent = "";
+                try {
+                    while( queue.length && !signal.aborted ) await request({id: remote.id, action: queue.shift()}, signal);
+                } catch(err) {
+                    queue = [];
+                    if( !signal.aborted ) notify(err.message);
+                } finally { busy = false; }
+            }
+            function control(parent, action, label, icon) {
+                const handler = () => press(action);
+                const button = icon ? iconButton(icon, label, handler) : createButton(label, handler);
+                button.dataset.command = action;
+                parent.appendChild(button);
+                return button;
+            }
+            const power = row("tv-power");
+            const on = control(power, "wake", "Power On");
+            on.disabled = !canWake(remote);
+            control(power, "powerOff", "Power Off");
+            if( on.disabled ) status.textContent = "Edit this remote and enter the TV’s MAC address to enable wake.";
+            const nav = row();
+            control(nav, "back", "Back", "reply");
+            control(nav, "home", "Home", "home");
+            control(nav, "menu", remote.type === "roku" ? "Options" : "Menu", remote.type === "roku" ? "asterisk" : "bars");
+
+            const center = row("tv-center");
+            function rocker(action, label, name) {
+                const box = document.createElement("div");
+                box.className = "tv-rocker";
+                control(box, action + "Up", name + " Up", "plus");
+                box.appendChild(document.createElement("span")).textContent = label;
+                control(box, action + "Down", name + " Down", "minus");
+                center.appendChild(box);
+            }
+            rocker("volume", "Vol", "Volume");
+            const pad = document.createElement("div");
+            pad.className = "tv-pad";
+            center.appendChild(pad);
+            control(pad, "up", "Up", "chevron-up");
+            control(pad, "left", "Left", "chevron-left");
+            control(pad, "select", "OK");
+            control(pad, "right", "Right", "chevron-right");
+            control(pad, "down", "Down", "chevron-down");
+            rocker("channel", "Ch", "Channel");
+
+            const playback = row();
+            control(playback, "mute", "Mute", "volume-xmark");
+            if( remote.type !== "bravia" ) control(playback, "rewind", "Rewind", "backward");
+            if( remote.type === "roku" ) {
+                const play = control(playback, "playPause", "Play / Pause", "play");
+                play.innerHTML += '<i class="fas fa-pause" aria-hidden="true"></i>';
+            } else {
+                control(playback, "play", "Play", "play");
+                control(playback, "pause", "Pause", "pause");
+            }
+            if( remote.type !== "bravia" ) control(playback, "forward", "Fast Forward", "forward");
+            const more = row();
+            if( remote.type !== "roku" ) control(more, "input", "Input");
+            if( remote.type !== "webos" ) {
+                const sources = document.createElement("select");
+                sources.setAttribute("aria-label", "Select Input");
+                sources.add(new Option(remote.type === "roku" ? "Input" : "HDMI", ""));
+                for( let i = 1; i <= 4; i++ ) sources.add(new Option("HDMI " + i, "hdmi" + i));
+                if( remote.type === "roku" ) sources.add(new Option("Live TV", "tuner"));
+                sources.onchange = () => {
+                    if( sources.value ) press(sources.value);
+                    sources.selectedIndex = 0;
+                };
+                more.appendChild(sources);
+            }
+            if( remote.type !== "roku" ) {
+                const numbers = row("tv-numbers");
+                numbers.hidden = true;
+                for( const digit of "1234567890" ) control(numbers, digit, digit);
+                const toggle = createButton("123", () => {
+                    numbers.hidden = !numbers.hidden;
+                    toggle.setAttribute("aria-expanded", String(!numbers.hidden));
+                    if( !numbers.hidden ) numbers.scrollIntoView({block: "nearest"});
+                });
+                toggle.setAttribute("aria-label", "Number Pad");
+                toggle.setAttribute("aria-expanded", "false");
+                more.appendChild(toggle);
+            }
+        }
+
+        form.onkeydown = e => {
+            if( e.key === "Escape" ) { e.stopPropagation(); closeModal(); }
+        };
+        launchModal(form, () => {
+            onListChanged = null;
+            pending.abort();
+        });
+        if( !form.parentElement ) return;
+        form.parentElement.classList.add("tv-modal");
+        form.tabIndex = -1;
+        form.focus({preventScroll: true});
+        status.textContent = "Loading remotes…";
+        const loaded = await refresh();
+        if( pending.signal.aborted ) return;
+        if( !loaded ) {
+            notify("Could not load the TV remotes. Reopen Remotes to try again.");
+            return;
+        }
+        show();
+    }
+
+    return {open, list, canWake, wake, powerOff, refresh, changed};
+})();

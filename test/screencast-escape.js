@@ -1,0 +1,124 @@
+"use strict";
+
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+const puppeteer = require("puppeteer");
+const ScreencastInputQueue = require("../src/lib/screencast-input");
+
+async function run() {
+    const appWindow = process.env.GS_TEST_APP_WINDOW === "1";
+    const browser = await puppeteer.launch({
+        executablePath: process.env.CHROME_BIN || (fs.existsSync("/usr/bin/google-chrome") ? "/usr/bin/google-chrome" : puppeteer.executablePath()),
+        headless: !appWindow, defaultViewport: null,
+        args: ["--no-sandbox", "--no-proxy-server", ...(appWindow ? ["--app=about:blank", "--start-fullscreen"] : [])]
+    });
+    try {
+        const page = (await browser.pages())[0] || await browser.newPage();
+        await page.setRequestInterception(true);
+        page.on("request", req => req.respond({contentType: "text/html",
+            body: '<button id="quit-game">Quit</button><button id="full">Fullscreen</button>'}));
+        await page.goto("http://guystation.invalid/");
+        await page.addScriptTag({path: require.resolve("../assets/index.js")});
+        await page.bringToFront();
+        await page.evaluate(() => {
+            window.quitCount = window.snapCount = 0;
+            goToPlayingGame = () => snapCount++;
+            document.querySelector("#quit-game").onclick = () => quitCount++;
+            document.querySelector("#full").onclick = () => document.documentElement.requestFullscreen();
+            enableControls();
+        });
+        const session = await page.target().createCDPSession();
+        const mode = async () => (await session.send("Browser.getWindowForTarget")).bounds.windowState;
+        if (appWindow) {
+            await page.waitForFunction(() => matchMedia("(display-mode: fullscreen)").matches, {timeout: 5000});
+            assert.strictEqual(await mode(), "fullscreen");
+        } else {
+            await page.click("#full");
+            await page.waitForFunction(() => !!document.fullscreenElement);
+        }
+        const native = [], errors = [];
+        let homes = 0, mapped = false;
+        const host = vm.createContext({
+            menuPage: page, currentEmulator: null, fullscreenPip: false, hookLocked: false,
+            screencastKeyboardWrite: Promise.resolve(), screencastMenuEscapes: new Set(),
+            screencastInputQueues: new Map(), ScreencastInputQueue,
+            screencastModifierKeycodes: {}, headlessSession: false, XKB_MODIFIERS: {},
+            x11InputNames: require("../src/lib/x11map").inputNames, process,
+            execFile: async (program, args) => native.push([program, ...args]),
+            goHome: async () => { homes++; }, switch2Stream: {consumesMappedEscape: async () => mapped},
+            console: {error: err => errors.push(err)}
+        });
+        const code = fs.readFileSync(require.resolve("../src/index.js"), "utf8");
+        for (const name of ["homeFromEscape", "performScreencastButtons", "queueScreencastKeys", "screencastEscape",
+            "writeScreencastKeys", "queueScreencastEvent", "endScreencastInput"]) {
+            vm.runInContext(code.match(new RegExp("^(?:async )?function " + name + "\\([^]*?^\\}", "m"))[0], host);
+        }
+        async function press(down, keys = [27], viewer = "one") {
+            await host.performScreencastButtons(keys, down, undefined, undefined, viewer);
+            await host.screencastKeyboardWrite;
+        }
+        const counts = () => page.evaluate(() => [snapCount, quitCount, escapeDown !== null]);
+        await press(true, [27, 65]);
+        await press(false, [27, 65]);
+        await press(true);
+        await press(false);
+        assert.deepStrictEqual(await counts(), [2, 1, false], "menu double tap");
+        assert.deepStrictEqual(native.splice(0), [["xdotool", "keydown", "--delay", "0", "a"],
+            ["xdotool", "keyup", "--delay", "0", "a"]]);
+        await page.evaluate(() => { QUIT_TIME = 100; keysTime = {}; });
+        await press(true);
+        await page.waitForFunction(() => quitCount === 2, {timeout: 2000});
+        await press(false);
+        await page.evaluate(() => { keysTime = {}; QUIT_TIME = 2500; });
+        await press(true);
+        await press(true, [27], "two");
+        await press(false);
+        assert.deepStrictEqual(await counts(), [4, 2, true], "other viewer is still holding Escape");
+        await page.evaluate(() => { disableMenuControls = true; });
+        host.endScreencastInput("two");
+        await host.screencastKeyboardWrite;
+        assert.deepStrictEqual(await counts(), [4, 2, false], "disconnect after a dialog opened");
+        await page.evaluate(() => { disableMenuControls = false; keysTime = {}; });
+        // Disconnect before the asynchronous keydown has completed.
+        await host.performScreencastButtons([27], true, 0, 100, "three");
+        host.endScreencastInput("three");
+        await host.screencastKeyboardWrite;
+        await host.screencastKeyboardWrite;
+        assert.deepStrictEqual(await counts(), [5, 2, false]);
+        host.currentEmulator = true;
+        await page.evaluate(() => { window.isRemoteMediaActive = () => true; });
+        await press(true);
+        await press(false);
+        assert.strictEqual(homes, 1, "server media returns Home");
+        await page.evaluate(() => { window.isRemoteMediaActive = () => false; });
+        host.currentEmulator = {dosMenuRequested: false};
+        await press(true);
+        await press(false);
+        assert.strictEqual(homes, 2, "Escape during DOSBox startup still returns Home");
+        host.currentEmulator = true;
+        await page.evaluate(() => { window.isRemoteMediaActive = () => false; document.hasFocus = () => false; });
+        await press(true);
+        await press(false);
+        assert.strictEqual(homes, 3, "game returns Home");
+        mapped = true;
+        await press(true);
+        await press(false);
+        assert.strictEqual(homes, 3, "Switch 2 Home is consumed by the stream");
+        mapped = false;
+        host.currentEmulator = null;
+        host.fullscreenPip = true;
+        await press(true);
+        await press(false);
+        assert.strictEqual(homes, 4, "fullscreen PiP returns Home");
+        assert.deepStrictEqual(await counts(), [5, 2, false], "gameplay never arms the menu quit timer");
+        assert.deepStrictEqual(errors, []);
+        assert.deepStrictEqual(native, [], "no native Escape down or up");
+        if (appWindow) assert.strictEqual(await mode(), "fullscreen");
+        else assert(await page.evaluate(() => !!document.fullscreenElement));
+    } finally {
+        await browser.close();
+    }
+}
+
+run().catch(error => { console.error(error); process.exitCode = 1; });

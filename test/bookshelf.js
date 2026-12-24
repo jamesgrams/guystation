@@ -2,6 +2,8 @@ const assert = require("assert");
 const fs = require("fs");
 const http = require("http");
 const path = require("path");
+const os = require("os");
+const {createTvRemoteRouter} = require("../src/lib/tv-remotes");
 const express = require("express");
 const puppeteer = require("puppeteer");
 
@@ -214,6 +216,149 @@ async function checkNarrowTitle(page, swipe) {
     await page.waitForSelector(".system.selected .game.selected.children-showing[data-game='Season%20One']");
 }
 
+async function checkSharedRemotes(page, roku, lg) {
+    const context = await page.browser().createIncognitoBrowserContext();
+    try {
+        const other = await context.newPage();
+        const errors = [];
+        other.on("pageerror", error => errors.push(error.message));
+        other.setDefaultTimeout(6000);
+        await other.evaluateOnNewDocument(() => {
+            Object.defineProperty(Navigator.prototype, "getGamepads", {configurable: true, value: () => []});
+        });
+        await other.goto(page.url());
+        await other.waitForSelector(".player-wrapper");
+        await other.waitForFunction(() => tvRemotes.list().length === 2);
+        const shared = await other.evaluate(() => tvRemotes.list());
+        assert.deepStrictEqual(shared.map(r => r.id).sort(), [roku.id, lg.id].sort());
+        assert(shared.every(remote => !("key" in remote)));
+        assert(await other.evaluate(() => !localStorage.guystationTvRemotes && !localStorage.guystationWakeRemote));
+
+        await other.evaluate(() => displaySettings());
+        await other.waitForSelector(".modal-shown #update-settings-button");
+        assert.strictEqual(await other.$eval("#power-off-tv-remote", select => select.value), "");
+        await other.select("#wake-tv-remote", roku.id);
+        await other.select("#power-off-tv-remote", lg.id);
+        await other.click("#update-settings-button");
+        await other.waitForFunction((wake, off) => tvWake.id === wake && tvPowerOff.id === off, {}, roku.id, lg.id);
+        await other.evaluate(() => tvRemotes.open());
+        await other.waitForSelector(".modal-shown .tv-toolbar select");
+        await other.select(".tv-toolbar select", lg.id);
+        const choices = () => [localStorage.guystationWakeRemote, localStorage.guystationLastRemote];
+        assert.deepStrictEqual(await other.evaluate(choices), [roku.id, lg.id]);
+        assert.deepStrictEqual(await page.evaluate(choices), [lg.id, roku.id]);
+        assert.strictEqual(await page.evaluate(() => localStorage.guystationPowerOffRemote), roku.id);
+        assert.strictEqual(await other.evaluate(() => localStorage.guystationPowerOffRemote), lg.id);
+
+        // Delete the first browser's wake target from the second browser. The
+        // first must drop it via the station notification without a page reload.
+        await page.waitForFunction(() => socket && socket.connected);
+        await other.click('[aria-label="Edit Remote"]');
+        other.once("dialog", dialog => dialog.accept());
+        await other.click(".tv-manage button:last-child");
+        await other.waitForFunction(() => tvRemotes.list().length === 1);
+        await page.waitForFunction(() => tvRemotes.list().length === 1 && !tvWake.id && !localStorage.guystationWakeRemote);
+        assert.strictEqual(await other.evaluate(() => tvWake.id), roku.id);
+        assert(await other.evaluate(() => !tvPowerOff.id && !localStorage.guystationPowerOffRemote));
+        assert.strictEqual(await page.evaluate(() => tvPowerOff.id), roku.id);
+
+        // A browser upgrading from local-only remotes has one duplicate and
+        // one new TV. Both preferences must follow their assigned server IDs.
+        await other.evaluate(roku => {
+            const duplicate = {...roku, id: "101-102-103-104"};
+            const added = {id: "201-202-203-204", name: "Office", ip: "192.168.1.43",
+                type: "bravia", key: "fixture-psk", mac: ""};
+            localStorage.guystationTvRemotes = JSON.stringify([duplicate, added]);
+            localStorage.guystationWakeRemote = duplicate.id;
+            localStorage.guystationLastRemote = added.id;
+        }, roku);
+        await other.reload();
+        await other.waitForSelector(".player-wrapper");
+        await other.waitForFunction(() => !localStorage.guystationTvRemotes && tvRemotes.list().length === 2);
+        const imported = await other.evaluate(() => tvRemotes.list().find(r => r.name === "Office"));
+        assert(imported && imported.id !== "201-202-203-204" && !("key" in imported));
+        assert.deepStrictEqual(await other.evaluate(choices), [roku.id, imported.id]);
+        assert.strictEqual(await other.evaluate(() => tvWake.id), roku.id);
+        await page.waitForFunction(id => tvRemotes.list().some(remote => remote.id === id), {}, imported.id);
+        assert(await page.evaluate(() => !localStorage.guystationWakeRemote && !localStorage.guystationTvRemotes));
+        assert.deepStrictEqual(errors, []);
+    } finally {
+        await context.close();
+    }
+}
+
+async function checkTvRemotes(page) {
+    await page.setViewport({width: 390, height: 844, isMobile: true, hasTouch: true});
+    await page.reload();
+    await page.waitForSelector(".player-wrapper");
+    async function press(action, id) {
+        const response = page.waitForResponse(res => res.url().endsWith("/tv-remote") &&
+            JSON.parse(res.request().postData()).action === action);
+        await page.tap('[data-command="' + action + '"]');
+        const result = await response;
+        assert(result.ok());
+        assert.deepStrictEqual(JSON.parse(result.request().postData()), {action, id});
+    }
+    await page.tap(".player-wrapper");
+    await page.waitForFunction(() => document.querySelector("#functions").getBoundingClientRect().right <= innerWidth);
+    await page.tap("#tv-remotes");
+    await page.waitForSelector(".modal-shown #tv-ip");
+    assert.strictEqual(await page.$eval("#tv-type", select => select.options[0].text), "Roku TV");
+    await page.type("#tv-name", "Den");
+    await page.type("#tv-ip", "192.168.1.41");
+    await page.tap(".tv-editor button[type=submit]");
+    await page.waitForSelector(".tv-toolbar");
+    const roku = await page.evaluate(() => tvRemotes.list().find(r => r.type === "roku"));
+    assert.strictEqual(roku.name, "Den");
+    await press("volumeUp", roku.id);
+    await page.tap('[aria-label="Add Remote"]');
+    await page.select("#tv-type", "webos");
+    await page.type("#tv-name", "Living room");
+    await page.type("#tv-ip", "192.168.1.42");
+    await page.tap(".tv-editor button[type=submit]");
+    await page.waitForSelector(".tv-toolbar");
+    assert.strictEqual(await page.$eval(".tv-numbers", el => el.offsetHeight), 0);
+    const lg = await page.evaluate(() => tvRemotes.list().find(r => r.type === "webos"));
+    assert.strictEqual(lg.mac, "10:20:30:40:50:60");
+    await press("select", lg.id);
+    await page.select(".tv-toolbar select", roku.id);
+    assert(await page.$('[data-command="playPause"]'));
+    assert(await page.$eval(".modal", el => el.scrollWidth === el.clientWidth));
+    await page.tap(".tv-close");
+    await page.waitForFunction(() => !document.querySelector(".dying-modal"));
+    await page.tap("#power-options");
+    await page.waitForSelector(".modal-shown #open-settings");
+    await page.tap("#open-settings");
+    await page.waitForSelector("#update-settings-button");
+    assert.strictEqual(await page.$eval("#wake-tv-remote", el => el.closest("label").querySelector("span").textContent.trim()),
+        "Wake TV on Controller Press");
+    assert.strictEqual(await page.$eval("#power-off-tv-remote", el => el.closest("label").querySelector("span").textContent.trim()),
+        "Power Off TV When All Controllers Disconnect");
+    assert.strictEqual(await page.$eval("#dedicated-menu-window", el => el.closest("label").textContent.trim()),
+        "Dedicated Menu Window");
+    await page.select("#wake-tv-remote", lg.id);
+    await page.select("#power-off-tv-remote", roku.id);
+    await page.tap("#update-settings-button");
+    await page.waitForFunction(id => localStorage.guystationWakeRemote === id, {}, lg.id);
+    await page.reload();
+    await page.waitForSelector(".player-wrapper");
+    await page.waitForFunction(id => tvRemotes.list().length === 2 && tvWake.id === id, {}, lg.id);
+    assert.strictEqual(await page.evaluate(() => tvPowerOff.id), roku.id);
+    const poweredOff = page.waitForResponse(res => res.url().endsWith("/tv-remote") &&
+        JSON.parse(res.request().postData()).action === "powerOff");
+    await page.evaluate(() => {
+        const now = performance.now();
+        powerOffTvOnDisconnect([{id: "Local controller", connected: true}], true, now);
+        powerOffTvOnDisconnect([], true, now + 1);
+        powerOffTvOnDisconnect([], true, now + 1 + TV_DISCONNECT_DELAY_MS);
+    });
+    const response = await poweredOff;
+    assert(response.ok());
+    assert.deepStrictEqual(JSON.parse(response.request().postData()), {id: roku.id, action: "powerOff"});
+    assert(await page.evaluate(() => !localStorage.guystationTvRemotes));
+    await checkSharedRemotes(page, roku, lg);
+}
+
 async function run() {
     const launches = [];
     const stationSettings = {windowed: false, dedicatedMenuWindow: false, motionDetectGame: null};
@@ -222,6 +367,16 @@ async function run() {
     const app = express();
     const server = http.createServer(app);
     const io = require("socket.io")(server);
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "gs-tv-browser-"));
+    const file = path.join(directory, "tv-remotes.json");
+    // Use the real shared list and notification path, substituting only the TVs.
+    app.use("/tv-remote", createTvRemoteRouter(file, () => io.emit("tv-remotes-changed"), (remote, action) => {
+        if (remote.type === "webos") {
+            if (action === "pair") return {key: "fixture-pairing", mac: "10:20:30:40:50:60"};
+            assert.strictEqual(remote.key, "fixture-pairing");
+        }
+        return {mac: "02:11:22:33:44:55"};
+    }));
     const status = {status: "success", fullscreenPip: false};
     function getResponse(url) {
         if (url.startsWith("/data")) return Object.assign({systems, systemsDictHash: "fixture",
@@ -627,7 +782,7 @@ async function run() {
         await settleScroll("#systems", "scrollTop");
         assert.deepStrictEqual(await selected(), beforeDialogWheel);
         assert.strictEqual(await page.$eval("#classic-view", el => el.checked), false);
-        assert.strictEqual(await page.$eval("#classic-view", el => el.closest("label").textContent.trim()), "Classic view");
+        assert.strictEqual(await page.$eval("#classic-view", el => el.closest("label").textContent.trim()), "Classic View");
         assert.strictEqual(await page.$eval("#require-manual-quit", el => el.checked), false);
         async function editBothScopes() {
             await page.click("#require-manual-quit");
@@ -1458,10 +1613,13 @@ async function run() {
         await checkLaunch(steamLibrary);
         await checkTitleNavigation(page, launches);
         await checkNarrowTitle(page, swipe);
+        await checkTvRemotes(page);
         assert.deepStrictEqual(errors, []);
     } finally {
         if (browser) await browser.close();
         await new Promise(resolve => io.close(resolve));
+        if (fs.existsSync(file)) fs.unlinkSync(file);
+        fs.rmdirSync(directory);
     }
 }
 

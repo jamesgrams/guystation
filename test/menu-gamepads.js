@@ -7,11 +7,13 @@ const pads = [0, 1].map(() => ({buttons: Array(17).fill(0), axes: [0, 0]}));
 const selectedGame = {};
 let now = 0;
 const timers = [];
+const listeners = {};
+function addEventListener(name, callback) { listeners[name] = callback; }
 const client = vm.createContext({
     console,
-    window: {addEventListener() {}, localStorage: {guystationMenuView: "classic"}},
+    window: {addEventListener, localStorage: {guystationMenuView: "classic"}},
     document: {
-        addEventListener() {}, hasFocus: () => true,
+        addEventListener, hasFocus: () => true,
         querySelector: selector => selector === ".system.selected .game.selected" ? selectedGame : null
     },
     navigator: {getGamepads: () => pads, platform: "Linux"},
@@ -121,3 +123,213 @@ client.scrollWheel({deltaY: 80, preventDefault: nativeOnly});
 client.handleTouchStart({touches: [{clientX: 20, clientY: 10}]});
 client.handleTouchMove({touches: [{clientX: 90, clientY: 10}]});
 assert.deepStrictEqual(actions, []);
+
+// The local pad can wake a TV while the focus is on an emulator. A remote
+// viewer's virtual pad and stick movement alone must never wake this browser's TV.
+async function checkTvWake() {
+    const wakeRequests = [];
+    const remotes = [{id: "den", ready: true}, {id: "loft", ready: false}];
+    const settle = () => new Promise(resolve => setImmediate(resolve));
+    let finish, fail;
+    client.window.tvRemotes = {
+        list: () => remotes, canWake: remote => remote.ready,
+        wake: id => {
+            wakeRequests.push(id);
+            return new Promise((resolve, reject) => { finish = resolve; fail = reject; });
+        }
+    };
+    client.document.hasFocus = () => false;
+    client.window.localStorage.guystationWakeRemote = "den";
+    client.syncTvWakeSettings();
+    pads[0] = {id: "GuyStation Gamepad", buttons: [1], axes: []};
+    pads[1] = {id: "Local", buttons: [0, {pressed: false}], axes: [1]};
+    poll(1200);
+    assert.deepStrictEqual(wakeRequests, []);
+    pads[1].buttons[1].pressed = true;
+    poll(1210);
+    pads[1].buttons[0] = 1;
+    poll(12200);
+    assert.deepStrictEqual(wakeRequests, ["den"], "no overlapping requests");
+    finish();
+    await settle();
+    poll(13000);
+    assert.deepStrictEqual(wakeRequests, ["den"], "a held button only wakes once");
+    function tap(now) {
+        pads[1].buttons[0] = 0;
+        poll(now - 10);
+        pads[1].buttons[0] = 1;
+        poll(now);
+    }
+    tap(14000);
+    finish();
+    await settle();
+    tap(23900);
+    assert.strictEqual(wakeRequests.length, 2, "coalesce during a short cooldown");
+    tap(24000);
+    assert.strictEqual(wakeRequests.length, 3, "pressing during cooldown does not extend it");
+    const warnings = [];
+    client.console = {warn: (...args) => warnings.push(args)};
+    fail(new Error("offline"));
+    await settle();
+    client.console = console;
+    assert.strictEqual(warnings.length, 1);
+    tap(24200);
+    assert.strictEqual(wakeRequests.length, 4, "after a failed wake the next press can retry immediately");
+    finish();
+    await settle();
+    client.window.localStorage.guystationWakeRemote = "loft";
+    client.syncTvWakeSettings();
+    poll(25000);
+    assert.strictEqual(wakeRequests.length, 4, "an ineligible remote cannot wake");
+    remotes[1].ready = true;
+    client.syncTvWakeSettings();
+    pads[1] = null;
+    poll(25100);
+    pads[3] = {id: "Second local", buttons: [1], axes: []};
+    poll(25200);
+    assert.deepStrictEqual(wakeRequests, ["den", "den", "den", "den", "loft"], "a new local pad wakes the selected TV immediately");
+    finish();
+    await settle();
+    delete client.window.localStorage.guystationWakeRemote;
+    client.syncTvWakeSettings();
+    pads[3].buttons[0] = 0;
+    poll(45000);
+    pads[3].buttons[0] = 1;
+    poll(45100);
+    assert.strictEqual(wakeRequests.length, 5, "Off disables wake");
+}
+
+async function checkTvPowerOff() {
+    const requests = [];
+    const remotes = [{id: "den", ready: true}, {id: "loft", ready: false}];
+    const settle = () => new Promise(resolve => setImmediate(resolve));
+    const step = (ms = 10) => poll(now + ms);
+    const local = index => ({id: "Local", index, buttons: [0], axes: []});
+    const disconnect = index => {
+        const gamepad = pads[index];
+        pads[index] = null;
+        listeners.gamepaddisconnected({gamepad: {...gamepad, connected: false}});
+    };
+    client.window.tvRemotes = {
+        list: () => remotes, canWake: remote => remote.ready,
+        powerOff: async id => { requests.push(["off", id]); },
+        wake: async id => { requests.push(["wake", id]); }
+    };
+    client.disableMenuControls = true;
+    client.document.hasFocus = () => true;
+    pads.length = 0;
+    pads[0] = {id: "GuyStation Gamepad", index: 0, buttons: [1], axes: []};
+    client.localStorage.guystationPowerOffRemote = "loft";
+    client.syncTvWakeSettings();
+    step();
+    disconnect(0);
+    step(3000);
+    assert.deepStrictEqual(requests, [], "an empty browser or a virtual pad disconnect cannot turn off a TV");
+
+    pads[1] = local(1);
+    pads[3] = local(3);
+    step();
+    disconnect(1);
+    step(3000);
+    disconnect(3);
+    step(1000);
+    pads[1] = local(1);
+    listeners.gamepadconnected({gamepad: pads[1]});
+    step(3000);
+    assert.deepStrictEqual(requests, [], "a remaining or quickly reconnected controller keeps the TV on");
+    pads[1] = null;
+    step();
+    step(2000);
+    await settle();
+    step(5000);
+    assert.deepStrictEqual(requests.splice(0), [["off", "loft"]], "a focused poll can detect the last disconnect, even for TVs without wake");
+
+    pads[1] = local(1);
+    step();
+    client.document.hasFocus = () => false;
+    listeners.blur();
+    pads[1] = null;
+    step(2000);
+    client.document.hasFocus = () => true;
+    step(2000);
+    step(2000);
+    pads[1] = local(1);
+    step();
+    client.document.hidden = true;
+    listeners.visibilitychange();
+    pads[1] = null;
+    step(2000);
+    client.document.hidden = false;
+    listeners.visibilitychange();
+    step(2000);
+    step(2000);
+    pads[1] = local(1);
+    step();
+    client.navigator.getGamepads = () => { throw Object.assign(new Error(), {name: "SecurityError"}); };
+    step();
+    step(2000);
+    client.navigator.getGamepads = () => pads;
+    pads[1] = null;
+    step();
+    step(2000);
+    assert.deepStrictEqual(requests, [], "losing focus, visibility or Gamepad API access cannot turn off a TV");
+
+    pads[1] = local(1);
+    step();
+    disconnect(1);
+    client.localStorage.guystationPowerOffRemote = "den";
+    client.localStorage.guystationWakeRemote = "den";
+    client.syncTvWakeSettings();
+    step(2000);
+    assert.deepStrictEqual(requests, [], "changing the preference cancels a pending disconnect");
+    pads[1] = local(1);
+    pads[1].buttons[0] = 1;
+    step();
+    await settle();
+    client.document.hasFocus = () => false;
+    listeners.blur();
+    disconnect(1);
+    step(2000);
+    await settle();
+    pads[1] = local(1);
+    pads[1].buttons[0] = 1;
+    step();
+    await settle();
+    assert.deepStrictEqual(requests.splice(0), [["wake", "den"], ["off", "den"], ["wake", "den"]],
+        "an explicit disconnect works during a game and the next press wakes immediately");
+    disconnect(1);
+    remotes.shift();
+    client.syncTvWakeSettings();
+    step(2000);
+    assert.deepStrictEqual(requests, [], "removing the selected TV cancels a pending disconnect");
+
+    // A Wii U Pro can connect on A without Chrome seeing that A. In this case
+    // Linux reports the connection well before the first browser button event.
+    pads.length = 0;
+    remotes[0].ready = true;
+    client.localStorage.guystationPowerOffRemote = "loft";
+    client.localStorage.guystationWakeRemote = "loft";
+    client.syncTvWakeSettings();
+    client.localTvGamepadsChanged({count: 0, initial: true, bluetoothConnected: false});
+    step(3000);
+    assert.deepStrictEqual(requests, [], "a fresh server menu never changes TV power");
+    client.localTvGamepadsChanged({count: 1, initial: false, bluetoothConnected: true});
+    await settle();
+    assert.deepStrictEqual(requests, [["wake", "loft"]], "the Bluetooth activation press wakes immediately");
+    client.localTvGamepadsChanged({count: 2, initial: false, bluetoothConnected: true});
+    pads[0] = local(0);
+    pads[0].buttons[0] = 1;
+    step();
+    disconnect(0);
+    client.localTvGamepadsChanged({count: 1, initial: false, bluetoothConnected: false});
+    step(3000);
+    assert.deepStrictEqual(requests, [["wake", "loft"]], "a second pad invisible to Chrome keeps the TV on");
+    client.localTvGamepadsChanged({count: 0, initial: false, bluetoothConnected: false});
+    step(2000);
+    await settle();
+    step(3000);
+    assert.deepStrictEqual(requests, [["wake", "loft"], ["off", "loft"]], "one power off after the last Linux disconnect");
+    client.localTvGamepadsChanged(null);
+}
+
+checkTvWake().then(checkTvPowerOff).catch(err => { console.error(err); process.exitCode = 1; });

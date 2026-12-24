@@ -16,10 +16,10 @@ sudo bash -c "echo -e \"\n\n$USER ALL=(ALL) NOPASSWD: ALL\" >> /etc/sudoers"
 # Switch to home directory
 cd ~
 
-# Install nodejs
+# Install Node.js and Python for GuyStation and its device helpers
 sudo apt-get -y install curl
 curl -sL https://deb.nodesource.com/setup_12.x | sudo sh
-sudo apt-get -y install nodejs
+sudo apt-get -y install nodejs python3
 sudo npm install -g npm@latest --force
 
 # Install git

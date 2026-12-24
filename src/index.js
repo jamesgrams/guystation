@@ -13,6 +13,8 @@ const { findLaunchRom, selectSaveLink, readMetadataFile, updateMetadataFile } = 
 const {createMediaPreviews} = require("./lib/media-previews");
 const {createPipVideo} = require("./lib/pip-video");
 const {createSwitch2Stream} = require("./lib/switch2-stream");
+const {createTvRemoteRouter} = require("./lib/tv-remotes");
+const {watchLocalTvGamepads} = require("./lib/local-tv-gamepads");
 const {createSteamLibrary} = require("./lib/steam-library");
 const {launchSteamSession, launchSteamLibrary} = require("./lib/steam-session");
 const {eligibleMediaVideo} = require("./lib/media-video");
@@ -497,9 +499,11 @@ let currentTwitchRequest = 0;
 let expressStatic = null;
 let expressDynamic = null;
 let socketsServer = null;
+let localTvGamepads;
 let pcUnpacking = false;
 let streamIsFetching = false;
 const screencastInputQueues = new Map();
+const screencastMenuEscapes = new Set();
 let screencastKeyboardWrite = Promise.resolve();
 let screencastModifierKeycodes;
 
@@ -527,7 +531,9 @@ let ppssppControllersMap;
 const app = express();
 const staticApp = express();
 const switch2Stream = createSwitch2Stream(active => io.emit("switch2-controller-active", active), undefined, goHome);
+const tvRemoteRouter = createTvRemoteRouter(path.join(WORKING_DIR, "tv-remotes.json"), () => io.emit("tv-remotes-changed"));
 for( const router of [app, staticApp] ) router.use("/stream/switch2", switch2Stream.router);
+for( const router of [app, staticApp] ) router.use("/tv-remote", tvRemoteRouter);
 
 // Middleware to allow cors from any origin
 app.use(function(req, res, next) {
@@ -1433,6 +1439,22 @@ async function startGuystation() {
     IP = await getIp();
     await getData(true);
     await launchBrowser();
+    // Only this machine's menu owns its physical controllers and TV choices.
+    // A Bluetooth pad can use its first press to connect before Chrome sees it.
+    let localPads;
+    function reportPads(state) {
+        if( stoppingGuystation || !menuPage || menuPage.isClosed() ) return;
+        menuPage.evaluate(snapshot => {
+            if( typeof localTvGamepadsChanged === "function" ) localTvGamepadsChanged(snapshot);
+        }, state).catch(() => {}); // A reload gets a fresh baseline on load.
+    }
+    localTvGamepads = watchLocalTvGamepads(state => {
+        localPads = state;
+        reportPads(state);
+    });
+    menuPage.on("load", () => {
+        if( localPads ) reportPads({count: localPads.count, initial: true, bluetoothConnected: false});
+    });
     socketsServer = server.listen(SOCKETS_PORT);
     expressDynamic = app.listen(PORT);
     if( process.argv.indexOf(CHROMIUM_ARG) === -1 ) setMuteMode(MUTE_MODES.none).catch(console.error);
@@ -1446,6 +1468,7 @@ async function startGuystation() {
 async function stopGuystation() {
     if( stoppingGuystation ) return;
     stoppingGuystation = true;
+    if( localTvGamepads ) localTvGamepads.close();
     if( expressStatic ) expressStatic.close();
     if( expressDynamic ) expressDynamic.close();
     await switch2Stream.stop();
@@ -6387,21 +6410,18 @@ async function saveEzControlsProfiles() {
     return Promise.resolve(false);
 }
 
-// Listen for the "home" button to be pressed
-ioHook.on("keydown", async function(event) {
-    if( event.keycode == ESCAPE_KEY ) {
-        if( !hookLocked ) {
-            hookLocked = true;
-            // If the menu page is open, but not focused and we're not playing a game or video
-            // that's OK, the user may be using the computer for something else
-            // A glitch may have left them not focused, but usually not
-            try {
-                if( (currentEmulator || fullscreenPip) && !await switch2Stream.consumesMappedEscape() ) await goHome();
-            }
-            catch(err) { console.error(err); }
-            finally { hookLocked = false; }
-        }
+async function homeFromEscape() {
+    if( hookLocked || !(currentEmulator || fullscreenPip) ) return;
+    hookLocked = true;
+    try {
+        if( !await switch2Stream.consumesMappedEscape() ) await goHome();
     }
+    catch(err) { console.error(err); }
+    finally { hookLocked = false; }
+}
+
+ioHook.on("keydown", function(event) {
+    if( event.keycode == ESCAPE_KEY ) homeFromEscape();
 });
 ioHook.start();
 
@@ -6512,7 +6532,13 @@ io.on('connection', function(socket) {
             .catch(err => console.log(err.message));
         if( ack ) pointer.pending.then(() => ack());
     });
-    socket.on("disconnect", () => stopScreencastPointer(socket.id));
+    socket.on("disconnect", () => {
+        stopScreencastPointer(socket.id);
+        // The viewer may leave while its keydown is still waiting for Chrome.
+        if( screencastInputQueues.has(socket.id) || screencastMenuEscapes.has(socket.id) ) {
+            queueScreencastKeys([27], false, socket.id);
+        }
+    });
     // generalized request handler through socket.io
     // body should contain method and url keys
     // https://stackoverflow.com/questions/33090091/is-it-possible-to-call-express-router-directly-from-code-with-a-fake-request
@@ -6941,17 +6967,48 @@ async function performMouse( x, y, button, down ) {
 async function performScreencastButtons( buttons, down, counter, timestamp, id ) {
     queueScreencastEvent( () => {
         const keys = buttons.filter(button => Number.isInteger(button) && x11InputNames[button]);
-        if( keys.length ) {
-            // All viewers share the X11 keyboard, including older clients without sequence numbers.
-            screencastKeyboardWrite = screencastKeyboardWrite.then(() => writeScreencastKeys(keys, down))
-                .catch(err => console.error(err));
-            return screencastKeyboardWrite;
-        }
+        if( keys.length ) return queueScreencastKeys(keys, down, id);
     }, id, counter, timestamp );
     return false;
 }
 
-async function writeScreencastKeys(keys, down) {
+// All viewers share the keyboard, including older clients without sequence numbers.
+function queueScreencastKeys(keys, down, id) {
+    screencastKeyboardWrite = screencastKeyboardWrite.then(() => writeScreencastKeys(keys, down, id))
+        .catch(err => console.error(err));
+    return screencastKeyboardWrite;
+}
+
+async function screencastEscape(down, id) {
+    if( down ) {
+        if( !menuPage || menuPage.isClosed() || screencastMenuEscapes.has(id) ) return;
+        // Escape during play returns Home. Only a press that starts on the menu
+        // participates in the menu's double-tap and hold-to-quit shortcuts.
+        if( fullscreenPip || (currentEmulator && currentEmulator.dosMenuRequested === false) ||
+            !await menuPage.evaluate(() => document.hasFocus() && !isRemoteMediaActive()) ) {
+            return homeFromEscape();
+        }
+        screencastMenuEscapes.add(id);
+        if( screencastMenuEscapes.size > 1 ) return;
+    } else if( !screencastMenuEscapes.delete(id) || screencastMenuEscapes.size ) return;
+    if( !menuPage || menuPage.isClosed() ) return;
+    // A native Escape can dismiss Chrome's fullscreen window before JavaScript
+    // gets the event. Dispatch only inside GuyStation, including the key release.
+    await menuPage.evaluate(pressed => {
+        const target = document.activeElement || document;
+        target.dispatchEvent(new KeyboardEvent(pressed ? "keydown" : "keyup", {
+            key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true, cancelable: true
+        }));
+    }, down);
+}
+
+async function writeScreencastKeys(keys, down, id) {
+    if( keys.includes(27) ) {
+        // A menu reload must not swallow the other keys in a mixed release.
+        await screencastEscape(down, id).catch(err => console.error(err));
+        keys = keys.filter(key => key !== 27);
+        if( !keys.length ) return;
+    }
     if( headlessSession ) {
         // The private Openbox session has no desktop volume-key handler.
         const keyboardKeys = [];
@@ -7021,10 +7078,11 @@ async function performScreencastGamepad( event, id, controllerNum=0, counter, ti
 
 function endScreencastInput(id) {
     let queue = screencastInputQueues.get(id);
+    const release = () => queueScreencastKeys([27], false, id);
     if( queue ) {
         screencastInputQueues.delete(id);
-        queue.end();
-    }
+        queue.end(release);
+    } else release();
 }
 
 async function queueScreencastEvent(action, id, counter, timestamp) {
