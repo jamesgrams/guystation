@@ -1539,37 +1539,81 @@ const shelfNames = { "3ds": "Nintendo 3DS", browser: "Browser", dos: "DOS", gba:
     media: "Media", n64: "Nintendo 64", nds: "Nintendo DS", nes: "NES", ngc: "GameCube", pc: "PC",
     ps1: "PlayStation", ps2: "PlayStation 2", psp: "PSP", sg: "Sega Genesis", snes: "Super Nintendo", steam: "Steam", wii: "Wii" };
 
-function addBookshelfFolder(row, folder) {
+const bookshelfAnimals = [
+    "axolotl", "bear", "bunny", "cat", "cheetah", "cow", "crocodile",
+    "dog", "dolphin", "duck", "elephant", "flamingo", "fox", "frog",
+    "giraffe", "goat", "gorilla", "hedgehog", "hippo", "horse", "kangaroo",
+    "koala", "leopard", "lion", "monkey", "mouse", "octopus", "orca",
+    "otter", "owl", "panda", "parrot", "peacock", "penguin", "peregrine-falcon",
+    "pig", "raccoon", "red-panda", "rhino", "seal", "shark", "sheep",
+    "sloth", "squirrel", "tiger", "toucan", "turtle", "unicorn", "wolf",
+    "zebra"
+];
+const bookshelfColors = [
+    "#ffd274", "#93ddc6", "#ffaf9a", "#acccff", "#d5bcff", "#b7df88", "#ffbad5", "#87d8ed",
+    "#ffb671", "#a6e2dc", "#edb7ef", "#ecdb8c", "#b9bcff", "#f29f9c", "#a4d4ad", "#9ed2ff"
+];
+
+function addBookshelfPlaceholder(tile, system, folders, entry) {
+    // Hash the original library path, including folder boundaries, even on Recent and search shelves.
+    var key = JSON.stringify([system, folders, menuGameTitle(entry)]);
+    var hash = 2166136261;
+    for( var i = 0; i < key.length; i++ ) hash = Math.imul(hash ^ key.charCodeAt(i), 16777619);
+    tile.classList.add("bookshelf-placeholder");
+    tile.style.backgroundColor = bookshelfColors[(hash >>> 16) % bookshelfColors.length];
+    var image = document.createElement("img");
+    image.alt = "";
+    image.loading = "lazy";
+    image.decoding = "async";
+    image.draggable = false;
+    tile.prepend(image);
+    function showAnimal() {
+        image.className = "bookshelf-animal";
+        image.onerror = () => image.remove();
+        image.src = "/assets/animals/" + bookshelfAnimals[(hash >>> 0) % bookshelfAnimals.length] + ".webp";
+    }
+    if( entry.favicon && entry.cover && entry.cover.url ) {
+        image.className = "bookshelf-site-icon";
+        image.onerror = showAnimal;
+        image.src = entry.cover.url;
+    } else showAnimal();
+}
+
+function addBookshelfFolder(row, folder, system, folders) {
     var covers = new Map();
-    var count = 0;
-    function collect(games) {
+    var missing = [];
+    var repeats = [];
+    function collect(games, path) {
         for( var game of Object.values(games || {}) ) {
-            if( game.isFolder ) collect(game.games);
-            else {
-                count++;
-                if( game.cover && game.cover.url ) covers.set(game.cover.url, !!game.favicon);
-            }
+            if( game.isFolder ) collect(game.games, path.concat(game.game));
+            else if( !game.cover || !game.cover.url ) {
+                if( missing.length < 3 ) missing.push({game, path});
+            } else if( covers.has(game.cover.url) ) {
+                if( repeats.length < 2 ) repeats.push({game, path});
+            } else covers.set(game.cover.url, {game, path});
             if( covers.size === 3 ) break;
         }
     }
-    collect(folder.games);
+    collect(folder.games, folders.concat(folder.game));
     var stack = document.createElement("span");
     stack.className = "bookshelf-stack";
     stack.setAttribute("aria-hidden", "true");
-    var urls = Array.from(covers.keys());
-    for( var i = 0; i < Math.max(1, Math.min(3, count)); i++ ) {
-        var layer = document.createElement("span");
+    // Prefer distinct artwork while keeping a stack for games with the same site icon.
+    var previews = Array.from(covers.values()).concat(missing, repeats).slice(0, 3);
+    if( !previews.length ) previews.push({game: folder, path: folders});
+    for( let {game, path} of previews ) {
+        let layer = document.createElement("span");
         layer.className = "bookshelf-layer";
-        if( urls[i] ) {
+        let showPlaceholder = () => addBookshelfPlaceholder(layer, system, path, game);
+        if( !game.favicon && game.cover && game.cover.url ) {
             var image = document.createElement("img");
-            if( covers.get(urls[i]) ) image.className = "bookshelf-site-icon";
             image.alt = "";
             image.loading = "lazy";
             image.decoding = "async";
-            image.onerror = function() { this.remove(); };
-            image.src = urls[i];
+            image.onerror = function() { this.remove(); showPlaceholder(); };
+            image.src = game.cover.url;
             layer.appendChild(image);
-        }
+        } else showPlaceholder();
         stack.appendChild(layer);
     }
     var label = document.createElement("span");
@@ -1580,28 +1624,32 @@ function addBookshelfFolder(row, folder) {
     row.setAttribute("aria-expanded", row.classList.contains("children-showing"));
 }
 
-function addBookshelfCover(row, entry) {
+function addBookshelfCover(row, entry, system, folders) {
     var fallback = document.createElement("span");
     fallback.className = "bookshelf-fallback";
-    fallback.textContent = menuGameTitle(entry);
+    var name = menuGameTitle(entry);
+    var label = document.createElement("span");
+    label.textContent = name;
+    fallback.appendChild(label);
     row.appendChild(fallback);
-    if( !entry.cover || !entry.cover.url ) return;
+    function showPlaceholder() {
+        fallback.hidden = false;
+        if( name.length > 16 ) fallback.classList.add(name.length > 34 ? "long-title" : "medium-title");
+        addBookshelfPlaceholder(fallback, system, folders, entry);
+    }
+    if( entry.favicon || !entry.cover || !entry.cover.url ) return showPlaceholder();
     var image = document.createElement("img");
-    image.className = entry.favicon ? "bookshelf-site-icon" : "bookshelf-cover";
+    image.className = "bookshelf-cover";
     image.alt = "";
     image.loading = "lazy";
     image.decoding = "async";
-    if( entry.favicon ) row.classList.add("bookshelf-website");
-    else {
-        if( entry.cover.width > 0 && entry.cover.height > 0 ) row.style.setProperty("--cover-ratio", entry.cover.width / entry.cover.height);
-        fallback.hidden = true;
-    }
+    if( entry.cover.width > 0 && entry.cover.height > 0 ) row.style.setProperty("--cover-ratio", entry.cover.width / entry.cover.height);
+    fallback.hidden = true;
     image.onerror = function() {
-        fallback.hidden = false;
-        row.classList.remove("bookshelf-website");
         row.style.removeProperty("--cover-ratio");
         if( row.folderBackground ) row.folderBackground.style.removeProperty("--cover-ratio");
         image.remove();
+        showPlaceholder();
     };
     row.insertBefore(image, fallback);
     image.src = entry.cover.url;
@@ -1656,8 +1704,8 @@ function prepareBookshelf(shelf, track, system, title) {
         var context = (shortcutSystem ? [shelfNames[shortcutSystem] || shortcutSystem] : []).concat(folders).join(" › ");
         row.setAttribute("aria-label", (entry.isFolder ? "Folder, " : "") + name + (context ? ", " + context : "") +
             (entry.playing ? ", Now playing" : ""));
-        if( entry.isFolder ) addBookshelfFolder(row, entry);
-        else addBookshelfCover(row, entry);
+        if( entry.isFolder ) addBookshelfFolder(row, entry, shortcutSystem || system, folders);
+        else addBookshelfCover(row, entry, shortcutSystem || system, folders);
         if( folders.length && !currentSearch && !shortcutSystem ) {
             var background = document.createElement("span");
             background.className = "bookshelf-folder-background";

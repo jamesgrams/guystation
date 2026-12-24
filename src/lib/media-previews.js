@@ -39,7 +39,7 @@ function createMediaPreviews(directory, onChange, lookup = lookupTmdb, verify = 
         if (system === "media") {
             if (typeof itemTitle !== "string") return;
             const title = itemTitle.normalize("NFKC").trim().replace(/\s+/g, " ");
-            if (!title) return;
+            if (!title || /^workout$/i.test(title)) return;
             candidate = {type: "either", title};
             identity = ["media", title.toLowerCase()];
         } else {

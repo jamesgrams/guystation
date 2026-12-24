@@ -108,6 +108,72 @@ async function checkBookshelfHeader(page) {
     }
 }
 
+async function checkAnimalCovers(page) {
+    const files = fs.readdirSync(path.join(assets, "animals")).filter(name => name.endsWith(".webp"));
+    assert.strictEqual(files.length, 50);
+    assert.deepStrictEqual(await page.evaluate(() => bookshelfAnimals.map(name => name + ".webp").sort()), files.sort());
+    await page.evaluate(async files => {
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = 32;
+        const context = canvas.getContext("2d", {willReadFrequently: true});
+        for (const file of files) {
+            const image = new Image();
+            image.src = "/assets/animals/" + file;
+            await image.decode();
+            context.clearRect(0, 0, 32, 32);
+            context.drawImage(image, 0, 0, 32, 32);
+            const pixels = context.getImageData(0, 0, 32, 32).data;
+            const alpha = pixels.filter((_, i) => i % 4 === 3);
+            // Thumbnail resampling and antialiasing can leave near-opaque pixels.
+            if (!alpha.some(value => value < 8) || !alpha.some(value => value > 245)) {
+                throw new Error(file + " needs both art and transparency");
+            }
+        }
+    }, files);
+
+    // Vary one component at a time. A single pair of titles can legitimately
+    // collide, so check for variety across a group instead.
+    const art = await page.evaluate(() => {
+        const systems = ["nes", "snes", "gba", "media", "browser"];
+        const names = ["Bird", "Fox", "Cat", "Dog", "Owl"];
+        for (const id of systems) systemsDict[id].games.Bird = {game: "Bird"};
+        for (const name of names) {
+            systemsDict.nes.games[name] = {game: name};
+            const parent = "Games " + name;
+            systemsDict.nes.games[parent] = {game: parent, isFolder: true, games: {
+                Inner: {game: "Inner", isFolder: true, games: {Bird: {game: "Bird"}}}
+            }};
+        }
+        const path = ["Games Cat", "Inner"];
+        getGamesInFolder(path, "nes").Bird.lastLaunched = Date.now();
+        rememberLocalLaunch(systemsDict, "nes", "Bird", path);
+        const tile = (system, name, parents = [], layer = ".bookshelf-fallback") => {
+            const row = document.querySelector(`.system[data-system="${system}"] ` +
+                `.bookshelf-game[data-game="${encodeURIComponent(name)}"][data-parents="${parentsArrayToString(parents)}"]`);
+            return [row.querySelector(".bookshelf-animal").getAttribute("src"),
+                getComputedStyle(row.querySelector(layer)).backgroundColor];
+        };
+        redraw();
+        const original = tile("nes", "Bird", path);
+        const folder = tile("nes", "Games Cat", [], ".bookshelf-layer");
+        const recent = ["recent", "local-recent"].map(id => tile(id, "Bird", path));
+        currentSearch = "Bird";
+        redraw(null, null, null, null, null, null, true);
+        const search = tile("nes", "Bird", path);
+        redraw();
+        return {original, folder, recent, search, systems: systems.map(id => tile(id, "Bird")),
+            titles: names.map(name => tile("nes", name)),
+            folders: names.map(name => tile("nes", "Bird", ["Games " + name, "Inner"]))};
+    });
+    assert.deepStrictEqual(art.folder, art.original);
+    assert.deepStrictEqual(art.recent, [art.original, art.original]);
+    assert.deepStrictEqual(art.search, art.original);
+    for (const group of ["systems", "titles", "folders"]) {
+        assert(new Set(art[group].map(([src]) => src)).size > 1, group + " should influence the animal");
+        assert(new Set(art[group].map(([, color]) => color)).size > 1, group + " should influence the background");
+    }
+}
+
 async function checkTitleNavigation(page, launches) {
     const parent = "Archive & Shows > 1";
     const path = ["Folder", parent];
@@ -598,6 +664,17 @@ async function run() {
             return icon && icon.naturalWidth && icon.offsetHeight > 0 && icon.offsetWidth < tile.offsetWidth &&
                 title.innerText === "Bookmark" && title.offsetHeight > 0;
         }, {}, bookmark);
+        assert.strictEqual(await page.$(bookmark + " .bookshelf-animal"), null);
+        const bookmarkColor = await page.$eval(bookmark + " .bookshelf-fallback", el => el.style.backgroundColor);
+        assert(bookmarkColor, "A working website icon should have a colored backdrop");
+        await page.$eval(bookmark + " .bookshelf-site-icon", icon => { icon.src = "/broken-cover.png"; });
+        await page.waitForSelector(bookmark + " .bookshelf-animal");
+        assert.strictEqual(await page.$eval(bookmark + " .bookshelf-fallback", el => el.style.backgroundColor), bookmarkColor);
+        assert(await page.$eval(card("browser", encodeURIComponent(longTitle)) + " .bookshelf-fallback", el => {
+            const image = el.querySelector(".bookshelf-animal"), title = el.querySelector("span");
+            return image.offsetHeight > 0 && title.offsetHeight > 0 && image.offsetTop + image.offsetHeight <= title.offsetTop + 1 &&
+                title.offsetTop + title.offsetHeight <= el.offsetHeight + 1;
+        }), "A long game title should have its own space below the illustration");
         await page.$eval("#systems", (root, value) => { root.scrollTop = value; }, initialScroll);
         assert.deepStrictEqual(await selected(), ["local-recent", null]);
         await page.evaluate(() => document.fonts.ready.then(() => true));
@@ -898,6 +975,7 @@ async function run() {
             const image = document.querySelector(selector + " .bookshelf-cover");
             return image && image.naturalWidth > 0 && image.getBoundingClientRect().height > 0;
         }, {}, card("nes", "Atlas"));
+        assert.strictEqual(await page.$(card("nes", "Atlas") + " .bookshelf-animal"), null);
         const geometry = await page.$eval(scope("nes"), shelf => {
             const covers = shelf.querySelectorAll(".bookshelf-game:not(.hidden)");
             return [covers[0].offsetTop === covers[1].offsetTop, covers[0].offsetLeft < covers[1].offsetLeft,
@@ -910,6 +988,12 @@ async function run() {
             return fallback && !fallback.hidden && getComputedStyle(fallback).display !== "none";
         }, {}, card("nes", "Broken"));
         assert.strictEqual(await page.$eval(card("nes", "Paper") + " .bookshelf-fallback", el => el.innerText), "Paper");
+        for (const name of ["Paper", "Broken"]) {
+            await page.waitForFunction(selector => {
+                const image = document.querySelector(selector + " .bookshelf-animal");
+                return image && image.naturalWidth && image.offsetHeight && image.getAttribute("alt") === "";
+            }, {}, card("nes", name));
+        }
         await page.click(card("nes", "Paper"));
         await checkPointerFocus("nes", "Paper");
         await page.reload();
@@ -1613,6 +1697,7 @@ async function run() {
         await checkLaunch(steamLibrary);
         await checkTitleNavigation(page, launches);
         await checkNarrowTitle(page, swipe);
+        await checkAnimalCovers(page);
         await checkTvRemotes(page);
         assert.deepStrictEqual(errors, []);
     } finally {

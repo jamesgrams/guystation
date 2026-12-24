@@ -76,6 +76,11 @@ async function checkLegacyCache() {
         let updated;
         const change = new Promise(resolve => { updated = resolve; });
         const cached = createMediaPreviews(dir, updated, lookup);
+        // An old match for the generic Media title "Workout" must not resurface or refresh.
+        const workout = createHash("sha256").update(JSON.stringify(["media", "workout"])).digest("hex");
+        await fs.writeFile(path.join(dir, workout + ".jpg"), "old");
+        await fs.writeJson(path.join(dir, workout + ".json"), {checked: 0, preview: previous});
+        assert.ok(!await cached(null, "  WorkOut  ", true, "media"));
         assert.deepStrictEqual(await cached(url, title, false, "browser"), previous);
         assert.deepStrictEqual(requests, []);
         assert.ok(!await cached(url, title, true, "media"));
