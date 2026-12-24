@@ -6790,7 +6790,7 @@ function displaySettings() {
  * Display picture in picture.
  */
 function displayPictureInPicture() {
-    var pipScript = null;
+    var pipBookmark = null;
 
     var form = document.createElement("div");
     form.appendChild( createFormTitle("Picture in Picture") );
@@ -6798,24 +6798,32 @@ function displayPictureInPicture() {
     
     var pipUrlInput = createInput(null, "pip-url-input", "URL: ");
     var pipInputElement = pipUrlInput.querySelector("input");
-    pipInputElement.oninput = function() {pipScript = null;};
+    pipInputElement.oninput = function() { pipBookmark = null; };
     pipInputElement.onchange = pipInputElement.oninput;
     form.appendChild( pipUrlInput );
 
-    var selectedSystem = document.querySelector(".system.selected");
-    var selectedGame = selectedSystem.querySelector(".game.selected:not([data-status])");
-    var addButtonBreak = false;
-    if( selectedSystem && selectedGame && gameSourceSystem(selectedGame) == "media" ) {
-        var selected = getSelectedValues();
-        var path = window.location.protocol + "//localhost/" + ["systems", selected.system, "games"].concat(selected.parents, selected.game, getGamesInFolder(selected.parents, selected.system, true)[selected.game].rom).map(encodeURIComponent).join("/");
-        form.appendChild( createButton("Use Media", function() {
-            pipUrlInput.querySelector("input").value = path;
-            pipScript = null;
-        }) );
-
-        addButtonBreak = true;
+    var selectedGame = document.querySelector(".system.selected .game.selected:not([data-status]):not([data-is-folder])");
+    var selected = selectedGame && getSelectedValues();
+    var useButton;
+    if( selected && (selected.system === "browser" || selected.system === "media") ) {
+        var entry = getGamesInFolder(selected.parents, selected.system, true)[selected.game];
+        if( selected.system === "browser" && entry && entry.siteUrl ) {
+            useButton = createButton("Use Browser", function() {
+                if( this.classList.contains("inactive") ) return;
+                pipInputElement.value = entry.siteUrl;
+                pipBookmark = entry;
+                applyPip();
+            });
+        } else if( selected.system === "media" && entry && entry.rom ) {
+            useButton = createButton("Use Media", function() {
+                if( this.classList.contains("inactive") ) return;
+                pipInputElement.value = window.location.protocol + "//localhost/" + ["systems", selected.system, "games"]
+                    .concat(selected.parents, selected.game, entry.rom).map(encodeURIComponent).join("/");
+            });
+        }
     }
-    if(addButtonBreak) {
+    if( useButton ) {
+        form.appendChild(useButton);
         var buttonBreak = document.createElement("div");
         buttonBreak.classList.add("break");
         buttonBreak.classList.add("clear");
@@ -6837,17 +6845,17 @@ function displayPictureInPicture() {
     stopBreak.classList.add("break");
     form.appendChild(stopBreak);
 
-    form.appendChild( createButton("Apply", function() {
-        if( this.classList.contains("inactive") ) return;
+    function applyPip() {
+        if( applyButton.classList.contains("inactive") ) return;
         form.querySelectorAll("button").forEach( function(el) { el.classList.add("inactive") } );
         
         var muteMode = muteGameInput.checked ? "game" : "browser";
-        var url = pipUrlInput.querySelector("input").value;
+        var url = pipInputElement.value;
         if( url ) {
             makeRequest( "POST", "/pip/start", {
                 url: url,
                 muteMode: muteMode,
-                script: pipScript
+                script: pipBookmark && url === pipBookmark.siteUrl ? pipBookmark.script || null : null
             },
             // don't close pip modal when working with it, since often multiple operations will be done,
             // or we'll want to leave it up on the phone so we can change videos.
@@ -6868,7 +6876,9 @@ function displayPictureInPicture() {
             } );
         }
 
-    } ) );
+    }
+    var applyButton = createButton("Apply", applyPip);
+    form.appendChild(applyButton);
     form.appendChild( createButton("Stop", function() {
         if( this.classList.contains("inactive") ) return;
         form.querySelectorAll("button").forEach( function(el) { el.classList.add("inactive") } );

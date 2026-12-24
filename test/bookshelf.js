@@ -243,6 +243,68 @@ async function checkTitleNavigation(page, launches) {
     assert.deepStrictEqual(launches.slice(originalLaunches), [{system: "nes", game: "Feature", parents: path}]);
 }
 
+async function checkPipSources(page, starts) {
+    const channel = {game: "ESPN", siteUrl: "https://example.invalid/watch?channel=ESPN&live=1",
+        script: ["document.querySelector('button.play').click()"], lastLaunched: Date.now()};
+    await page.evaluate(channel => {
+        systemsDict.browser.games.TV = {game: "TV", isFolder: true, games: {ESPN: channel}};
+        systemsDict.browser.games.Pending = {game: "Pending", status: "downloading", siteUrl: channel.siteUrl};
+    }, channel);
+    async function open(system, game, parents = []) {
+        await page.evaluate(({system, game, parents}) => {
+            const start = generateStartSystem();
+            start.system = system;
+            start.games[system] = {game, parents: parentsArrayToString(parents)};
+            if (system === "recent") start.games[system].sourceSystem = "browser";
+            draw(start);
+            document.getElementById("picture-in-picture").click();
+        }, {system, game, parents});
+        await page.waitForSelector(".modal-shown #pip-url-input");
+        assert.strictEqual(await page.$eval(".system.selected .game.selected", el => decodeURIComponent(el.dataset.game)), game);
+    }
+    async function dismiss() {
+        await page.evaluate(() => closeModal());
+        await page.waitForFunction(() => !document.querySelector(".dying-modal, .modal"));
+    }
+    const press = label => page.$$eval("#pip-form button", (buttons, label) =>
+        buttons.find(button => button.textContent === label).click(), label);
+    async function start(label) {
+        const count = starts.length;
+        await press(label);
+        await page.waitForSelector("#pip-form button.inactive", {hidden: true});
+        assert.strictEqual(starts.length, count + 1, label + " should send one PiP request");
+    }
+    const value = () => page.$eval("#pip-url-input", input => input.value);
+    await open("recent", "ESPN", ["TV"]);
+    await page.$eval("#pip-mute-video-input", input => input.click());
+    await start("Use Browser");
+    assert.strictEqual(await value(), channel.siteUrl);
+    assert.deepStrictEqual(starts, [{url: channel.siteUrl, script: channel.script, muteMode: "browser"}]);
+
+    // A saved channel script must never run on a URL typed into the form.
+    const other = "https://example.invalid/other";
+    await page.$eval("#pip-url-input", input => input.select());
+    await page.keyboard.type(other);
+    await start("Apply");
+    assert.deepStrictEqual(starts[1], {url: other, script: null, muteMode: "browser"});
+    await dismiss();
+
+    await open("browser", "Bookmark");
+    await start("Use Browser");
+    assert.deepStrictEqual(starts[2], {url: systems.browser.games.Bookmark.siteUrl, script: null, muteMode: "game"});
+    await dismiss();
+    for (const game of ["TV", "Pending"]) {
+        await open("browser", game);
+        assert(!await page.$$eval("#pip-form button", buttons => buttons.some(button => button.textContent === "Use Browser")));
+        await dismiss();
+    }
+    await open("media", "Film");
+    await press("Use Media");
+    assert.strictEqual(await value(), "http://localhost/systems/media/games/Film/Film.mp4");
+    assert.strictEqual(starts.length, 3, "Use Media should still wait for Apply");
+    await dismiss();
+}
+
 async function checkNarrowTitle(page, swipe) {
     await page.setViewport({width: 375, height: 667, isMobile: true, hasTouch: true});
     await page.waitForSelector(".system.selected");
@@ -427,6 +489,7 @@ async function checkTvRemotes(page) {
 
 async function run() {
     const launches = [];
+    const pipStarts = [];
     const stationSettings = {windowed: false, dedicatedMenuWindow: false, motionDetectGame: null};
     const stationUpdates = [];
     let rejectSettingsSave = false;
@@ -471,6 +534,11 @@ async function run() {
         res.json(status);
     });
     app.post("/recent", (req, res) => res.json(status));
+    app.post("/pip/start", (req, res) => {
+        const {url, script, muteMode} = req.body;
+        pipStarts.push({url, script: script || null, muteMode});
+        res.json(status);
+    });
     app.put("/settings", (req, res) => {
         stationUpdates.push(req.body.settings);
         if (rejectSettingsSave) return res.status(422).json({status: "failure", message: "Settings save failed"});
@@ -1696,6 +1764,7 @@ async function run() {
         await page.keyboard.press("Enter");
         await checkLaunch(steamLibrary);
         await checkTitleNavigation(page, launches);
+        await checkPipSources(page, pipStarts);
         await checkNarrowTitle(page, swipe);
         await checkAnimalCovers(page);
         await checkTvRemotes(page);
