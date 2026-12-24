@@ -47,10 +47,16 @@ async function run() {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "guystation-steam-api-"));
     const games = ["10", "20"].map(appId => ({appId, name: "Title " + appId, launcher: "native", steamRoot: dir}));
     const windows = new Set(), dispatched = [], focused = [];
-    let allowClose = true, rejectDispatch = false, menuFocus = 0;
+    let allowClose = true, rejectDispatch = false, menuFocus = 0, staleWindow;
     const platform = {
         readAccount: async name => ({name, uid: 1000}),
         async inspectGame(id) {
+            if (id === staleWindow && !windows.has(id)) {
+                staleWindow = null;
+                throw Object.assign(new Error("Command failed: wmctrl -lpGx"), {
+                    stderr: "X Error of failed request:  BadWindow (invalid Window parameter)"
+                });
+            }
             return {alive: windows.has(id), windows: windows.has(id) ? [{id}] : []};
         },
         async inspectLibrary() {
@@ -82,6 +88,7 @@ async function run() {
         readMetadataFile, updateMetadataFile, desktopAccount: {username: "player"}, desktopHome: dir,
         setInterval, clearInterval, setTimeout, pcChangeLoop: null, WATCH_FOLDERS_INTERVAL: 1, UPDATE_PLAYTIME_INTERVAL: 2000,
         currentEmulator: null, currentGame: null, currentSystem: null, currentParentsString: null, currentGameStart: null,
+        stoppingGuystation: false,
         currentPlaytimeInterval: null, recordCurrentPlaytime: null, steamCatalogRevision: null, systemsDict: {},
         catalogPreviewsChanged: false, clientSocketIds: [], hash: require("object-hash"), requestLocked: false,
         sambaOn: false, SEPARATOR: "/", MEDIA: "media", BROWSER: "browser", properResolution: true, dedicatedMenuWindow: true,
@@ -131,7 +138,10 @@ async function run() {
         await request("post", "/launch", {...second, requireManualQuit: true}, 422);
         await request("post", "/launch", {system: "steam", game: null, parents: [], requireManualQuit: true}, 422);
         assert.deepStrictEqual(dispatched, ["10"]);
+        let pauses = 0;
+        state.currentEmulator.pause = async () => { pauses++; return true; };
         assert((await request("post", "/home", {})).didPause);
+        assert.strictEqual(pauses, 1);
         assert.strictEqual(menuFocus, 1);
         assert(windows.has("10"));
         await request("post", "/launch/check", first);
@@ -146,7 +156,14 @@ async function run() {
         assert.deepStrictEqual(dispatched, ["10"]);
         assert(state.currentEmulator.running);
         allowClose = true;
+        // Home keeps the old Steam session alive. Its window can disappear
+        // partway through wmctrl's first listing after the close request.
+        assert((await request("post", "/home", {})).didPause);
+        assert.strictEqual(pauses, 2);
+        staleWindow = first.game;
         const switched = await request("post", "/launch", second);
+        assert.strictEqual(staleWindow, null);
+        assert.deepStrictEqual(dispatched, ["10", "20"]);
         assert.strictEqual(switched.systems.steam.games["10"].playing, undefined);
         assert(switched.systems.steam.games["20"].playing);
         assert.deepStrictEqual([...windows], ["20"]);

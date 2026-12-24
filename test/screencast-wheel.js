@@ -93,17 +93,65 @@ async function checkHost() {
     const host = vm.createContext({
         screencastPointers: new Map([["viewer", pointer]]),
         getScreencastPoint: async () => ({x: 120, y: 75}), moveSharingPromptFrom: async () => {},
+        currentGameStart: null, currentEmulator: null, alignedMouseWindow: null,
+        moveRelativePointer: (...args) => { calls.push(["relative", ...args]); return true; },
+        DOWN: "down", UP: "up",
         robot: {
             moveMouse: (x, y) => calls.push(["move", x, y]),
+            mouseToggle: (state, button) => calls.push([state, button]),
             scrollMouse: (x, y) => calls.push(["wheel", x, y])
         }
     });
     const code = source("src/index.js");
+    vm.runInContext(code.match(/^function moveScreencastMouse\([^]*?^\}/m)[0], host);
     vm.runInContext(code.match(/^async function applyScreencastPointer\([^]*?^\}/m)[0], host);
+    vm.runInContext(code.match(/^function releaseScreencastButton\([^]*?^\}/m)[0], host);
+    vm.runInContext(code.match(/^async function performMouse\([^]*?^\}/m)[0], host);
     const apply = extra => host.applyScreencastPointer("viewer", pointer, Object.assign({xPercent: 0.5, yPercent: 0.5}, extra));
     await apply({wheelX: -2, wheelY: 3});
     assert.deepStrictEqual(calls.splice(0), [["move", 120, 75], ["wheel", 2, -3]]);
     assert.deepStrictEqual(Array.from(pointer.heldButtons), ["left"]);
+
+    await apply({button: "left", down: false});
+    await apply({button: "left", down: true});
+    await apply({});
+    await apply({button: "left", down: false});
+    assert.deepStrictEqual(calls.splice(0), [
+        ["move", 120, 75], ["up", "left"], ["move", 120, 75], ["down", "left"],
+        ["move", 120, 75], ["move", 120, 75], ["up", "left"]
+    ]);
+    // Older clients also need real motion before both ends of a drag.
+    await host.performMouse(30, 42, "left", true);
+    await host.performMouse(88, 90, "left", false);
+    assert.deepStrictEqual(calls.splice(0), [
+        ["move", 30, 42], ["down", "left"], ["move", 88, 90], ["up", "left"]
+    ]);
+
+    // Align only once, even when switching between viewer input paths.
+    host.currentEmulator = {relativeMouseWindow: {id: "0xab", left: 20, top: 5}};
+    host.currentGameStart = 42;
+    await apply({button: "left", down: true});
+    await apply({button: "left", down: false});
+    await host.performMouse(98, 60, "right", true);
+    await host.performMouse(78, 25, "right", false);
+    assert.deepStrictEqual(calls.splice(0), [
+        ["relative", 171, 120, 75, 20, 5, true], ["down", "left"],
+        ["relative", 171, 120, 75, 20, 5, false], ["up", "left"],
+        ["relative", 171, 98, 60, 20, 5, false], ["down", "right"],
+        ["relative", 171, 78, 25, 20, 5, false], ["up", "right"]
+    ]);
+    host.currentGameStart = null;
+    await apply({});
+    assert.deepStrictEqual(calls.splice(0), [["move", 120, 75]], "Home uses normal pointer movement");
+    host.currentGameStart = 43;
+    await apply({});
+    assert.deepStrictEqual(calls.splice(0), [["relative", 171, 120, 75, 20, 5, true]]);
+    host.moveRelativePointer = () => false;
+    await apply({});
+    host.moveRelativePointer = null;
+    await apply({});
+    assert.deepStrictEqual(calls.splice(0), [["move", 120, 75], ["move", 120, 75]],
+        "A different foreground window or a missing helper must keep ordinary mouse input");
 
     for( const bad of [{wheelX: "1", wheelY: 0}, {wheelX: 0, wheelY: 0}, {wheelX: 0, wheelY: 0.5}, {wheelX: 9, wheelY: 0},
         {wheelX: 1, wheelY: 0, button: "left", down: true}, {wheelX: 1, wheelY: 0, yPercent: 2}] ) {

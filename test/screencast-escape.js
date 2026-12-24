@@ -41,6 +41,9 @@ async function run() {
         let homes = 0, mapped = false;
         const host = vm.createContext({
             menuPage: page, currentEmulator: null, fullscreenPip: false, hookLocked: false,
+            SYSTEM_DOS: "dos", SYSTEM_PC: "pc", currentSystem: null, currentGameStart: null, recordCurrentPlaytime: null,
+            ESCAPE_DOUBLE_TAP_MS: 500, escapeTaps: new Map(), localEscapeSource: Symbol("keyboard"),
+            localEscapeDown: false, sendingGameEscape: false, screencastGameEscapes: new Set(), setTimeout,
             screencastKeyboardWrite: Promise.resolve(), screencastMenuEscapes: new Set(),
             screencastInputQueues: new Map(), ScreencastInputQueue,
             screencastModifierKeycodes: {}, headlessSession: false, XKB_MODIFIERS: {},
@@ -50,7 +53,8 @@ async function run() {
             console: {error: err => errors.push(err)}
         });
         const code = fs.readFileSync(require.resolve("../src/index.js"), "utf8");
-        for (const name of ["homeFromEscape", "performScreencastButtons", "queueScreencastKeys", "screencastEscape",
+        for (const name of ["gameUsesEscape", "doubleGameEscape", "localEscape", "sendGameEscape", "homeFromEscape",
+            "performScreencastButtons", "queueScreencastKeys", "screencastEscape",
             "writeScreencastKeys", "queueScreencastEvent", "endScreencastInput"]) {
             vm.runInContext(code.match(new RegExp("^(?:async )?function " + name + "\\([^]*?^\\}", "m"))[0], host);
         }
@@ -92,10 +96,16 @@ async function run() {
         await press(false);
         assert.strictEqual(homes, 1, "server media returns Home");
         await page.evaluate(() => { window.isRemoteMediaActive = () => false; });
+        host.currentSystem = "dos";
         host.currentEmulator = {dosMenuRequested: false};
         await press(true);
+        await press(true);
+        assert.strictEqual(homes, 1, "one tap or a held key during startup cannot take over the menu");
         await press(false);
-        assert.strictEqual(homes, 2, "Escape during DOSBox startup still returns Home");
+        await press(true);
+        await press(false);
+        assert.strictEqual(homes, 2, "two taps during DOSBox startup still return Home");
+        host.currentSystem = "nes";
         host.currentEmulator = true;
         await page.evaluate(() => { window.isRemoteMediaActive = () => false; document.hasFocus = () => false; });
         await press(true);
@@ -114,6 +124,64 @@ async function run() {
         assert.deepStrictEqual(await counts(), [5, 2, false], "gameplay never arms the menu quit timer");
         assert.deepStrictEqual(errors, []);
         assert.deepStrictEqual(native, [], "no native Escape down or up");
+
+        host.fullscreenPip = false;
+        host.currentGameStart = 1;
+        let target = "123";
+        host.fs = {promises: {readFile: async () => "GUYSTATION_GAME_WINDOW=fixture\0"}};
+        host.execFile = async (program, args) => {
+            assert.strictEqual(program, "xdotool");
+            if (args[0] === "getactivewindow") return {stdout: target + "\n"};
+            if (args[0] === "getwindowpid") return {stdout: host.currentSystem === "pc" ? "99" : "42"};
+            native.push(Array.from(args));
+            // An XTest press on a focused window reaches the local keyboard hook too.
+            await host.localEscape(true);
+            await host.localEscape(false);
+        };
+        for (const system of ["dos", "pc", "steam"]) {
+            host.currentSystem = system;
+            host.currentEmulator = {pid: 42, windowEnv: {GUYSTATION_GAME_WINDOW: "fixture"}, ownsWindow: async id => id === "123"};
+            const before = homes;
+            await press(true);
+            await press(true);
+            await press(false);
+            assert.strictEqual(homes, before);
+            assert.deepStrictEqual(native.splice(0), [["keydown", "--window", "123", "--delay", "0", "Escape",
+                "sleep", "0.04", "keyup", "--delay", "0", "Escape"]], "a dialog can close before keyup");
+            await press(true, [27], "two");
+            await press(false, [27], "two");
+            assert.strictEqual(homes, before, "each viewer must double tap independently");
+            assert.strictEqual(native.splice(0).length, 1);
+            await press(true);
+            await press(false);
+            assert.strictEqual(homes, before + 1);
+            assert.deepStrictEqual(native, [], "the second tap only returns Home");
+            await host.localEscape(true);
+            await host.localEscape(true);
+            host.sendingGameEscape = true;
+            await host.localEscape(false);
+            host.sendingGameEscape = false;
+            assert.strictEqual(homes, before + 1, "held local key does not count as two taps");
+            await host.localEscape(true);
+            await host.localEscape(false);
+            assert.strictEqual(homes, before + 2, "a local release still counts during a remote tap");
+        }
+        // A window belonging to Chrome or a different application must never receive a native Escape.
+        target = "987";
+        const before = homes;
+        await press(true);
+        await press(false);
+        host.recordCurrentPlaytime = () => {};
+        await press(true);
+        await press(false);
+        assert.strictEqual(homes, before, "a new play session cannot complete a previous tap");
+        assert.deepStrictEqual(native, []);
+        host.currentSystem = "nes";
+        await host.localEscape(true);
+        await host.localEscape(false);
+        assert.strictEqual(homes, before + 1, "other emulators still use one press");
+        assert.deepStrictEqual(await counts(), [5, 2, false]);
+        assert.deepStrictEqual(errors, []);
         if (appWindow) assert.strictEqual(await mode(), "fullscreen");
         else assert(await page.evaluate(() => !!document.fullscreenElement));
     } finally {

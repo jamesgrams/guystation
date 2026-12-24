@@ -93,29 +93,45 @@ async function inspectGame(appId, uid) {
         for( const child of children.get(pid) || [] ) members.add(child);
     }
     const listing = await exec("wmctrl", ["-lpGx"], commandOptions);
-    const windows = [];
+    const windows = [], candidates = [];
     for( const line of listing.stdout.trim().split("\n") ) {
-        const [id, , pid, , , width, height, windowClass] = line.trim().split(/\s+/, 8);
-        if( !windowClass || !/^0x[0-9a-f]+$/i.test(id) ) continue;
+        const [id, , pid, left, top, width, height, windowClass = ""] = line.trim().split(/\s+/, 8);
+        if( !/^0x[0-9a-f]+$/i.test(id) ) continue;
+        const window = {id, area: Number(width) * Number(height), left: Number(left), top: Number(top), windowClass};
         // Proton can report a PID from the game's namespace; it also tags its WM_CLASS.
         const classes = windowClass.toLowerCase().split(".");
-        if( members.has(pid) || classes.includes("steam_app_" + appId) ) {
-            windows.push({id, area: Number(width) * Number(height)});
-        }
+        if( members.has(pid) || classes.includes("steam_app_" + appId) ) windows.push(window);
+        else candidates.push(window);
     }
     // Some runtime/container windows expose a namespace-local PID and set
     // STEAM_GAME on X11 instead of adding the AppID to the window class.
     if( !windows.length && reapers.length ) {
-        for( const line of listing.stdout.trim().split("\n") ) {
-            const [id, , , , , width, height] = line.trim().split(/\s+/, 7);
-            if( !/^0x[0-9a-f]+$/i.test(id) ) continue;
-            const property = await exec("xprop", ["-id", id, "STEAM_GAME"], commandOptions).catch(() => null);
+        for( const window of candidates ) {
+            const property = await exec("xprop", ["-id", window.id, "STEAM_GAME"], commandOptions).catch(() => null);
             const value = property && property.stdout.match(/^STEAM_GAME\(CARDINAL\) = ([0-9]+)\s*$/);
-            if( value && value[1] === appId ) windows.push({id, area: Number(width) * Number(height)});
+            if( value && value[1] === appId ) windows.push(window);
         }
     }
     windows.sort((a, b) => b.area - a.area);
-    return {alive: reapers.length > 0 || windows.length > 0, windows, reapers};
+    return {alive: reapers.length > 0 || windows.length > 0, windows, reapers, members};
+}
+
+// Read immediately before signaling. Window PIDs may be from a Snap or
+// Proton namespace, so only use host PIDs under the AppID's verified reaper.
+function processInfo(pid, uid) {
+    if( !/^[1-9]\d*$/.test(pid) || Number(pid) <= 1 || Number(pid) === process.pid ) return;
+    const dir = "/proc/" + pid;
+    try {
+        if( fs.statSync(dir).uid !== uid ) return;
+        const stat = fs.readFileSync(dir + "/stat", "utf8");
+        // comm can contain spaces and parentheses. starttime is field 22.
+        const end = stat.lastIndexOf(")");
+        const fields = stat.slice(end + 2).split(" ");
+        if( !fields[19] || /[ZX]/.test(fields[0]) ) return;
+        return {name: stat.slice(stat.indexOf("(") + 1, end), state: fields[0], parent: fields[1], started: fields[19]};
+    } catch(err) {
+        if( err.code !== "ENOENT" && err.code !== "ESRCH" ) throw err;
+    }
 }
 
 async function inspectLibrary(uid) {
@@ -147,7 +163,11 @@ async function inspectLibrary(uid) {
 }
 
 const linux = {
-    readAccount, dispatch, inspectGame, inspectLibrary, isGameReaper,
+    readAccount, dispatch, inspectGame, inspectLibrary, isGameReaper, processInfo,
+    signal(pid, signal) {
+        try { process.kill(Number(pid), signal); }
+        catch(err) { if( err.code !== "ESRCH" ) throw err; }
+    },
     async prepareControllerSettings(account) {
         const args = ["/usr/bin/python3", path.resolve(__dirname, "../../scripts/steam-controller-settings.py")];
         const result = process.getuid() === 0
@@ -179,7 +199,19 @@ async function openSteamSession(appId, username, launcher, platform) {
         await platform.prepareControllerSettings(account).catch(err => console.warn("Steam controller preferences:", err.message));
     }
     const library = appId === null;
-    const inspect = library ? () => platform.inspectLibrary(account.uid) : () => platform.inspectGame(appId, account.uid);
+    const inspectOnce = library ? () => platform.inspectLibrary(account.uid) : () => platform.inspectGame(appId, account.uid);
+    async function inspect() {
+        // A window can disappear between wmctrl reading the client list and
+        // reading its properties. Only a complete listing can confirm an exit.
+        for( const delay of [25, 50, 100, 200, 400] ) {
+            try { return await inspectOnce(); }
+            catch(err) {
+                if( !/\bBad(?:Window|Drawable)\b/.test(err.stderr || err.message) ) throw err;
+                await platform.sleep(delay);
+            }
+        }
+        return inspectOnce();
+    }
     async function openWindow() {
         // Ensure X11 discovery works before dispatch. Request the Library page
         // even when the main Steam window exists: it could be showing the Store.
@@ -227,8 +259,87 @@ async function openSteamSession(appId, username, launcher, platform) {
     let state = await openWindow();
     const session = new EventEmitter();
     session.running = true;
-    let closing = false, timer, missing = false;
+    function setMouseWindow(window) {
+        // Steam's ScummVM titles draw their own cursor from raw mouse deltas.
+        session.relativeMouseWindow = !library && /(^|\.)scummvm(\.|$)/i.test(window.windowClass) ? window : null;
+    }
+    setMouseWindow(state.windows[0]);
+    let closing = false, focusing = false, timer, missing = false;
+    const stopped = new Map();
+    let pauseGeneration = 0;
+    session.ownsWindow = async function(id) {
+        const xid = Number(id);
+        if( !session.running || !Number.isSafeInteger(xid) || xid <= 0 ) return false;
+        const {windows} = await inspect();
+        return session.running && windows.some(window => Number(window.id) === xid);
+    };
+    function resumeStopped() {
+        let failure;
+        for( const [pid, started] of stopped ) {
+            try {
+                const info = platform.processInfo(pid, account.uid);
+                if( info && info.started === started ) platform.signal(pid, "SIGCONT");
+                stopped.delete(pid);
+            } catch(err) {
+                // Resume the others and keep a failed PID for the next attempt.
+                failure = err;
+            }
+        }
+        if( failure ) throw failure;
+    }
+    session.resume = async function() {
+        ++pauseGeneration; // Cancel any Home request still discovering processes.
+        resumeStopped();
+    };
+    // A failed switch leaves the user at Home. Restore only the processes we
+    // resumed, even when X11 is unavailable, unless another request took over.
+    function preservePause() {
+        const generation = ++pauseGeneration;
+        const previous = new Map(stopped);
+        return () => {
+            if( !session.running || generation !== pauseGeneration ) return;
+            for( const [pid, started] of previous ) {
+                if( stopped.has(pid) ) continue;
+                try {
+                    const info = platform.processInfo(pid, account.uid);
+                    if( !info || info.started !== started ) continue;
+                    platform.signal(pid, "SIGSTOP");
+                    stopped.set(pid, started);
+                } catch(err) { console.warn("Could not pause Steam game process", pid, err.message); }
+            }
+        };
+    }
+    session.pause = async function() {
+        if( library || !session.running || closing || focusing ) return false;
+        if( stopped.size ) return true;
+        const generation = ++pauseGeneration;
+        const {members, reapers} = await inspect();
+        if( generation !== pauseGeneration || !session.running || !members || !reapers.length ) return false;
+        // Members are in parent-first order. Recheck each link and leave the
+        // reaper, Steam itself and any pre-existing stopped processes alone.
+        const owned = new Set();
+        try {
+            for( const pid of members ) {
+                const info = platform.processInfo(pid, account.uid);
+                if( !info ) continue;
+                if( reapers.includes(pid) ) {
+                    if( info.name === "reaper" ) owned.add(pid);
+                    continue;
+                }
+                if( !owned.has(info.parent) || /^(?:steam|steamwebhelper|reaper)$/i.test(info.name) ) continue;
+                owned.add(pid);
+                if( info.state === "T" || info.state === "t" ) continue;
+                platform.signal(pid, "SIGSTOP");
+                stopped.set(pid, info.started);
+            }
+        } catch(err) {
+            resumeStopped();
+            throw err;
+        }
+        return stopped.size > 0;
+    };
     function finish(naturalExit) {
+        resumeStopped();
         clearTimeout(timer);
         if( !session.running ) return;
         session.running = false;
@@ -249,15 +360,26 @@ async function openSteamSession(appId, username, launcher, platform) {
         if( session.running ) timer = setTimeout(monitor, platform.pollInterval).unref();
     }
     session.focus = async function() {
-        const {windows} = library ? await openWindow() : await inspect();
-        if( !windows.length ) throw new Error("Steam has not opened the game window yet");
-        await platform.activate(windows[0].id);
+        focusing = true;
+        const restore = preservePause();
+        try {
+            const {windows} = library ? await openWindow() : await inspect();
+            if( !windows.length ) throw new Error("Steam has not opened the game window yet");
+            resumeStopped();
+            await platform.activate(windows[0].id);
+            setMouseWindow(windows[0]);
+        } catch(err) {
+            restore();
+            throw err;
+        } finally { focusing = false; }
     };
     session.quit = async function() {
         if( !session.running ) return;
         closing = true;
+        const restore = preservePause();
         try {
             const {windows} = await inspect();
+            resumeStopped();
             if( library ) {
                 for( const window of windows ) {
                     try { await platform.minimize(window.id); }
@@ -280,6 +402,9 @@ async function openSteamSession(appId, username, launcher, platform) {
             } while( Date.now() < deadline );
             if( !remaining.windows.length ) throw new Error("Steam is still finishing this game. Wait a moment and try again.");
             throw new Error("Steam is still running this game. Resume it and finish quitting in the game window.");
+        } catch(err) {
+            restore();
+            throw err;
         } finally { closing = false; }
     };
     if( library ) await platform.activate(state.windows[0].id);

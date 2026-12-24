@@ -1888,6 +1888,7 @@ body {
 }
 
 .bookshelf-placeholder {
+    background-color: #c9c9c9;
     background-image: radial-gradient(ellipse at 50% 35%, #ffffff78, transparent 72%);
     pointer-events: none;
 }

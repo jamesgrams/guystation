@@ -1569,10 +1569,39 @@ function bookshelfAnimalInTitle(title) {
     }
 }
 
-const bookshelfColors = [
-    "#ffd274", "#93ddc6", "#ffaf9a", "#acccff", "#d5bcff", "#b7df88", "#ffbad5", "#87d8ed",
-    "#ffb671", "#a6e2dc", "#edb7ef", "#ecdb8c", "#b9bcff", "#f29f9c", "#a4d4ad", "#9ed2ff"
-];
+const bookshelfTints = new Map();
+
+function bookshelfTint(image) {
+    var canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 32;
+    var context = canvas.getContext("2d", {willReadFrequently: true});
+    context.drawImage(image, 0, 0, 32, 32);
+    var pixels = context.getImageData(0, 0, 32, 32).data;
+    // Group similar hues. Weight by visible color so transparent padding,
+    // white lettering and dark outlines don't overwhelm a logo or coat.
+    var hues = new Map(), dominant, area = 0;
+    for( var i = 0; i < pixels.length; i += 4 ) {
+        var alpha = pixels[i + 3] / 255;
+        if( !alpha ) continue;
+        area += alpha;
+        var r = pixels[i], g = pixels[i + 1], b = pixels[i + 2];
+        var max = Math.max(r, g, b), chroma = max - Math.min(r, g, b);
+        if( chroma < 20 ) continue;
+        var hue = 60 * (max === r ? (g - b) / chroma : max === g ? 2 + (b - r) / chroma : 4 + (r - g) / chroma);
+        if( hue < -7.5 ) hue += 360;
+        var bin = Math.round(hue / 15);
+        if( !hues.has(bin) ) hues.set(bin, {hue: 0, weight: 0, area: 0});
+        var group = hues.get(bin);
+        group.hue += hue * alpha * chroma;
+        group.weight += alpha * chroma;
+        group.area += alpha;
+        if( !dominant || group.weight > dominant.weight ) dominant = group;
+    }
+    if( !dominant ) return {hue: 0, saturation: 0};
+    // Keep muted artwork muted and avoid amplifying tiny specks of color.
+    return {hue: Math.round(dominant.hue / dominant.weight),
+        saturation: Math.round(Math.min(72, 0.6 * dominant.weight / dominant.area, 4 * dominant.weight / area))};
+}
 
 function isLocalStreamGame(system, entry) {
     if( system !== "browser" || !entry.siteUrl || !/^stream$/i.test(menuGameTitle(entry).trim()) ) return false;
@@ -1590,18 +1619,33 @@ function addBookshelfPlaceholder(tile, system, folders, entry) {
     var hash = 2166136261;
     for( var i = 0; i < key.length; i++ ) hash = Math.imul(hash ^ key.charCodeAt(i), 16777619);
     tile.classList.add("bookshelf-placeholder");
-    tile.style.backgroundColor = bookshelfColors[(hash >>> 16) % bookshelfColors.length];
     var image = document.createElement("img");
     image.alt = "";
     image.loading = "lazy";
     image.decoding = "async";
     image.draggable = false;
     tile.prepend(image);
+    function loadArt(src) {
+        function applyTint() {
+            if( !bookshelfTints.has(src) ) {
+                // An unreadable image can still be displayed on a neutral backdrop.
+                try { bookshelfTints.set(src, bookshelfTint(image)); }
+                catch(err) { bookshelfTints.set(src, null); }
+            }
+            var tint = bookshelfTints.get(src);
+            if( tint ) tile.style.backgroundColor = "hsl(" + tint.hue + ", " + tint.saturation + "%, " + (72 + (hash >>> 16) % 11) + "%)";
+        }
+        tile.style.backgroundColor = "";
+        image.onload = null;
+        if( bookshelfTints.has(src) ) applyTint();
+        else image.onload = applyTint;
+        image.src = src;
+    }
     function showAnimal() {
         var animal = bookshelfAnimalInTitle(title) || bookshelfAnimals[(hash >>> 0) % bookshelfAnimals.length];
         image.className = "bookshelf-animal";
         image.onerror = () => image.remove();
-        image.src = "/assets/animals/" + animal + ".webp";
+        loadArt("/assets/animals/" + animal + ".webp");
     }
     if( isLocalStreamGame(system, entry) ) {
         tile.style.backgroundColor = "#60b6ff";
@@ -1611,7 +1655,7 @@ function addBookshelfPlaceholder(tile, system, folders, entry) {
     } else if( entry.favicon && entry.cover && entry.cover.url ) {
         image.className = "bookshelf-site-icon";
         image.onerror = showAnimal;
-        image.src = entry.cover.url;
+        loadArt(entry.cover.url);
     } else showAnimal();
 }
 

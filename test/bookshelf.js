@@ -143,13 +143,33 @@ async function checkAnimalCovers(page) {
         "pig", "mouse", "duck", "red-panda", "peregrine-falcon",
         "mouse", "wolf", "bunny", "bunny", "cat", null, null, null, null
     ]);
-    // The displayed title chooses the animal while the original path still sets the color.
-    assert.deepStrictEqual(await page.evaluate(() => [[], ["Cats"]].map(folders => {
-        const row = document.createElement("div");
-        addBookshelfCover(row, {game: "123", title: "Star Fox 64"}, "n64", folders);
-        const image = row.querySelector(".bookshelf-animal");
-        return [image.getAttribute("src"), image.parentElement.style.backgroundColor];
-    })), [["/assets/animals/fox.webp", "rgb(255, 186, 213)"], ["/assets/animals/fox.webp", "rgb(213, 188, 255)"]]);
+    const icons = await page.evaluate(async () => {
+        // Give the same title different artwork, including dark and transparent padding.
+        async function render(color) {
+            const canvas = document.createElement("canvas");
+            canvas.width = canvas.height = 32;
+            const context = canvas.getContext("2d");
+            context.fillStyle = "#111";
+            context.fillRect(4, 4, 24, 24);
+            context.fillStyle = color;
+            context.fillRect(9, 9, 14, 14);
+            const row = document.createElement("div");
+            addBookshelfCover(row, {game: "Site", favicon: true, cover: {url: canvas.toDataURL()}}, "browser", []);
+            const icon = row.querySelector(".bookshelf-site-icon");
+            // decode() can resolve before the tint's load handler runs.
+            await new Promise((resolve, reject) => {
+                icon.addEventListener("load", resolve, {once: true});
+                icon.addEventListener("error", reject, {once: true});
+                icon.loading = "eager";
+            });
+            return icon.parentElement.style.backgroundColor.match(/\d+/g).map(Number);
+        }
+        return Promise.all(["#18dd70", "#2244ef", "#aaa"].map(render));
+    });
+    const [green, blue, gray] = icons;
+    assert(green[1] > green[2] && green[2] > green[0] && green[0] > 100, "Green icon needs a lighter green tint");
+    assert(blue[2] > blue[1] && blue[1] > blue[0] && blue[0] > 100, "Blue icon needs a lighter blue tint");
+    assert(gray[0] === gray[1] && gray[1] === gray[2], "Neutral icon needs a neutral tint");
     await page.evaluate(async files => {
         const canvas = document.createElement("canvas");
         canvas.width = canvas.height = 32;
@@ -160,8 +180,12 @@ async function checkAnimalCovers(page) {
             addBookshelfCover(row, {game: "The " + name + " Adventure"}, "nes", ["Favorites"]);
             const image = row.querySelector(".bookshelf-animal");
             if (image.getAttribute("src") !== "/assets/animals/" + file) throw new Error("Wrong animal for " + name);
-            image.loading = "eager";
-            await image.decode();
+            await new Promise((resolve, reject) => {
+                image.addEventListener("load", resolve, {once: true});
+                image.addEventListener("error", reject, {once: true});
+                image.loading = "eager";
+            });
+            if (!image.parentElement.style.backgroundColor) throw new Error("Missing background for " + name);
             context.clearRect(0, 0, 32, 32);
             context.drawImage(image, 0, 0, 32, 32);
             const pixels = context.getImageData(0, 0, 32, 32).data;
@@ -172,6 +196,19 @@ async function checkAnimalCovers(page) {
             }
         }
     }, files);
+
+    // The original path varies the shade without changing the animal's color family.
+    const foxes = await page.evaluate(() => [[], ["Cats"]].map(folders => {
+        const row = document.createElement("div");
+        addBookshelfCover(row, {game: "123", title: "Star Fox 64"}, "n64", folders);
+        const image = row.querySelector(".bookshelf-animal");
+        return [image.getAttribute("src"), image.parentElement.style.backgroundColor.match(/\d+/g).map(Number)];
+    }));
+    for (const [src, [r, g, b]] of foxes) {
+        assert.strictEqual(src, "/assets/animals/fox.webp");
+        assert(r > g && g > b, "Use the fox's orange coat");
+    }
+    assert.notDeepStrictEqual(foxes[0][1], foxes[1][1]);
 
     // Vary one component at a time. A single pair of titles can legitimately
     // collide, so check for variety across a group instead.
@@ -834,14 +871,18 @@ async function run() {
             const tile = document.querySelector(selector), icon = tile.querySelector(".bookshelf-site-icon");
             const title = tile.querySelector(".bookshelf-fallback");
             return icon && icon.naturalWidth && icon.offsetHeight > 0 && icon.offsetWidth < tile.offsetWidth &&
-                title.innerText === "Bookmark" && title.offsetHeight > 0;
+                title.innerText === "Bookmark" && title.offsetHeight > 0 && title.style.backgroundColor;
         }, {}, bookmark);
         assert.strictEqual(await page.$(bookmark + " .bookshelf-animal"), null);
         const bookmarkColor = await page.$eval(bookmark + " .bookshelf-fallback", el => el.style.backgroundColor);
         assert(bookmarkColor, "A working website icon should have a colored backdrop");
         await page.$eval(bookmark + " .bookshelf-site-icon", icon => { icon.src = "/broken-cover.png"; });
-        await page.waitForSelector(bookmark + " .bookshelf-animal");
-        assert.strictEqual(await page.$eval(bookmark + " .bookshelf-fallback", el => el.style.backgroundColor), bookmarkColor);
+        await page.waitForFunction(selector => {
+            const image = document.querySelector(selector + " .bookshelf-animal");
+            return image && image.naturalWidth && image.parentElement.style.backgroundColor;
+        }, {}, bookmark);
+        assert.notStrictEqual(await page.$eval(bookmark + " .bookshelf-fallback", el => el.style.backgroundColor),
+            bookmarkColor, "A broken favicon should take on the replacement animal's color");
         assert(await page.$eval(card("browser", encodeURIComponent(longTitle)) + " .bookshelf-fallback", el => {
             const image = el.querySelector(".bookshelf-animal"), title = el.querySelector("span");
             return image.offsetHeight > 0 && title.offsetHeight > 0 && image.offsetTop + image.offsetHeight <= title.offsetTop + 1 &&
@@ -1717,6 +1758,7 @@ async function run() {
         // Browsing an inactive shelf back to its start takes precedence over the initial placement.
         await page.keyboard.press("ArrowUp");
         await checkFocusedShelf("nes");
+        await settleScroll(scope("snes") + " .bookshelf-track", "scrollLeft");
         await page.$eval(scope("snes") + " .bookshelf-track", track => { track.scrollLeft = 0; });
         await page.evaluate(() => redraw());
         const browsed = await coverPosition("snes", "Game 8");

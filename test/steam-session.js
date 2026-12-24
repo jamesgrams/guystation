@@ -125,6 +125,8 @@ async function checkLibrary() {
         const session = await launchSteamLibrary(options, platform);
         const library = ["player", "snap", null];
         assert.deepStrictEqual(calls, [library, ["focus", "0x01"]]);
+        assert.strictEqual(await session.pause(), false);
+        assert(await session.ownsWindow(1));
         state.windows = [{id: "0x02"}]; // main window was replaced while viewing the Store
         await session.focus();
         assert.deepStrictEqual(calls.slice(2), [library, ["focus", "0x02"]]);
@@ -147,14 +149,162 @@ async function checkLibrary() {
     assert(!session.running);
 }
 
+async function checkMouseWindow() {
+    const source = fs.readFileSync(require.resolve("../src/lib/steam-session"), "utf8");
+    const {platform} = fixture();
+    let listing = "0x42 0 101 1920 0 1280 720 scummvm.ScummVM host Game";
+    platform.inspectGame = vm.runInNewContext("(" + source.match(/^async function inspectGame\([^]*?^\}/m)[0] + ")", {
+        commandOptions: {}, isGameReaper: async () => true,
+        async exec(command) {
+            if (command === "ps") return {stdout: "100 1 S reaper\n101 100 S scummvm"};
+            if (command === "wmctrl") return {stdout: listing};
+            return {stdout: "STEAM_GAME(CARDINAL) = 440"};
+        }
+    });
+    platform.isGameReaper = async () => true;
+    const session = await launchSteamSession(options, platform);
+    assert.strictEqual(session.relativeMouseWindow.id, "0x42");
+    assert.strictEqual(session.relativeMouseWindow.left, 1920);
+    listing = "0x43 0 3 0 0 1280 720 scummvm.scummvm host Game"; // namespace-local PID
+    await session.focus();
+    assert.strictEqual(session.relativeMouseWindow.id, "0x43");
+    listing = "0x44 0 101 0 0 1280 720 other.other host ScummVM";
+    await session.focus();
+    assert.strictEqual(session.relativeMouseWindow, null, "match the window class, never the title");
+    platform.inspectGame = async () => ({alive: false, windows: []});
+    await session.quit();
+}
+
+async function checkGamePause() {
+    const {platform, state, calls} = fixture();
+    state.alive = true;
+    state.windows = [{id: "0x000000ab", pid: "3"}]; // namespace-local PID, not a host process to signal
+    state.reapers = ["500"];
+    const processes = {
+        500: {name: "reaper", parent: "400"},
+        501: {name: "bwrap", parent: "500"},
+        502: {name: "game", parent: "501"},
+        503: {name: "already stopped", parent: "502", state: "T"},
+        504: {name: "steamwebhelper", parent: "501"},
+        505: {name: "shared client child", parent: "504"},
+        506: {name: "no longer a child", parent: "1"}
+    };
+    state.members = new Set(Object.keys(processes));
+    platform.isGameReaper = async () => state.alive;
+    platform.processInfo = (pid, uid) => {
+        assert.strictEqual(uid, 1000);
+        return {started: pid, state: "S", ...processes[pid]};
+    };
+    platform.signal = (pid, signal) => calls.push([signal, pid]);
+    platform.close = async id => { calls.push(["close", id]); state.alive = false; state.windows = []; };
+    const session = await launchSteamSession(options, platform);
+    assert(await session.ownsWindow("171"));
+    assert(!await session.ownsWindow("0x42"));
+    assert(!await session.ownsWindow("invalid"));
+    const stopped = [["SIGSTOP", "501"], ["SIGSTOP", "502"]];
+    const resumed = [["SIGCONT", "501"], ["SIGCONT", "502"]];
+    assert(await session.pause());
+    assert(await session.pause());
+    assert.deepStrictEqual(calls.slice(1), stopped);
+    processes[502].started = "different process";
+    state.windows = [{id: "0x42"}];
+    assert(!await session.ownsWindow(171));
+    assert(await session.ownsWindow(66));
+    await session.focus();
+    await session.resume();
+    assert.deepStrictEqual(calls.slice(3), [["SIGCONT", "501"], ["focus", "0x42"]]);
+
+    // A partially failed freeze must immediately release every process already stopped.
+    const signal = platform.signal;
+    platform.signal = (pid, type) => {
+        if( pid === "502" ) throw new Error("Cannot stop game");
+        signal(pid, type);
+    };
+    await assert.rejects(session.pause(), /Cannot stop game/);
+    assert.deepStrictEqual(calls.slice(5), [["SIGSTOP", "501"], ["SIGCONT", "501"]]);
+    platform.signal = signal;
+
+    // A focus request can arrive while a delayed Home pause is enumerating PIDs.
+    const inspect = platform.inspectGame;
+    let release;
+    platform.inspectGame = () => new Promise(resolve => { release = () => resolve(state); });
+    const pending = session.pause();
+    platform.inspectGame = inspect;
+    await session.focus();
+    release();
+    assert.strictEqual(await pending, false);
+    assert.deepStrictEqual(calls.slice(7), [["focus", "0x42"]]);
+    assert(await session.pause());
+    calls.length = 0;
+    platform.inspectGame = async () => { throw new Error("Cannot open display."); };
+    await assert.rejects(session.focus(), /Cannot open display/);
+    await assert.rejects(session.quit(), /Cannot open display/);
+    assert.deepStrictEqual(calls, [], "inspection failure should leave the game stopped");
+    platform.inspectGame = inspect;
+    platform.activate = async () => { throw new Error("Cannot activate"); };
+    await assert.rejects(session.focus(), /Cannot activate/);
+    assert.deepStrictEqual(calls.splice(0), [...resumed, ...stopped]);
+    const close = platform.close;
+    platform.close = async () => {};
+    await assert.rejects(session.quit(), /finish quitting/);
+    assert.deepStrictEqual(calls.splice(0), [...resumed, ...stopped]);
+
+    // Shutdown or another explicit resume supersedes an earlier failed attempt.
+    platform.activate = async () => { await session.resume(); throw new Error("Cannot activate"); };
+    await assert.rejects(session.focus(), /Cannot activate/);
+    assert.deepStrictEqual(calls.splice(0), resumed);
+    platform.close = close;
+    assert(await session.pause());
+    await session.quit();
+    assert.deepStrictEqual(calls, [...stopped, ...resumed, ["close", "0x42"]]);
+    assert(!await session.ownsWindow(66));
+    assert(!await session.pause());
+}
+
+async function checkWindowListingErrors() {
+    const {platform, state, calls} = fixture();
+    const inspect = platform.inspectGame;
+    const waits = [];
+    platform.sleep = async ms => waits.push(ms);
+    state.alive = true;
+    state.windows = [{id: "0x11"}];
+    const session = await launchSteamSession(options, platform);
+    platform.inspectGame = async () => { throw new Error("Cannot open display."); };
+    await assert.rejects(session.quit(), /Cannot open display/);
+    assert.deepStrictEqual(waits, []);
+    // Even a persistent X11 error cannot be interpreted as a successful quit.
+    platform.inspectGame = async () => { throw new Error("BadWindow (invalid Window parameter)"); };
+    await assert.rejects(session.quit(), /BadWindow/);
+    assert(waits.length && waits.reduce((sum, ms) => sum + ms, 0) < 1000);
+    assert(session.running);
+    assert.deepStrictEqual(calls, [["focus", "0x11"]]);
+    let stale = true;
+    platform.inspectGame = async (...args) => {
+        if( stale ) {
+            stale = false;
+            throw new Error("BadDrawable (invalid Pixmap or Window parameter)");
+        }
+        return inspect(...args);
+    };
+    state.windows = [{id: "0x22"}];
+    platform.close = async id => { calls.push(["close", id]); state.alive = false; state.windows = []; };
+    await session.quit();
+    assert.deepStrictEqual(calls.slice(1), [["close", "0x22"]]);
+    assert(!session.running);
+}
+
 async function run() {
     await checkSnapDispatch();
     await checkLibrary();
+    await checkMouseWindow();
+    await checkGamePause();
+    await checkWindowListingErrors();
     const {calls, platform, state} = fixture();
     // The URI dispatcher exits before Proton has a game window.
     setTimeout(() => { state.alive = true; state.windows = [{id: "0xa1"}]; }, 15);
     const session = await launchSteamSession(options, platform);
     assert.deepStrictEqual(calls, [["player", "snap", "440"], ["focus", "0xa1"]]);
+    assert.strictEqual(await session.pause(), false, "a window alone is not proof of host PID ownership");
     assert(session.running);
     state.windows = [{id: "0xb2"}];
     await session.focus();

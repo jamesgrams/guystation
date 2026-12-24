@@ -46,6 +46,13 @@ const axios = require('axios');
 const robot = require("robotjs");
 if( process.env.DISPLAY ) robot.setXDisplayName(process.env.DISPLAY);
 robot.setMouseDelay(0); // The client already paces pointer movement to its display.
+let moveRelativePointer;
+try {
+    moveRelativePointer = require("../node_modules/.guystation/screencast-pointer.node");
+} catch(err) {
+    // Keep pointer input available on older installations until their next build.
+    console.warn("Using basic screencast mouse input. Run npm run install to rebuild the pointer helper.", err.message);
+}
 const ioctl = require("ioctl");
 const uinput = require("./lib/uinput");
 const ScreencastInputQueue = require("./lib/screencast-input");
@@ -109,6 +116,7 @@ let IP = "";
 const IP_TRIES = 10;
 const IP_WAIT = 2000;
 const ESCAPE_KEY = 1;
+const ESCAPE_DOUBLE_TAP_MS = 500;
 const KILL_COMMAND = "kill -9 ";
 const KILL_FIRST_COMMAND = "kill ";
 const RESUME_COMMAND = "kill -CONT ";
@@ -502,6 +510,11 @@ let pcUnpacking = false;
 let streamIsFetching = false;
 const screencastInputQueues = new Map();
 const screencastMenuEscapes = new Set();
+const screencastGameEscapes = new Set();
+const escapeTaps = new Map();
+const localEscapeSource = Symbol("local keyboard");
+let localEscapeDown = false;
+let sendingGameEscape = false;
 let screencastKeyboardWrite = Promise.resolve();
 let screencastModifierKeycodes;
 
@@ -1467,6 +1480,7 @@ async function startGuystation() {
 async function stopGuystation() {
     if( stoppingGuystation ) return;
     stoppingGuystation = true;
+    if( currentSystem === "steam" && currentEmulator ) await currentEmulator.resume().catch(console.error);
     if( localTvGamepads ) localTvGamepads.close();
     if( expressStatic ) expressStatic.close();
     if( expressDynamic ) expressDynamic.close();
@@ -5092,7 +5106,10 @@ async function ensureProperResolution() {
  * @returns {Promise} - A promise containing false.
  */
 async function pauseGame(emulator, playtime = recordCurrentPlaytime) {
-    if(emulator && emulator === currentEmulator && playtime === recordCurrentPlaytime && currentSystem !== "steam" && !isBrowserOrClone(currentSystem) && currentSystem != MEDIA) {
+    if( !emulator || emulator !== currentEmulator || playtime !== recordCurrentPlaytime ) return false;
+    if( currentSystem === "steam" ) {
+        if( currentGame && !stoppingGuystation ) await emulator.pause();
+    } else if( !isBrowserOrClone(currentSystem) && currentSystem != MEDIA ) {
         await ensureProperResolution(); // Instantly get the right resolution
         await execPromise( SLEEP_HALF_COMMAND ); // give time to go back to the menu
         if( emulator === currentEmulator && playtime === recordCurrentPlaytime ) await execPromise( PAUSE_COMMAND + emulator.pid );
@@ -5318,7 +5335,7 @@ async function goHome() {
 
     await ensurePipNotFullscreen();
 
-    const needsPause = leavingDos || !await menuPageIsActive();
+    const needsPause = leavingDos || (currentSystem === "steam" && currentGameStart !== null) || !await menuPageIsActive();
     if( gameChanged() ) return { didPause: false };
     if( !dedicatedMenuWindow ) await execPromise(FOCUS_CHROMIUM_COMMAND);
     try {
@@ -5336,7 +5353,9 @@ async function goHome() {
         }
         if( !gameChanged() ) await pauseRemoteMedia();
     }
-    catch(err) {/*ok*/}
+    catch(err) {
+        if( currentSystem === "steam" ) console.warn("Could not pause the Steam game:", err.message);
+    }
 
     if( gameChanged() ) return { didPause: false };
     currentGameStart = null;
@@ -6456,6 +6475,36 @@ async function saveEzControlsProfiles() {
     return Promise.resolve(false);
 }
 
+function gameUsesEscape() {
+    return currentEmulator && !fullscreenPip &&
+        (currentSystem === SYSTEM_PC || currentSystem === SYSTEM_DOS || currentSystem === "steam");
+}
+
+// Keep physical key repeats, different viewers and separate plays of a game
+// from combining into one double tap.
+function doubleGameEscape(source) {
+    const previous = escapeTaps.get(source);
+    const now = Date.now();
+    if( previous && previous.emulator === currentEmulator && previous.playtime === recordCurrentPlaytime &&
+        now - previous.time <= ESCAPE_DOUBLE_TAP_MS ) {
+        escapeTaps.delete(source);
+        return true;
+    }
+    const tap = {emulator: currentEmulator, playtime: recordCurrentPlaytime, time: now};
+    escapeTaps.set(source, tap);
+    setTimeout(() => {
+        if( escapeTaps.get(source) === tap ) escapeTaps.delete(source);
+    }, ESCAPE_DOUBLE_TAP_MS).unref();
+    return false;
+}
+
+function localEscape(down) {
+    // ioHook observes the real keyboard and the X11 events we send for a viewer.
+    if( (down && sendingGameEscape) || down === localEscapeDown ) return;
+    localEscapeDown = down;
+    if( down && (!gameUsesEscape() || doubleGameEscape(localEscapeSource)) ) return homeFromEscape();
+}
+
 async function homeFromEscape() {
     if( hookLocked || !(currentEmulator || fullscreenPip) ) return;
     hookLocked = true;
@@ -6467,7 +6516,10 @@ async function homeFromEscape() {
 }
 
 ioHook.on("keydown", function(event) {
-    if( event.keycode == ESCAPE_KEY ) homeFromEscape();
+    if( event.keycode == ESCAPE_KEY ) localEscape(true);
+});
+ioHook.on("keyup", function(event) {
+    if( event.keycode == ESCAPE_KEY ) localEscape(false);
 });
 ioHook.start();
 
@@ -6581,7 +6633,7 @@ io.on('connection', function(socket) {
     socket.on("disconnect", () => {
         stopScreencastPointer(socket.id);
         // The viewer may leave while its keydown is still waiting for Chrome.
-        if( screencastInputQueues.has(socket.id) || screencastMenuEscapes.has(socket.id) ) {
+        if( screencastInputQueues.has(socket.id) || screencastMenuEscapes.has(socket.id) || screencastGameEscapes.has(socket.id) ) {
             queueScreencastKeys([27], false, socket.id);
         }
     });
@@ -6892,6 +6944,18 @@ async function getScreencastPoint(xPercent, yPercent) {
     };
 }
 
+let alignedMouseWindow;
+function moveScreencastMouse(x, y) {
+    const target = currentGameStart !== null && currentEmulator && currentEmulator.relativeMouseWindow;
+    if( target && moveRelativePointer &&
+        moveRelativePointer(Number(target.id), x, y, target.left, target.top, target !== alignedMouseWindow) ) {
+        alignedMouseWindow = target;
+        return;
+    }
+    alignedMouseWindow = null;
+    robot.moveMouse(x, y);
+}
+
 function releaseScreencastButton(heldButtons, button) {
     if( !heldButtons.delete(button) ) return;
     for( let pointer of screencastPointers.values() ) {
@@ -6925,7 +6989,7 @@ async function applyScreencastPointer(id, pointer, event) {
         if( down || wheel ) await moveSharingPromptFrom(x, y);
         if( screencastPointers.get(id) !== pointer ) return;
         // On X11 a position change also drags any buttons already held.
-        robot.moveMouse(x, y);
+        moveScreencastMouse(x, y);
         if( wheel ) {
             // DOM positive deltas scroll right/down. RobotJS positive steps scroll left/up.
             robot.scrollMouse(-wheelX, -wheelY);
@@ -6991,12 +7055,7 @@ async function moveSharingPromptFrom(x, y) {
  */
 async function performMouse( x, y, button, down ) {
     await moveSharingPromptFrom(x, y);
-    if( down ) { // before you toggle, expect the mouse to be in the other state
-        robot.moveMouse(x, y);
-    }
-    else {
-        robot.dragMouse(x, y);
-    }
+    moveScreencastMouse(x, y);
     robot.mouseToggle(down ? DOWN : UP, button);
     return Promise.resolve(false);
 }
@@ -7025,15 +7084,51 @@ function queueScreencastKeys(keys, down, id) {
     return screencastKeyboardWrite;
 }
 
+async function sendGameEscape(emulator) {
+    // Never send an untargeted Escape press. Focus can change to Chrome between
+    // checking the menu and delivering the key, especially as a game exits.
+    const window = (await execFile("xdotool", ["getactivewindow"])).stdout.trim();
+    if( !/^[1-9]\d*$/.test(window) || emulator !== currentEmulator ) return;
+    if( currentSystem === "steam" ) {
+        if( !await emulator.ownsWindow(window) ) return;
+    } else {
+        const pid = (await execFile("xdotool", ["getwindowpid", window])).stdout.trim();
+        if( !/^[1-9]\d*$/.test(pid) ) return;
+        // Wine can open the game in a different process from its launcher.
+        if( Number(pid) !== emulator.pid ) {
+            const tag = emulator.windowEnv && emulator.windowEnv.GUYSTATION_GAME_WINDOW;
+            if( !tag ) return;
+            const env = await fs.promises.readFile("/proc/" + pid + "/environ", "utf8");
+            if( !env.split("\0").includes("GUYSTATION_GAME_WINDOW=" + tag) ) return;
+        }
+    }
+    if( emulator !== currentEmulator || !gameUsesEscape() ) return;
+    sendingGameEscape = true;
+    try {
+        // The press can destroy a Wine dialog. Release the X11 key even when
+        // that window no longer exists, or Escape can stay down and repeat.
+        await execFile("xdotool", ["keydown", "--window", window, "--delay", "0", "Escape",
+            "sleep", "0.04", "keyup", "--delay", "0", "Escape"]);
+    } finally { sendingGameEscape = false; }
+}
+
 async function screencastEscape(down, id) {
+    if( !down && screencastGameEscapes.delete(id) ) return;
     if( down ) {
-        if( !menuPage || menuPage.isClosed() || screencastMenuEscapes.has(id) ) return;
+        if( !menuPage || menuPage.isClosed() || screencastMenuEscapes.has(id) || screencastGameEscapes.has(id) ) return;
+        const emulator = currentEmulator;
+        const onMenu = await menuPage.evaluate(() => document.hasFocus() && !isRemoteMediaActive());
+        if( emulator !== currentEmulator ) return;
+        if( gameUsesEscape() && (!onMenu || currentGameStart !== null || emulator.dosMenuRequested === false) ) {
+            screencastGameEscapes.add(id);
+            if( doubleGameEscape(id) ) return homeFromEscape();
+            if( !onMenu ) await sendGameEscape(emulator);
+            return;
+        }
         // Escape during play returns Home. Only a press that starts on the menu
         // participates in the menu's double-tap and hold-to-quit shortcuts.
-        if( fullscreenPip || (currentEmulator && currentEmulator.dosMenuRequested === false) ||
-            !await menuPage.evaluate(() => document.hasFocus() && !isRemoteMediaActive()) ) {
-            return homeFromEscape();
-        }
+        if( fullscreenPip || !onMenu ) return homeFromEscape();
+        escapeTaps.delete(id);
         screencastMenuEscapes.add(id);
         if( screencastMenuEscapes.size > 1 ) return;
     } else if( !screencastMenuEscapes.delete(id) || screencastMenuEscapes.size ) return;
