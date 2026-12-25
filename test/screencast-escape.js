@@ -3,16 +3,22 @@
 const assert = require("assert");
 const fs = require("fs");
 const vm = require("vm");
+const execFile = require("util").promisify(require("child_process").execFile);
 const puppeteer = require("puppeteer");
 const ScreencastInputQueue = require("../src/lib/screencast-input");
 
 async function run() {
+    const code = fs.readFileSync(require.resolve("../src/index.js"), "utf8");
     const appWindow = process.env.GS_TEST_APP_WINDOW === "1";
-    const browser = await puppeteer.launch({
+    const options = {
         executablePath: process.env.CHROME_BIN || (fs.existsSync("/usr/bin/google-chrome") ? "/usr/bin/google-chrome" : puppeteer.executablePath()),
         headless: !appWindow, defaultViewport: null,
+        ignoreDefaultArgs: appWindow ? ["about:blank"] : [],
         args: ["--no-sandbox", "--no-proxy-server", ...(appWindow ? ["--app=about:blank", "--start-fullscreen"] : [])]
-    });
+    };
+    const reserveMenuEscape = vm.runInNewContext("(" + code.match(/^function reserveMenuEscape\([^]*?^\}/m)[0] + ")", {puppeteer});
+    reserveMenuEscape(options);
+    const browser = await puppeteer.launch(options);
     try {
         const page = (await browser.pages())[0] || await browser.newPage();
         await page.setRequestInterception(true);
@@ -30,9 +36,26 @@ async function run() {
         });
         const session = await page.target().createCDPSession();
         const mode = async () => (await session.send("Browser.getWindowForTarget")).bounds.windowState;
+        const disabled = args => args.filter(arg => arg.startsWith("--disable-features="));
+        const switches = disabled(browser.process().spawnargs);
+        assert.strictEqual(switches.length, 1);
+        assert(switches[0].includes("PressAndHoldEscToExitBrowserFullscreen"));
+        for (const original of disabled(puppeteer.defaultArgs())) assert(switches[0].startsWith(original + ","));
         if (appWindow) {
             await page.waitForFunction(() => matchMedia("(display-mode: fullscreen)").matches, {timeout: 5000});
             assert.strictEqual(await mode(), "fullscreen");
+            // DOM and DevTools key events bypass Chrome's browser-level hold timer.
+            // Run this test in Xvfb and target only this test browser's focused window.
+            await page.waitForFunction(() => document.hasFocus(), {timeout: 5000});
+            // Chrome can swallow the first press during its fullscreen transition.
+            await page.waitFor(1000);
+            const xid = (await execFile("xdotool", ["getactivewindow"])).stdout.trim();
+            assert.strictEqual(Number((await execFile("xdotool", ["getwindowpid", xid])).stdout), browser.process().pid);
+            await execFile("xdotool", ["keydown", "--window", xid, "Escape", "sleep", "2.9",
+                "keyup", "--window", xid, "Escape"]);
+            await page.waitForFunction(() => quitCount === 1 && escapeDown === null, {timeout: 1500});
+            assert.strictEqual(await mode(), "fullscreen", "holding Home should quit once and keep the menu fullscreen");
+            await page.evaluate(() => { quitCount = snapCount = 0; keysTime = {}; });
         } else {
             await page.click("#full");
             await page.waitForFunction(() => !!document.fullscreenElement);
@@ -41,7 +64,7 @@ async function run() {
         let homes = 0, mapped = false;
         const host = vm.createContext({
             menuPage: page, currentEmulator: null, fullscreenPip: false, hookLocked: false,
-            SYSTEM_DOS: "dos", SYSTEM_PC: "pc", currentSystem: null, currentGameStart: null, recordCurrentPlaytime: null,
+            SYSTEM_DOS: "dos", SYSTEM_PC: "pc", MEDIA: "media", currentSystem: null, currentGameStart: null, recordCurrentPlaytime: null,
             ESCAPE_DOUBLE_TAP_MS: 500, escapeTaps: new Map(), localEscapeSource: Symbol("keyboard"),
             localEscapeDown: false, sendingGameEscape: false, screencastGameEscapes: new Set(), setTimeout,
             screencastKeyboardWrite: Promise.resolve(), screencastMenuEscapes: new Set(),
@@ -52,8 +75,7 @@ async function run() {
             goHome: async () => { homes++; }, switch2Stream: {consumesMappedEscape: async () => mapped},
             console: {error: err => errors.push(err)}
         });
-        const code = fs.readFileSync(require.resolve("../src/index.js"), "utf8");
-        for (const name of ["gameUsesEscape", "doubleGameEscape", "localEscape", "sendGameEscape", "homeFromEscape",
+        for (const name of ["gameHasInput", "gameUsesEscape", "doubleGameEscape", "localEscape", "sendGameEscape", "homeFromEscape",
             "performScreencastButtons", "queueScreencastKeys", "screencastEscape",
             "writeScreencastKeys", "queueScreencastEvent", "endScreencastInput"]) {
             vm.runInContext(code.match(new RegExp("^(?:async )?function " + name + "\\([^]*?^\\}", "m"))[0], host);
@@ -97,7 +119,7 @@ async function run() {
         assert.strictEqual(homes, 1, "server media returns Home");
         await page.evaluate(() => { window.isRemoteMediaActive = () => false; });
         host.currentSystem = "dos";
-        host.currentEmulator = {dosMenuRequested: false};
+        host.currentEmulator = {menuRequested: false};
         await press(true);
         await press(true);
         assert.strictEqual(homes, 1, "one tap or a held key during startup cannot take over the menu");
@@ -106,11 +128,12 @@ async function run() {
         await press(false);
         assert.strictEqual(homes, 2, "two taps during DOSBox startup still return Home");
         host.currentSystem = "nes";
-        host.currentEmulator = true;
-        await page.evaluate(() => { window.isRemoteMediaActive = () => false; document.hasFocus = () => false; });
+        host.currentEmulator = {menuRequested: false};
+        await page.evaluate(() => { window.isRemoteMediaActive = () => false; document.hasFocus = () => true; });
         await press(true);
         await press(false);
-        assert.strictEqual(homes, 3, "game returns Home");
+        assert.strictEqual(homes, 3, "the game returns Home even if Chrome claims focus");
+        await page.evaluate(() => { document.hasFocus = () => false; });
         mapped = true;
         await press(true);
         await press(false);

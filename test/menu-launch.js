@@ -77,7 +77,6 @@ async function checkGesture(responseBeforeSecondTap, succeeds, savedView, device
     if( !responseBeforeSecondTap ) requests[0]("{}");
     await second.launch;
     assert.strictEqual(opened, succeeds ? 1 : 0);
-    assert.strictEqual(client.getLocalRecentGames(client.systemsDict).length, succeeds ? 1 : 0);
 
     // A hold following the double tap must not start a second screencast.
     client.requestMenuScreencast(first);
@@ -146,58 +145,6 @@ function checkSelectedPreviewRefresh() {
     assert.strictEqual(activeCard(), undefined);
 }
 
-function checkLocalRecentGames() {
-    const client = makeClient("desktop", () => 0);
-    const other = makeClient("touch", () => 0);
-    const games = {};
-    for( let i = 1; i <= 22; i++ ) games[i] = {game: String(i)};
-    const catalog = {
-        nes: {games},
-        media: {games: {Mix: {game: "Mix", isPlaylist: true, games: {track: {game: "track"}}},
-            Folder: {game: "Folder", isFolder: true, games: {"3": {game: "3"}}}}}
-    };
-    const launch = (system, game, parents = []) => client.rememberLocalLaunch(catalog, system, game, parents);
-    const list = (browser = client) => Array.from(browser.getLocalRecentGames(catalog),
-        item => [item.system, ...item.parents, item.game.game]);
-    const storage = client.window.localStorage;
-    storage.guystationLocalRecent = "{";
-    for( let game of Object.keys(games) ) launch("nes", game);
-    assert.strictEqual(list().length, 20);
-    assert.deepStrictEqual(list()[19], ["nes", "3"]);
-    launch("nes", "3");
-    launch("media", "3", ["Folder"]);
-    launch("media", "track", ["Mix"]);
-    launch("media", "Mix");
-    launch("nes", "missing");
-    launch("media", "Folder");
-    assert.deepStrictEqual(list().slice(0, 3), [["media", "Mix"], ["media", "Folder", "3"], ["nes", "3"]]);
-    assert.strictEqual(list().length, JSON.parse(storage.guystationLocalRecent).length);
-    assert.strictEqual(list().length, 20);
-    assert.deepStrictEqual(list(other), []);
-    const reopened = makeClient("desktop", () => 0);
-    reopened.window.localStorage = storage;
-    assert.deepStrictEqual(list(reopened), list());
-    reopened.isServer = true;
-    reopened.rememberLocalLaunch(catalog, "nes", "20", []);
-    assert.deepStrictEqual(list()[0], ["media", "Mix"]);
-
-    const folder = catalog.media.games.Folder;
-    catalog.media.games.Moved = folder;
-    delete catalog.media.games.Folder;
-    client.updateLocalRecentPaths(["media", "Folder"], ["media", "Moved"]);
-    assert.deepStrictEqual(list()[1], ["media", "Moved", "3"]);
-    client.updateLocalRecentPaths(["media", "Moved"], null);
-    delete catalog.nes.games["3"];
-    assert.deepStrictEqual(list()[1], ["nes", "22"]);
-
-    // Playback still works when the browser disallows persistent writes.
-    Object.defineProperty(other.window.localStorage, "guystationLocalRecent", {
-        set() { throw new Error("storage unavailable"); }
-    });
-    other.rememberLocalLaunch(catalog, "nes", "22", []);
-    assert.deepStrictEqual(list(other), [["nes", "22"]]);
-}
-
 function mockMenuSelection(client) {
     const buttons = {};
     client.document.getElementById = id => {
@@ -208,7 +155,7 @@ function mockMenuSelection(client) {
         return buttons[id];
     };
     client.messaging = client.document.getElementById("messaging");
-    return function select(system, game, parents, displayedSystem = client.isServer ? system : "local-recent") {
+    return function select(system, game, parents, displayedSystem = system) {
         const entry = client.getGamesInFolder(parents, system, true)[game];
         const recent = displayedSystem !== system;
         const row = client.createGameElement(system, entry, parents, recent ? system : null);
@@ -238,11 +185,9 @@ function checkLocalCdLaunches() {
         media: {games: {Mix: {isPlaylist: true, game: "Mix", games: {Song: track}}, Song: track}},
         nes: {games: {Mario: {game: "Mario", playing: true}}}
     };
-    const recent = () => JSON.parse(client.window.localStorage.guystationLocalRecent || "[]");
-    const browserPath = ["browser", "TV", "News"], playlistPath = ["media", "Mix"];
+    const browserPath = ["browser", "TV", "News"];
     const requests = [];
-    let shown = [], video, modal, popup;
-    client.redraw = () => { shown = recent(); };
+    let video, modal, popup;
     client.makeRequest = (method, route, data) => {
         assert.strictEqual(method, "POST");
         assert.strictEqual(route, "/recent");
@@ -258,11 +203,9 @@ function checkLocalCdLaunches() {
 
     clickCd("browser", "News", ["TV"]);
     assert.deepStrictEqual(requests, []);
-    assert.deepStrictEqual(recent(), []);
     popup = {};
     clickCd("browser", "News", ["TV"]);
     assert.deepStrictEqual(requests, [browserPath]);
-    assert.deepStrictEqual(shown, [browserPath]);
 
     let windowFill = 0, native = 0;
     const node = () => Object.assign(rowElement(), {
@@ -279,19 +222,17 @@ function checkLocalCdLaunches() {
     clickCd("media", "Mix", []);
     assert.ok(modal);
     assert.strictEqual(modal.remoteModeHome, undefined);
-    assert.deepStrictEqual(shown, [playlistPath, browserPath]);
     assert.deepStrictEqual(requests, [browserPath]);
 
-    // A delayed playing event must leave a newer local launch in first place.
+    // Media joins shared Recent once playback begins, even if another site opened first.
     const startPlayback = video.onplaying;
     clickCd("browser", "News", ["TV"]);
-    assert.deepStrictEqual(shown, [browserPath, playlistPath]);
+    assert.deepStrictEqual(requests, [browserPath, browserPath]);
     startPlayback();
     assert.deepStrictEqual(requests, [browserPath, browserPath, ["media", "Mix", "Song"]]);
-    assert.deepStrictEqual(recent(), [browserPath, playlistPath]);
 
     client.displayRemoteMedia("media", "Song", [], true);
-    assert.deepStrictEqual(recent(), [browserPath, playlistPath]);
+    assert.strictEqual(video.onplaying, null, "Server-launched tracks should not record a second launch on playback");
     assert.strictEqual(modal.remoteModeHome, undefined);
     client.requestMediaFullscreen = () => { native++; };
     client.mediaStartsFullscreen = () => true;
@@ -307,7 +248,7 @@ function checkLocalCdLaunches() {
     client.displayRemoteMedia("media", "Song", [], false, true);
     assert.deepStrictEqual([native, windowFill], [2, 1], "mobile starts in its regular player");
 
-    // Require Quit protects the game running on the station when using either recent list.
+    // Require Quit protects the game running on the station when launching from Recent.
     const checks = [];
     client.startRequest = () => { client.makingRequest = true; };
     client.standardFailure = () => { client.makingRequest = false; };
@@ -327,7 +268,7 @@ function checkLocalCdLaunches() {
     client.document.getElementById("launch-game").click();
     assert.deepStrictEqual(checks, [browserPath]);
 
-    const song = select("media", "Song", [], "local-recent");
+    const song = select("media", "Song", [], "recent");
     modal = null;
     client.activateMenuItem("keyboard", song, true);
     assert.strictEqual(typeof modal.remoteModeHome, "function");
@@ -429,7 +370,7 @@ async function checkRemoteModeControls(device, remoteMode, isServer) {
         assert.deepStrictEqual(actions.splice(0), [["browser", "TV", "Local news"]]);
 
         for( const [game, parents, displayedSystem] of [
-            ["Stream", [], "browser"], ["Stream Remote", ["TV"], "recent"], ["Stream", [], "local-recent"]
+            ["Stream", [], "browser"], ["Stream Remote", ["TV"], "recent"], ["Stream", [], "recent"]
         ] ) {
             const row = select("browser", game, parents, displayedSystem);
             for( const input of ["click", "Enter"] ) {
@@ -645,7 +586,7 @@ async function checkManualQuitLaunches() {
         [protectedMenu, true, true, false, ["/launch/check", "viewer", "controllers", "/launch"]],
         [ordinaryMenu, true, true, false, ["viewer", "controllers", "/launch"]]
     ] ) {
-        const events = [], recent = [];
+        const events = [];
         const error = JSON.stringify({message: "Quit the current game first"});
         let viewer = viewerAlreadyOpen ? {} : null;
         client.window.localStorage.guystationRemoteMode = "true";
@@ -656,7 +597,6 @@ async function checkManualQuitLaunches() {
         client.closeModal = () => { events.push("close viewer"); viewer = null; };
         client.displayPreferredScreencast = ready => { events.push("viewer"); viewer = viewer || {}; ready(); };
         client.autoloadEzProfiles = ready => { events.push("controllers"); ready(); };
-        client.rememberLocalLaunch = (catalog, system, game) => recent.push([system, game]);
         client.makeRequest = (method, route, params, success, failure) => {
             assert.strictEqual(method, "POST");
             assert.deepStrictEqual([params.system, ...params.parents, params.game], ["nes", "Favorites", "First"]);
@@ -670,7 +610,6 @@ async function checkManualQuitLaunches() {
         };
         assert.strictEqual(await client.launchGame("nes", "First", ["Favorites"]), succeed);
         assert.deepStrictEqual(events, expected);
-        assert.deepStrictEqual(recent, succeed ? [["nes", "First"]] : []);
         assert.strictEqual(client.makingRequest, false);
     }
 }
@@ -803,7 +742,6 @@ async function checkInterruptedOpen(interruptBeforeConnect) {
 (async () => {
     checkRecentGames();
     checkSelectedPreviewRefresh();
-    checkLocalRecentGames();
     checkLocalCdLaunches();
     checkRemoteMediaHome();
     checkLocalBrowserAddresses();

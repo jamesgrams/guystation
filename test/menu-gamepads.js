@@ -330,6 +330,157 @@ async function checkTvPowerOff() {
     step(3000);
     assert.deepStrictEqual(requests, [["wake", "loft"], ["off", "loft"]], "one power off after the last Linux disconnect");
     client.localTvGamepadsChanged(null);
+
+    // Remote Mode can turn the TV off even when the client has no disconnect helper.
+    requests.length = 0;
+    client.document.hasFocus = () => true;
+    pads[0] = {...local(0), mapping: "standard"};
+    pads[1] = {...local(1), mapping: "", id: "Nintendo Wii Remote Pro Controller (Vendor: 057e Product: 0330)"};
+    pads[2] = {...local(2), id: "GuyStation Gamepad"};
+    function press(index, ...buttons) {
+        pads[index].buttons = Array.from({length: 17}, (_, i) => ({pressed: buttons.includes(i)}));
+        step();
+    }
+    delete client.localStorage.guystationWakeRemote;
+    client.syncTvWakeSettings();
+    press(0, 8, 5);
+    press(0);
+    client.localStorage.guystationRemoteMode = "true";
+    client.isServer = true;
+    press(0, 8, 5);
+    press(0);
+    client.isServer = false;
+    delete client.localStorage.guystationPowerOffRemote;
+    client.syncTvWakeSettings();
+    press(0, 8, 5);
+    press(0);
+    client.localStorage.guystationPowerOffRemote = "loft";
+    client.syncTvWakeSettings();
+    press(0, 8);
+    press(1, 5);
+    press(2, 8, 5);
+    press(0);
+    press(1);
+    press(2);
+    await settle();
+    assert.deepStrictEqual(requests, [], "Minus + R requires Remote Mode, a selected TV and a single local pad on a client");
+
+    client.localStorage.guystationWakeRemote = "loft";
+    client.syncTvWakeSettings();
+    press(0, 8, 5);
+    await settle();
+    step(12000);
+    press(0, 8);
+    press(0);
+    await settle();
+    assert.deepStrictEqual(requests.splice(0), [["off", "loft"]], "holding and releasing Minus + R turns off once without waking");
+    press(0, 1);
+    await settle();
+    assert.deepStrictEqual(requests.splice(0), [["wake", "loft"]], "a fresh button can wake the TV after the shortcut");
+
+    step(12000);
+    disconnect(0);
+    disconnect(2);
+    press(1, 5);
+    step(75);
+    press(1, 5, 8);
+    step(500);
+    await settle();
+    assert.deepStrictEqual(requests, [["off", "loft"]], "R then Minus on a raw Wii U Pro works while still connected");
+    disconnect(1);
+    step(3000);
+    await settle();
+    assert.deepStrictEqual(requests, [["off", "loft"]], "the helper disconnecting immediately afterwards does not send a second off");
+    pads[0] = {...local(0), mapping: "standard"};
+    press(0, 8);
+    step(500);
+    await settle();
+    assert.deepStrictEqual(requests.slice(1), [["wake", "loft"]], "Minus alone still wakes the TV");
+    delete client.localStorage.guystationRemoteMode;
 }
 
-checkTvWake().then(checkTvPowerOff).catch(err => { console.error(err); process.exitCode = 1; });
+function checkGameInput() {
+    const step = (ms = 10) => poll(now + ms);
+    const pad = id => ({id, buttons: Array(17).fill(0), axes: [0, 0]});
+    const local = pad("Local"), virtual = pad("GuyStation Gamepad");
+    delete client.localStorage.guystationWakeRemote;
+    delete client.localStorage.guystationPowerOffRemote;
+    client.syncTvWakeSettings();
+    pads.splice(0, pads.length, local, virtual);
+    client.document.hasFocus = () => true;
+    client.disableMenuControls = false;
+    client.isServer = true;
+    step();
+
+    // A controller can already be moving while startup is loading the EZ profile.
+    client.makingRequest = true;
+    local.axes[0] = 1;
+    virtual.buttons[9] = 1;
+    step();
+    assert.deepStrictEqual(actions.splice(0), [], "launch preparation must not change the menu selection");
+
+    // Chrome can report focus throughout play, or briefly lose it and regain it.
+    client.setGameInputActive(true);
+    client.makingRequest = false;
+    function keyBlocked(keyCode) {
+        let prevented = false, stopped = false;
+        listeners.keydown({keyCode, preventDefault() { prevented = true; }, stopImmediatePropagation() { stopped = true; }});
+        return prevented && stopped;
+    }
+    assert([13, 27, 32, 39].every(keyBlocked), "mapped controller keys must not activate focused menu controls");
+    local.axes[0] = 0;
+    virtual.buttons[9] = 0;
+    virtual.buttons[7] = virtual.buttons[5] = 1;
+    step();
+    local.axes[0] = 1;
+    virtual.buttons[5] = 0;
+    step();
+    virtual.buttons[5] = 1;
+    step();
+    local.buttons[1] = virtual.buttons[9] = 1;
+    step();
+    client.document.hasFocus = () => false;
+    listeners.blur();
+    step();
+    client.document.hasFocus = () => true;
+    step(500);
+    assert.deepStrictEqual(actions.splice(0), [], "gameplay must not move, launch, cycle saves or change profiles");
+
+    // Home can arrive before Chrome regains focus. Sample held inputs on the
+    // first focused poll, including a button pressed during the transition.
+    client.document.hasFocus = () => false;
+    listeners.blur();
+    client.setGameInputActive(false);
+    assert(!keyBlocked(13), "Home restores keyboard activation");
+    virtual.buttons.fill(0);
+    local.buttons[7] = 1;
+    step();
+    client.document.hasFocus = () => true;
+    step();
+    step(1000);
+    assert.deepStrictEqual(actions.splice(0), [], "held A, stick and save trigger must not carry over to Home");
+    virtual.buttons[14] = 1;
+    step();
+    virtual.buttons[14] = 0;
+    virtual.buttons[9] = 1;
+    step();
+    assert.deepStrictEqual(actions.splice(0), [["shelf", "Down", 1], ["launch", 1]], "another pad remains usable");
+    local.buttons[1] = 0;
+    step();
+    local.buttons[1] = 1;
+    step();
+    assert.deepStrictEqual(actions.splice(0), [["launch", 0]], "A rearms independently of a held stick");
+    local.axes[0] = local.buttons[7] = 0;
+    step();
+    local.axes[0] = local.buttons[7] = 1;
+    step();
+    assert.deepStrictEqual(actions.splice(0), [["save", 1], ["shelf", "Right", 1]], "fresh controls work after Home");
+
+    client.isServer = false;
+    client.setGameInputActive(true);
+    local.buttons[9] = 1;
+    step();
+    assert.deepStrictEqual(actions.splice(0), [["launch", 0]], "a separate remote menu remains usable during play");
+}
+
+checkTvWake().then(checkTvPowerOff).then(checkGameInput).catch(err => { console.error(err); process.exitCode = 1; });

@@ -1846,15 +1846,6 @@ body {
     animation: none;
 }
 
-.bookshelf .bookshelf-layer img.bookshelf-site-icon {
-    position: absolute;
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    max-width: 64%;
-    max-height: 60%;
-}
-
 .bookshelf-folder-label {
     position: absolute;
     inset: auto calc(12% + 1px) 1px 1px;
@@ -1888,8 +1879,8 @@ body {
 }
 
 .bookshelf-placeholder {
-    background-color: #c9c9c9;
-    background-image: radial-gradient(ellipse at 50% 35%, #ffffff78, transparent 72%);
+    background-color: #33353b;
+    background-image: radial-gradient(ellipse at 50% 34%, #ffffff18, transparent 72%);
     pointer-events: none;
 }
 
@@ -1900,13 +1891,14 @@ body {
     overflow-wrap: anywhere;
     display: grid;
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(0, 1fr) 36%;
+    grid-template-rows: minmax(0, 1fr) 41%;
     align-items: center;
     width: 100%;
     height: 100%;
-    padding: 7% 6% 4%;
+    padding: 12% 6% 10%;
     border-radius: inherit;
-    color: #241c2b;
+    color: #fff9ee;
+    text-shadow: 0 1px 3px #0006;
     font-size: min(calc(var(--shelf-cover-height) * 0.102), 50px);
     font-weight: bold;
     line-height: 1.05;
@@ -1915,7 +1907,7 @@ body {
 .bookshelf-placeholder.medium-title { font-size: min(calc(var(--shelf-cover-height) * 0.084), 42px); }
 .bookshelf-placeholder.long-title { font-size: min(calc(var(--shelf-cover-height) * 0.067), 36px); }
 
-.bookshelf-placeholder > span {
+.bookshelf-placeholder > span:not(.bookshelf-train) {
     grid-row: 2;
     display: -webkit-box;
     -webkit-line-clamp: 3;
@@ -1924,7 +1916,7 @@ body {
     text-wrap: balance;
 }
 
-.bookshelf-placeholder.long-title > span { -webkit-line-clamp: 4; }
+.bookshelf-placeholder.long-title > span:not(.bookshelf-train) { -webkit-line-clamp: 4; }
 
 .bookshelf .bookshelf-placeholder img {
     position: static;
@@ -1938,18 +1930,52 @@ body {
     animation: none;
 }
 
-.bookshelf .bookshelf-fallback .bookshelf-site-icon {
+.bookshelf-train {
+    position: relative;
+    grid-row: 1;
     justify-self: center;
-    max-width: min(68%, 112px);
-    max-height: min(75%, 112px);
+    width: 94%;
+    aspect-ratio: 1.72;
 }
 
-.bookshelf .bookshelf-layer .bookshelf-animal,
-.bookshelf .bookshelf-layer .bookshelf-stream {
+.bookshelf .bookshelf-train img {
     position: absolute;
-    inset: 5% 5% auto;
-    width: 90%;
-    height: 72%;
+    left: 5%;
+    bottom: 19%;
+    width: 40%;
+    height: auto;
+}
+
+.bookshelf .bookshelf-train .bookshelf-animal {
+    bottom: 21.5%;
+    transform: scaleX(-1);
+}
+
+.bookshelf .bookshelf-train .bookshelf-site-icon {
+    bottom: 40%;
+    max-height: 50%;
+    object-position: center bottom;
+    transform: translateY(calc(10% + var(--icon-padding, 0%)));
+}
+
+/* Keep the wagon in front of the passenger and the enamel shading on the paint. */
+.bookshelf-train::after {
+    --train: url("cover-train.webp") center bottom / 100% auto no-repeat;
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: var(--train-paint, #8c8c8c) var(--train);
+    background-blend-mode: luminosity;
+    -webkit-mask: var(--train);
+    mask: var(--train);
+}
+
+.bookshelf-layer .bookshelf-train {
+    position: absolute;
+    width: 83%;
+    left: 8.5%;
+    top: 39%;
+    transform: translateY(-50%);
 }
 
 .bookshelf-title, .bookshelf-empty {

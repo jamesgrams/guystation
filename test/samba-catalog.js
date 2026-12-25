@@ -146,7 +146,7 @@ function checkMenuAfterStorageEdit() {
     const menu = vm.createContext({XMLHttpRequest, socket: null, sambaUrl: "storage", window: {location: new URL("http://player")},
         systemsDict: player, systemsDictHash: "player-initial", fullscreenPip: true, redraw: noop, alertSuccess: noop,
         endRequest: noop, closeModal: noop, RECENT_LIMIT: 20});
-    for( const name of ["makeRequest", "changeSave", "standardSuccess", "getRecentGames", "resolveLocalRecentPath"] ) {
+    for( const name of ["makeRequest", "changeSave", "standardSuccess", "getRecentGames"] ) {
         vm.runInContext(code.match(new RegExp("^function " + name + "\\([^]*?^\\}", "m"))[0], menu);
     }
     function editSave() {
@@ -166,8 +166,7 @@ function checkMenuAfterStorageEdit() {
         systemsDictHash: "player-edited", systemsDictHashNoPlaytimeInfo: "player-shape", fullscreenPip: true});
     assert.deepStrictEqual(Object.keys(menu.systemsDict.steam.games), ["101"]);
     assert(menu.systemsDict.snes.games.Example);
-    assert.strictEqual(menu.getRecentGames(menu.systemsDict)[0].game.game, "101");
-    assert(!menu.resolveLocalRecentPath(menu.systemsDict, ["steam", "100"]));
+    assert.deepStrictEqual(Array.from(menu.getRecentGames(menu.systemsDict), entry => entry.game.game), ["101"]);
     assert.strictEqual(menu.systemsDictHash, "player-edited");
     assert.strictEqual(menu.systemsDictHashNoPlaytimeInfo, "player-shape");
     const before = menu.systemsDict;
@@ -216,7 +215,7 @@ async function checkLocalCatalog() {
         console: {warn: (...args) => warnings.push(args)}, fetchGameData() {},
         generateSaves: async () => ({savesDict: {}}), deleteGame: async (system, game) => deleted.push(game)
     });
-    for( const name of ["generateGames", "getTotalPlaytime", "launchGame", "generateRomLocation", "launchRomLocation"] ) {
+    for( const name of ["generateGames", "getTotalPlaytime", "openGame", "generateRomLocation", "launchRomLocation"] ) {
         vm.runInContext(source.match(new RegExp("^ *(?:async )?function " + name + "\\([^]*?^\\}", "m"))[0], catalog);
     }
     try {
@@ -240,7 +239,7 @@ async function checkLocalCatalog() {
         assert.ok(warnings.some(args => args.includes(path.join(root, "Broken"))));
         assert.strictEqual(await fsExtra.readFile(meta("Broken"), "utf8"), "{");
         // The saved index can point past the last surviving track.
-        const launchPlaylist = catalog.launchGame;
+        const launchPlaylist = catalog.openGame;
         Object.assign(catalog, {
             isInvalidGame: () => false, getGameDictEntry: () => games.Mixed, isBeingPlayed: () => false,
             isBrowserOrClone: () => false, menuPage: {isClosed: () => false}, SYSTEM_PS1: "ps1",

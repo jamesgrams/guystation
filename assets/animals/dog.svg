@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 80" width="100" height="80" stroke="#090909" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" fill="#874222">
+  <!-- Cocoa, adapted from drawDog in dog.js. -->
+  <path d="M27 41 C22 54 32 64 25 68 Q17 70 25 74 Q34 75 33 69 Q33 59 35 39 M65 41 C60 54 70 64 63 68 Q55 70 63 74 Q72 75 71 69 Q71 59 73 39"/>
+  <path d="M7 24 C2 24 -3 14 7 14 Q12 14 12 9 Q14 4 22 4 C36 4 34 18 34 21 C39 34 52 24 72 29 Q80 35 98 29 Q88 36 79 35 C86 44 80 49 72 49 Q57 54 32 49 C7 49 30 29 7 24Z"/>
+  <path d="M19 41 C14 54 24 64 17 68 Q9 70 17 74 Q26 75 25 69 Q25 59 27 39 M73 41 C68 54 78 64 71 68 Q63 70 71 74 Q80 75 79 69 Q79 59 81 39"/>
+  <path d="M20 9 C24 19 24 19 28 9"/>
+  <circle cx="15" cy="12" r="1.45" fill="#090909" stroke="none"/>
+  <circle cx="4" cy="17" r="3.1" fill="#090909" stroke="none"/>
+</svg>

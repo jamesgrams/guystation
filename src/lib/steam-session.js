@@ -162,8 +162,23 @@ async function inspectLibrary(uid) {
     return {alive: windows.length > 0, windows};
 }
 
+// Only use a game's own shortcut when both its Steam AppID and window match.
+// Forcing fullscreen through the WM leaves Undertale's surface at 640x480.
+const fullscreenShortcuts = {
+    "391540": {title: "UNDERTALE", key: "F4"}
+};
+
+async function checkGameFullscreen(id, shortcut) {
+    const {stdout} = await exec("xprop", ["-id", id, "WM_NAME", "_NET_WM_STATE"], commandOptions);
+    const title = stdout.match(/^WM_NAME\([^)]+\) = "(.*)"$/m);
+    if( !title || title[1] !== shortcut.title ) return false;
+    if( /\b_NET_WM_STATE_FULLSCREEN\b/.test(stdout) ) return true;
+    await exec("xdotool", ["key", "--window", id, "--delay", "100", shortcut.key], commandOptions);
+    return false;
+}
+
 const linux = {
-    readAccount, dispatch, inspectGame, inspectLibrary, isGameReaper, processInfo,
+    readAccount, dispatch, inspectGame, inspectLibrary, isGameReaper, processInfo, checkGameFullscreen,
     signal(pid, signal) {
         try { process.kill(Number(pid), signal); }
         catch(err) { if( err.code !== "ESRCH" ) throw err; }
@@ -266,6 +281,13 @@ async function openSteamSession(appId, username, launcher, platform) {
     setMouseWindow(state.windows[0]);
     let closing = false, focusing = false, timer, missing = false;
     const stopped = new Map();
+    // Some games show a window before accepting input. Check only during
+    // startup so a later manual switch to windowed mode sticks.
+    const shortcut = fullscreenShortcuts[appId];
+    let fullscreenChecks = shortcut ? 3 : 0;
+    function needsFullscreen() {
+        return fullscreenChecks > 0 && session.running && !session.menuRequested && !stopped.size && !closing && !focusing;
+    }
     let pauseGeneration = 0;
     session.ownsWindow = async function(id) {
         const xid = Number(id);
@@ -348,14 +370,19 @@ async function openSteamSession(appId, username, launcher, platform) {
     async function monitor() {
         if( !session.running ) return;
         try {
+            const checkFullscreen = needsFullscreen();
             // Most games keep one reaper for their entire session. Check its
             // exact identity without enumerating every process/window each second.
-            if( !state.reapers || !state.reapers.length || !await platform.isGameReaper(state.reapers[0], appId) ) {
+            if( checkFullscreen || !state.reapers || !state.reapers.length || !await platform.isGameReaper(state.reapers[0], appId) ) {
                 state = await inspect();
             }
             const absent = !state.alive;
             if( absent && missing && !closing ) { finish(true); return; }
             missing = absent;
+            if( checkFullscreen && needsFullscreen() ) {
+                fullscreenChecks--;
+                if( state.windows.length && await platform.checkGameFullscreen(state.windows[0].id, shortcut) ) fullscreenChecks = 0;
+            }
         } catch(err) { /* A failed observation does not establish that the game exited. */ }
         if( session.running ) timer = setTimeout(monitor, platform.pollInterval).unref();
     }

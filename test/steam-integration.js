@@ -26,7 +26,8 @@ function loadServer(context) {
     for (const name of [
         "getData", "deleteKeyRecursive", "getTotalPlaytime", "updateGameMetaData", "recordItemLaunch",
         "writeResponse", "writeActionResponse", "writeLockedResponse", "manualQuitConflict", "isBeingPlayed",
-        "isBrowserOrClone", "getGameDictEntry", "launchGame", "launchSteam", "quitGame", "blankCurrentGame",
+        "isBrowserOrClone", "getGameDictEntry", "launchGame", "openGame", "launchSteam", "quitGame", "blankCurrentGame",
+        "gameHasInput", "syncMenuInput",
         "startUpdatePlaytime", "stopUpdatePlaytime", "goHome", "pauseGame", "rejectSteamEdit",
         "setMultipleControls", "setControls"
     ]) {
@@ -46,7 +47,7 @@ function loadServer(context) {
 async function run() {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "guystation-steam-api-"));
     const games = ["10", "20"].map(appId => ({appId, name: "Title " + appId, launcher: "native", steamRoot: dir}));
-    const windows = new Set(), dispatched = [], focused = [];
+    const windows = new Set(), dispatched = [], focused = [], inputStates = [];
     let allowClose = true, rejectDispatch = false, menuFocus = 0, staleWindow;
     const platform = {
         readAccount: async name => ({name, uid: 1000}),
@@ -63,6 +64,7 @@ async function run() {
             return {alive: windows.has("library"), windows: windows.has("library") ? [{id: "library"}] : []};
         },
         async dispatch(account, launcher, id) {
+            assert.strictEqual(inputStates[inputStates.length - 1], true, "menu blocked before Steam dispatch");
             assert.deepStrictEqual([account.name, launcher], ["player", "native"]);
             if (rejectDispatch) throw new Error("Steam needs sign-in");
             dispatched.push(id);
@@ -88,14 +90,15 @@ async function run() {
         readMetadataFile, updateMetadataFile, desktopAccount: {username: "player"}, desktopHome: dir,
         setInterval, clearInterval, setTimeout, pcChangeLoop: null, WATCH_FOLDERS_INTERVAL: 1, UPDATE_PLAYTIME_INTERVAL: 2000,
         currentEmulator: null, currentGame: null, currentSystem: null, currentParentsString: null, currentGameStart: null,
-        stoppingGuystation: false,
+        stoppingGuystation: false, pendingGameLaunches: 0, needToRefocusGame: false, SYSTEM_DOS: "dos",
         currentPlaytimeInterval: null, recordCurrentPlaytime: null, steamCatalogRevision: null, systemsDict: {},
         catalogPreviewsChanged: false, clientSocketIds: [], hash: require("object-hash"), requestLocked: false,
         sambaOn: false, SEPARATOR: "/", MEDIA: "media", BROWSER: "browser", properResolution: true, dedicatedMenuWindow: true,
         fullscreenPip: false, pipWindowParent: null, IP: "127.0.0.1", SUCCESS: "success", FAILURE: "failure",
         HTTP_OK: 200, HTTP_SEMANTIC_ERROR: 422, HTTP_TEMPORARILY_UNAVAILABLE: 503,
         ERROR_MESSAGES: {gameBeingPlayed: "Quit first", genericError: "Unexpected failure", noGame: "Unknown game"},
-        menuPage: {isClosed: () => false, bringToFront: async () => menuFocus++}, menuPageIsActive: () => false,
+        menuPage: {isClosed: () => false, bringToFront: async () => menuFocus++,
+            evaluate: async (fn, active) => inputStates.push(active)}, menuPageIsActive: () => true,
         stopFullscreenChecks: noop, saveCurrentResolution: noop, ensurePipNotFullscreen: noop, updateTwitchStream: noop, updateMute: noop,
         syncPipWindow: noop, disableQuitMotionDetectGameOnIdle: noop, ensureProperResolution: noop,
         blankOnboardInstance: noop, pauseRemoteMedia: noop,
@@ -129,9 +132,12 @@ async function run() {
         }
         await request("post", "/launch", {...first, parents: ["folder"]}, 422);
         assert.deepStrictEqual(dispatched, []);
+        const blocked = () => inputStates[inputStates.length - 1];
+        assert.strictEqual(blocked(), false, "failed launch returns controls");
 
         const started = await request("post", "/launch", first);
         assert.strictEqual(started.itemLaunched, true);
+        assert.strictEqual(blocked(), true);
         const item = started.systems.steam.games["10"];
         assert(item.playing && item.lastLaunched && item.playtimeInfo.totalSessions === 1);
         await request("post", "/launch/check", second, 422);
@@ -143,10 +149,12 @@ async function run() {
         assert((await request("post", "/home", {})).didPause);
         assert.strictEqual(pauses, 1);
         assert.strictEqual(menuFocus, 1);
+        assert.strictEqual(blocked(), false, "Home returns controls even when Chrome already reports focus");
         assert(windows.has("10"));
         await request("post", "/launch/check", first);
         const resumed = await request("post", "/launch", {...first, requireManualQuit: true});
         assert.strictEqual(resumed.systems.steam.games["10"].playtimeInfo.totalSessions, 2);
+        assert.strictEqual(blocked(), true);
         assert.deepStrictEqual(dispatched, ["10"]);
         assert.deepStrictEqual(focused, ["10", "10"]);
 
@@ -155,13 +163,16 @@ async function run() {
         await request("post", "/launch", second, 422);
         assert.deepStrictEqual(dispatched, ["10"]);
         assert(state.currentEmulator.running);
+        assert.strictEqual(blocked(), true, "a failed switch leaves the first game in control");
         allowClose = true;
         // Home keeps the old Steam session alive. Its window can disappear
         // partway through wmctrl's first listing after the close request.
         assert((await request("post", "/home", {})).didPause);
         assert.strictEqual(pauses, 2);
         staleWindow = first.game;
+        inputStates.length = 0;
         const switched = await request("post", "/launch", second);
+        assert(inputStates.length && inputStates.every(Boolean), "replacing a paused game never enables the menu mid-launch");
         assert.strictEqual(staleWindow, null);
         assert.deepStrictEqual(dispatched, ["10", "20"]);
         assert.strictEqual(switched.systems.steam.games["10"].playing, undefined);
@@ -170,6 +181,7 @@ async function run() {
         const stopped = await request("post", "/quit", {});
         assert.strictEqual(stopped.systems.steam.games["20"].playing, undefined);
         assert.strictEqual(state.currentEmulator, null);
+        assert.strictEqual(blocked(), false, "Quit returns controls");
         assert.deepStrictEqual([...windows], []);
         rejectDispatch = true;
         const launchHistory = await fs.readJson(history);
@@ -180,6 +192,7 @@ async function run() {
         const focusBeforeExit = menuFocus;
         windows.delete("10"); // The game exits from its own menu.
         await until(() => menuFocus > focusBeforeExit);
+        assert.strictEqual(blocked(), false, "a game that exits on its own returns controls");
         assert.strictEqual(state.currentEmulator, null);
         assert(!(await request("get", "/data")).systems.steam.games["10"].playing);
 
@@ -210,7 +223,9 @@ async function run() {
         assert.strictEqual(opened.systems.steam.playing, true);
         assert.deepStrictEqual(opened.systems.steam.games, {});
         assert.strictEqual(state.currentGameStart, null);
+        assert.strictEqual(blocked(), true, "the Library also owns input without recording playtime");
         await request("post", "/home", {});
+        assert.strictEqual(blocked(), false);
         await request("post", "/launch", {...library, requireManualQuit: true});
         assert.strictEqual(focused[focused.length - 1], "library");
         const closed = await request("post", "/quit", {});

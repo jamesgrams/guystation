@@ -175,6 +175,70 @@ async function checkMouseWindow() {
     await session.quit();
 }
 
+async function checkUndertaleFullscreen() {
+    const source = fs.readFileSync(require.resolve("../src/lib/steam-session"), "utf8");
+    const keys = [];
+    let title = "Steam", fullscreen = false;
+    const checkGameFullscreen = vm.runInNewContext("(" + source.match(/^async function checkGameFullscreen\([^]*?^\}/m)[0] + ")", {
+        commandOptions: {},
+        async exec(command, args) {
+            if( command === "xprop" ) {
+                assert.strictEqual(args[1], "0x42");
+                return {stdout: 'WM_NAME(STRING) = "' + title + '"\n_NET_WM_STATE(ATOM) = ' +
+                    (fullscreen ? "_NET_WM_STATE_FULLSCREEN, _NET_WM_STATE_FOCUSED" : "_NET_WM_STATE_FOCUSED")};
+            }
+            assert.strictEqual(command, "xdotool");
+            keys.push(Array.from(args));
+        }
+    });
+    const shortcut = {title: "UNDERTALE", key: "F4"};
+    await checkGameFullscreen("0x42", shortcut);
+    assert.deepStrictEqual(keys, [], "never toggle a Steam dialog");
+    title = "UNDERTALE";
+    fullscreen = true;
+    assert(await checkGameFullscreen("0x42", shortcut));
+    assert.deepStrictEqual(keys, [], "do not toggle a fullscreen window back to windowed");
+
+    const {platform, state} = fixture();
+    state.alive = true;
+    state.windows = [{id: "0x41"}];
+    platform.inspectGame = async id => {
+        assert.strictEqual(id, "391540");
+        return state;
+    };
+    const checks = [];
+    platform.checkGameFullscreen = async (id, rule) => {
+        checks.push(id);
+        fullscreen = checks.length > 2; // first press was too early for the runner
+        return checkGameFullscreen(id, rule);
+    };
+    const session = await launchSteamSession({...options, appId: "391540"}, platform);
+    session.menuRequested = true;
+    await delay(25);
+    assert.deepStrictEqual(checks, [], "no fullscreen input while at Home");
+    state.windows = [{id: "0x42"}];
+    await session.focus();
+    session.menuRequested = false;
+    for( let i = 0; i < 30 && checks.length < 3; i++ ) await delay(5);
+    assert.deepStrictEqual(checks, ["0x42", "0x42", "0x42"]);
+    const key = ["key", "--window", "0x42", "--delay", "100", "F4"];
+    assert.deepStrictEqual(keys, [key, key], "target the current game window and verify before retrying");
+    state.alive = false;
+    state.windows = [];
+    await session.quit();
+
+    const other = fixture();
+    other.platform.checkGameFullscreen = async id => checks.push(id);
+    other.state.alive = true;
+    other.state.windows = [{id: "0x55"}];
+    const another = await launchSteamSession(options, other.platform);
+    await delay(25);
+    assert(!checks.includes("0x55"), "unconfigured games never receive fullscreen shortcuts");
+    other.state.alive = false;
+    other.state.windows = [];
+    await another.quit();
+}
+
 async function checkGamePause() {
     const {platform, state, calls} = fixture();
     state.alive = true;
@@ -297,6 +361,7 @@ async function run() {
     await checkSnapDispatch();
     await checkLibrary();
     await checkMouseWindow();
+    await checkUndertaleFullscreen();
     await checkGamePause();
     await checkWindowListingErrors();
     const {calls, platform, state} = fixture();

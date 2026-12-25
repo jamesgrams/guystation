@@ -8,6 +8,10 @@ var GAMEPAD_INTERVAL = 500;
 var GAMEPAD_INPUT_INTERVAL = 10;
 var TV_WAKE_COOLDOWN_MS = 10000;
 var TV_DISCONNECT_DELAY_MS = 1500;
+var TV_POWER_CHORD_MS = 250;
+// The standard Gamepad layout and Linux's raw Wii U Pro layout agree on these.
+var TV_MINUS_BUTTON = 8;
+var TV_R_BUTTON = 5;
 var SCREENCAST_GAMEPAD_INPUT_INTERVAL = 4;
 var REDRAW_INTERVAL = 10000;
 var FOCUS_NEXT_INTERVAL = 500;
@@ -47,7 +51,6 @@ var CONTENT_HINT = "motion";
 var SORT_PLAYTIME = "totalPlaytime";
 var SORT_RECENT = "mostRecentPlaytime";
 var RECENT_SYSTEM = "recent";
-var LOCAL_RECENT_KEY = "guystationLocalRecent";
 var RECENT_LIMIT = 20;
 var KEY_BUTTON_EXTRA = 20; // the extra size in pixels of a key button to a regular button
 var MIN_STREAM_SEARCH_LENGTH = 3;
@@ -423,7 +426,6 @@ var MOTION_DETECT_STILL_QUIT_THRESHOLD = 1000*60*5 / CAPTURE_INTERVAL;
 var expandCountLeft; // We always need to have a complete list of systems, repeated however many times we want, so the loop works properly
 var expandCountRight;
 var systemsDict;
-var localRecentFallback;
 var systemsDictHash;
 var systemsDictHashNoPlaytimeInfo;
 var profilesDict;
@@ -445,6 +447,9 @@ var nonGameSystems = [];
 var nonSaveSystems = ["browser", "media","pc", "dos", "steam"];
 var keyboardMenuRepeat = {};
 var gamepadMenuRepeats = [];
+var gameInputActive = false;
+var sampleHeldGameInputs = false;
+var heldGameInputs = [];
 var gamepadPollTimeout;
 var tvWake = {id: "", buttons: []};
 var tvPowerOff = {id: "", pads: new Set()};
@@ -920,7 +925,7 @@ function load() {
         if( event.key === "guystationWakeRemote" || event.key === "guystationPowerOffRemote" || event.key === null ) {
             syncTvWakeSettings();
         }
-        if( (viewChanged || (!isServer && event.key === LOCAL_RECENT_KEY)) && document.querySelector(".system.selected") ) {
+        if( viewChanged && document.querySelector(".system.selected") ) {
             redraw(null, null, null, null, null, null, true);
         }
     });
@@ -1191,6 +1196,15 @@ function moveMenuDirection(direction) {
  * Enable controls.
  */
 function enableControls() {
+    // A controller can also emit keyboard events. Intercept these before a focused
+    // cover or button handles Enter. The host's native hook still handles Home.
+    document.addEventListener("keydown", function(event) {
+        if( gameInputActive && !disableMenuControls &&
+            ([13, 27, 32].includes(event.keyCode) || (event.keyCode >= 37 && event.keyCode <= 40)) ) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+        }
+    }, true);
     document.onkeydown = function(event) {
         if( event.key === "Escape" || event.keyCode === 27 ) {
             var player = document.querySelector(".modal #remote-media-form");
@@ -1451,81 +1465,6 @@ function getRecentGames(catalog) {
     return recent.sort((a, b) => b.time - a.time).slice(0, RECENT_LIMIT);
 }
 
-// Store only catalog paths. Titles, artwork and launch actions come from the current library.
-function readLocalRecentPaths() {
-    if( localRecentFallback ) return localRecentFallback;
-    try {
-        var paths = JSON.parse(window.localStorage[LOCAL_RECENT_KEY] || "[]");
-        if( Array.isArray(paths) ) return paths.filter(path => Array.isArray(path) &&
-            path.length >= 2 && path.every(part => typeof part === "string" && part.length));
-    } catch(err) {}
-    return [];
-}
-
-function saveLocalRecentPaths(paths) {
-    var seen = new Set();
-    var recent = [];
-    for( var path of paths ) {
-        var key = JSON.stringify(path);
-        if( seen.has(key) ) continue;
-        seen.add(key);
-        recent.push(path);
-        if( recent.length === RECENT_LIMIT ) break;
-    }
-    try {
-        window.localStorage[LOCAL_RECENT_KEY] = JSON.stringify(recent);
-        localRecentFallback = null;
-    } catch(err) {
-        localRecentFallback = recent;
-    }
-}
-
-function resolveLocalRecentPath(catalog, path) {
-    var system = path[0];
-    if( !catalog || !Object.prototype.hasOwnProperty.call(catalog, system) ) return;
-    var games = catalog[system].games;
-    for( var i = 1; i < path.length; i++ ) {
-        if( !games || !Object.prototype.hasOwnProperty.call(games, path[i]) ) return;
-        var entry = games[path[i]];
-        // The player reports a playlist's current track. Its launchable shortcut is the playlist.
-        if( entry.isPlaylist || i === path.length - 1 ) {
-            if( !entry.isFolder && !entry.status ) return {system, game: entry, parents: path.slice(1, i)};
-            return;
-        }
-        games = entry.games;
-    }
-}
-
-function getLocalRecentGames(catalog) {
-    return readLocalRecentPaths().map(path => resolveLocalRecentPath(catalog, path)).filter(Boolean).slice(0, RECENT_LIMIT);
-}
-
-function rememberLocalLaunch(catalog, system, game, parents) {
-    if( isServer || !game ) return;
-    var item = resolveLocalRecentPath(catalog, [system].concat(parents || [], game));
-    if( !item ) return;
-    var path = [system].concat(item.parents, item.game.game);
-    var existing = readLocalRecentPaths();
-    if( JSON.stringify(existing[0]) === JSON.stringify(path) ) return;
-    saveLocalRecentPaths([path].concat(existing.filter(previous => resolveLocalRecentPath(catalog, previous))));
-    return true;
-}
-
-// Apply this browser's successful library edit to shortcuts, including games inside a moved folder.
-function updateLocalRecentPaths(oldPath, newPath) {
-    if( isServer ) return;
-    var paths = readLocalRecentPaths();
-    var matches = path => oldPath.every((part, i) => path[i] === part);
-    if( paths.some(matches) ) {
-        var updated = [];
-        for( var path of paths ) {
-            if( !matches(path) ) updated.push(path);
-            else if( newPath ) updated.push(newPath.concat(path.slice(oldPath.length)));
-        }
-        saveLocalRecentPaths(updated);
-    }
-}
-
 function gameSourceSystem(element) {
     return element.hasAttribute("data-source-system") ? element.getAttribute("data-source-system") : element.closest(".system").getAttribute("data-system");
 }
@@ -1569,20 +1508,21 @@ function bookshelfAnimalInTitle(title) {
     }
 }
 
-const bookshelfTints = new Map();
+const bookshelfIconStyles = new Map();
 
-function bookshelfTint(image) {
+function bookshelfIconStyle(image) {
     var canvas = document.createElement("canvas");
     canvas.width = canvas.height = 32;
     var context = canvas.getContext("2d", {willReadFrequently: true});
     context.drawImage(image, 0, 0, 32, 32);
     var pixels = context.getImageData(0, 0, 32, 32).data;
     // Group similar hues. Weight by visible color so transparent padding,
-    // white lettering and dark outlines don't overwhelm a logo or coat.
-    var hues = new Map(), dominant, area = 0;
+    // white lettering and dark outlines don't overwhelm the logo.
+    var hues = new Map(), dominant, area = 0, lastVisible = -1;
     for( var i = 0; i < pixels.length; i += 4 ) {
         var alpha = pixels[i + 3] / 255;
         if( !alpha ) continue;
+        if( alpha > 0.25 ) lastVisible = i;
         area += alpha;
         var r = pixels[i], g = pixels[i + 1], b = pixels[i + 2];
         var max = Math.max(r, g, b), chroma = max - Math.min(r, g, b);
@@ -1597,9 +1537,12 @@ function bookshelfTint(image) {
         group.area += alpha;
         if( !dominant || group.weight > dominant.weight ) dominant = group;
     }
-    if( !dominant ) return {hue: 0, saturation: 0};
+    // Ignore transparent space below the logo so it rests against the wagon rim.
+    var bottom = Math.floor(lastVisible / 4 / canvas.width) + 1;
+    var padding = bottom ? 100 * (1 - bottom / canvas.height) : 0;
+    if( !dominant ) return {hue: 0, saturation: 0, padding};
     // Keep muted artwork muted and avoid amplifying tiny specks of color.
-    return {hue: Math.round(dominant.hue / dominant.weight),
+    return {padding, hue: Math.round(dominant.hue / dominant.weight),
         saturation: Math.round(Math.min(72, 0.6 * dominant.weight / dominant.area, 4 * dominant.weight / area))};
 }
 
@@ -1619,43 +1562,52 @@ function addBookshelfPlaceholder(tile, system, folders, entry) {
     var hash = 2166136261;
     for( var i = 0; i < key.length; i++ ) hash = Math.imul(hash ^ key.charCodeAt(i), 16777619);
     tile.classList.add("bookshelf-placeholder");
+    var train = document.createElement("span");
+    train.className = "bookshelf-train";
+    tile.appendChild(train);
     var image = document.createElement("img");
+    train.appendChild(image);
     image.alt = "";
     image.loading = "lazy";
     image.decoding = "async";
     image.draggable = false;
-    tile.prepend(image);
-    function loadArt(src) {
-        function applyTint() {
-            if( !bookshelfTints.has(src) ) {
-                // An unreadable image can still be displayed on a neutral backdrop.
-                try { bookshelfTints.set(src, bookshelfTint(image)); }
-                catch(err) { bookshelfTints.set(src, null); }
+    var lightness = 19 + (hash >>> 16) % 6;
+    function paintTrain(hue, saturation = 36 + (hash >>> 8) % 14) {
+        tile.style.backgroundColor = "hsl(" + hue + ", " + saturation + "%, " + lightness + "%)";
+        tile.style.setProperty("--train-paint", "hsl(" + hue + ", " + Math.min(saturation, 37) + "%, 55%)");
+    }
+    function showSiteIcon(src) {
+        image.className = "bookshelf-site-icon";
+        image.onerror = showAnimal;
+        function applyIconStyle() {
+            if( !bookshelfIconStyles.has(src) ) {
+                // A cross-origin icon can still ride in a neutral train.
+                try { bookshelfIconStyles.set(src, bookshelfIconStyle(image)); }
+                catch(err) { bookshelfIconStyles.set(src, {hue: 0, saturation: 0, padding: 0}); }
             }
-            var tint = bookshelfTints.get(src);
-            if( tint ) tile.style.backgroundColor = "hsl(" + tint.hue + ", " + tint.saturation + "%, " + (72 + (hash >>> 16) % 11) + "%)";
+            var style = bookshelfIconStyles.get(src);
+            image.style.setProperty("--icon-padding", style.padding + "%");
+            paintTrain(style.hue, Math.min(style.saturation, 51));
         }
-        tile.style.backgroundColor = "";
-        image.onload = null;
-        if( bookshelfTints.has(src) ) applyTint();
-        else image.onload = applyTint;
+        if( bookshelfIconStyles.has(src) ) applyIconStyle();
+        else image.onload = applyIconStyle;
         image.src = src;
     }
     function showAnimal() {
         var animal = bookshelfAnimalInTitle(title) || bookshelfAnimals[(hash >>> 0) % bookshelfAnimals.length];
+        paintTrain((hash >>> 12) % 360);
         image.className = "bookshelf-animal";
+        image.onload = null;
         image.onerror = () => image.remove();
-        loadArt("/assets/animals/" + animal + ".webp");
+        image.src = "/assets/animals/" + animal + ".svg";
     }
     if( isLocalStreamGame(system, entry) ) {
-        tile.style.backgroundColor = "#60b6ff";
+        paintTrain(208);
         image.className = "bookshelf-stream";
         image.onerror = showAnimal;
-        image.src = "/assets/stream-controller.webp";
+        image.src = "/assets/stream-controller.svg";
     } else if( entry.favicon && entry.cover && entry.cover.url ) {
-        image.className = "bookshelf-site-icon";
-        image.onerror = showAnimal;
-        loadArt(entry.cover.url);
+        showSiteIcon(entry.cover.url);
     } else showAnimal();
 }
 
@@ -2082,19 +2034,13 @@ function draw( startSystem ) {
     var bookshelf = isBookshelfView();
     document.body.classList.toggle("bookshelf-mode", bookshelf);
     var systemKeys = Object.keys(systemsDict).sort();
-    var recentSystems = new Map();
+    // Keep the shortcut shelf distinct from a real system named "recent".
+    var recentKey = systemKeys.includes(RECENT_SYSTEM) ? "/" + RECENT_SYSTEM : RECENT_SYSTEM;
     if( !currentSearch ) {
-        function addRecentSystem(id, title, entries) {
-            // A leading slash keeps the shortcut list distinct from a real system with the same name.
-            var systemKey = systemKeys.includes(id) ? "/" + id : id;
-            recentSystems.set(systemKey, {title, icon: "/assets/" + id + ".png", entries});
-        }
-        addRecentSystem(RECENT_SYSTEM, "Recent", getRecentGames(systemsDict));
-        if( !isServer ) addRecentSystem("local-recent", "Local Recent", getLocalRecentGames(systemsDict));
-        if( bookshelf ) systemKeys.unshift(...Array.from(recentSystems.keys()).reverse());
+        if( bookshelf ) systemKeys.unshift(recentKey);
         else {
             var recentIndex = systemKeys.findIndex(key => key > RECENT_SYSTEM);
-            systemKeys.splice(recentIndex < 0 ? systemKeys.length : recentIndex, 0, ...recentSystems.keys());
+            systemKeys.splice(recentIndex < 0 ? systemKeys.length : recentIndex, 0, recentKey);
         }
     }
     var systemElements = [];
@@ -2103,7 +2049,7 @@ function draw( startSystem ) {
     for(var i=0; i<systemKeys.length; i++) {
         var systemKey = systemKeys[i];
         var system = systemsDict[systemKey];
-        var recentSystem = recentSystems.get(systemKey);
+        var recentSystem = systemKey === recentKey;
 
         // Create the element for the system
         var systemElement = document.createElement("div");
@@ -2114,11 +2060,11 @@ function draw( startSystem ) {
 
         // Get the icon
         var icon = "/systems/" + systemKey + "/icon.png";
-        if( recentSystem ) icon = recentSystem.icon;
+        if( recentSystem ) icon = "/assets/recent.png";
         else if( systemKey === "steam" ) icon = "/assets/steam.svg";
         var img = document.createElement("img");
         img.setAttribute("src", icon);
-        img.alt = recentSystem ? recentSystem.title : shelfNames[systemKey] || systemKey;
+        img.alt = recentSystem ? "Recent" : shelfNames[systemKey] || systemKey;
         if( !bookshelf && systemKey === "steam" ) {
             img.setAttribute("role", "button");
             img.setAttribute("aria-label", "Open Steam library");
@@ -2131,7 +2077,7 @@ function draw( startSystem ) {
         gamesElement.classList.add("games");
         if( recentSystem ) {
             var selection = startSystem && startSystem.games && startSystem.games[systemKey];
-            for( var entry of recentSystem.entries ) {
+            for( var entry of getRecentGames(systemsDict) ) {
                 var shortcut = createGameElement(entry.system, entry.game, entry.parents, entry.system);
                 shortcut.setAttribute("data-source-system", entry.system);
                 if( selection && selection.sourceSystem === entry.system && selection.game === entry.game.game && selection.parents === shortcut.getAttribute("data-parents") ) {
@@ -2172,8 +2118,7 @@ function draw( startSystem ) {
 
         // Append the games list element to the system
         systemElement.appendChild(gamesElement);
-        if( bookshelf ) prepareBookshelf(systemElement, gamesElement, systemKey,
-            recentSystem ? recentSystem.title : shelfNames[systemKey] || systemKey);
+        if( bookshelf ) prepareBookshelf(systemElement, gamesElement, systemKey, img.alt);
 
         // Add the system element to the list of systems
         systemElements.push(systemElement);
@@ -3604,14 +3549,7 @@ function openRemoteMediaBrowser( system, fromRemoteMode ) {
         var opened = window.open(data.siteUrl, "_blank", appWindow ? "noopener" : "");
         if( !opened && !appWindow ) return;
     }
-    recordLocalMediaLaunch(system, selected.game, selected.parents);
     recordSharedRecentItem(system, selected.game, selected.parents);
-}
-
-function recordLocalMediaLaunch(system, game, parents) {
-    if( rememberLocalLaunch(systemsDict, system, game, parents) ) {
-        redraw(null, null, null, null, null, null, true);
-    }
 }
 
 function recordSharedRecentItem(system, game, parents) {
@@ -4252,7 +4190,7 @@ function displayRemoteMedia(system, game, parents, serverLaunched, fromRemoteMod
         videoElement.onloadeddata = null;
         videoElement.onplaying = null;
     };
-    form.playTrack = function(track, entries, openingPlayer) {
+    form.playTrack = function(track, entries) {
         // Keep the video and its controls attached across tracks, including in fullscreen and PiP.
         entries = entries || getMediaTracks(selected.system, selected.parents);
         var entry = entries[track];
@@ -4268,8 +4206,6 @@ function displayRemoteMedia(system, game, parents, serverLaunched, fromRemoteMod
         if( !serverLaunched ) {
             videoElement.onplaying = function() {
                 videoElement.onplaying = null;
-                // The CD button already recorded the opening track. Count later tracks when they play.
-                if( !openingPlayer ) recordLocalMediaLaunch(selected.system, track, selected.parents);
                 recordSharedRecentItem(selected.system, track, selected.parents);
             };
         }
@@ -4287,7 +4223,7 @@ function displayRemoteMedia(system, game, parents, serverLaunched, fromRemoteMod
         };
         videoElement.src = ["systems", selected.system, "games"].concat(selected.parents, track, entry.rom).map(encodeURIComponent).join("/");
     };
-    form.playTrack(selected.game, entries, true);
+    form.playTrack(selected.game, entries);
  
     var stopHomeControls;
     launchModal( form, function() { 
@@ -4306,7 +4242,6 @@ function displayRemoteMedia(system, game, parents, serverLaunched, fromRemoteMod
             if( stopHomeControls && menuFillsScreen ) wrappedVideo.setWindowFullscreen(true);
             else requestMediaFullscreen(wrappedVideo);
         }
-        if( !serverLaunched ) recordLocalMediaLaunch(selected.system, selected.game, selected.parents);
     }
 }
 
@@ -8524,7 +8459,6 @@ function launchGame( system, game, parents, callback, withScreencast, previousMe
                 makeRequest( "POST", "/launch", target,
                 function( responseText ) {
                     var response = JSON.parse(responseText);
-                    if( response.itemLaunched !== false ) rememberLocalLaunch(response.systems || systemsDict, system, game, parents);
                     // An idle catalog poll while the viewer is connecting must not close it before launch.
                     if( openedViewer ) remoteModeViewer = openedViewer;
                     standardSuccess(response, "Game launched", null, null, null, null, null, null, true);
@@ -8643,7 +8577,6 @@ function updateGame( oldSystem, oldGame, oldParents, system, game, file, parents
     function( responseText ) {
         var newSystem = system || oldSystem;
         var newGame = game || oldGame;
-        updateLocalRecentPaths([oldSystem].concat(oldParents, oldGame), [newSystem].concat(parents, newGame));
         standardSuccess(responseText, "Game successfully updated", oldSystem, newSystem, oldGame, newGame, oldParents, parents);
     },
     function( responseText ) { standardFailure( responseText ) }, true, true, false, uploadButton );
@@ -8658,7 +8591,6 @@ function updateGame( oldSystem, oldGame, oldParents, system, game, file, parents
 function deleteGame( system, game, parents ) {
     makeRequest( "DELETE", "/game", { "system": system, "game": game, "parents": parents }, 
     function( responseText ) {
-        updateLocalRecentPaths([system].concat(parents, game), null);
         standardSuccess(responseText, "Game successfully deleted", system, null, game, null, parents, null);
     },
     function( responseText ) { standardFailure( responseText ) }, false, true );
@@ -9034,7 +8966,10 @@ async function requestTvWake(selection, now) {
     selection.pending = true;
     selection.next = now + TV_WAKE_COOLDOWN_MS;
     try {
-        if( tvPowerOff.id === selection.id && tvPowerOff.pending ) await tvPowerOff.pending;
+        if( tvPowerOff.id === selection.id ) {
+            tvPowerOff.ignoreDisconnectUntil = 0;
+            if( tvPowerOff.pending ) await tvPowerOff.pending;
+        }
         if( selection === tvWake ) await window.tvRemotes.wake(selection.id);
     } catch(err) {
         selection.next = 0;
@@ -9049,9 +8984,11 @@ function isLocalTvController(pad) {
     return pad && !/GuyStation Gamepad|Vendor: 0003 Product: 0003/i.test(pad.id);
 }
 
-function scheduleTvPowerOff() {
-    tvPowerOff.confirmed = true;
-    tvPowerOff.deadline = performance.now() + TV_DISCONNECT_DELAY_MS;
+function scheduleTvPowerOff(now = performance.now(), confirmed = true) {
+    // A local helper may disconnect the controller for the same Minus + R press.
+    if( now < tvPowerOff.ignoreDisconnectUntil ) return;
+    tvPowerOff.confirmed = confirmed;
+    tvPowerOff.deadline = now + TV_DISCONNECT_DELAY_MS;
 }
 
 // The server menu can see a Bluetooth connection even if the button that
@@ -9079,6 +9016,10 @@ function suspendTvDisconnectPolling() {
     if( !tvPowerOff.confirmed ) tvPowerOff.deadline = 0;
 }
 
+function tvPowerShortcutEnabled() {
+    return tvPowerOff.id && !isServer && window.localStorage.guystationRemoteMode === "true";
+}
+
 function powerOffTvOnDisconnect(gamepads, foreground, now) {
     var state = tvPowerOff;
     if( !state.id ) return;
@@ -9090,20 +9031,32 @@ function powerOffTvOnDisconnect(gamepads, foreground, now) {
     }
     var hadPads = state.pads.size > 0;
     if( foreground ) state.pads.clear();
+    var shortcutPad;
     for( var i = 0; gamepads && i < gamepads.length; i++ ) {
         var pad = gamepads[i];
-        if( isLocalTvController(pad) && pad.connected !== false ) state.pads.add(i);
+        if( !isLocalTvController(pad) || pad.connected === false ) continue;
+        state.pads.add(i);
+        if( pad.buttons && buttonPressed(pad.buttons[TV_MINUS_BUTTON]) &&
+            buttonPressed(pad.buttons[TV_R_BUTTON]) && tvPowerShortcutEnabled() ) shortcutPad = i;
     }
+    // The browser can turn off the TV even when no local helper disconnects the pad.
+    if( shortcutPad !== undefined ) {
+        if( state.shortcutPad === undefined && !state.pending ) state.shortcutRequested = true;
+        state.ignoreDisconnectUntil = now + TV_DISCONNECT_DELAY_MS;
+    }
+    state.shortcutPad = shortcutPad;
     if( state.pads.size || localTvPadCount > 0 ) {
         state.deadline = 0;
         state.confirmed = false;
     } else if( foreground && state.foreground && hadPads ) {
-        state.deadline = now + TV_DISCONNECT_DELAY_MS;
+        scheduleTvPowerOff(now, false);
     } else if( !foreground && !state.confirmed ) {
         state.deadline = 0;
     }
     state.foreground = foreground;
-    if( !state.deadline || now < state.deadline || state.pending || (state.id === tvWake.id && tvWake.pending) ) return;
+    if( !state.shortcutRequested && (!state.deadline || now < state.deadline) ) return;
+    if( state.pending || (state.id === tvWake.id && tvWake.pending) ) return;
+    state.shortcutRequested = false;
     state.deadline = 0;
     if( state.id === tvWake.id ) tvWake.next = 0;
     state.pending = window.tvRemotes.powerOff(state.id)
@@ -9127,11 +9080,35 @@ function wakeTvOnControllerPress(gamepads, now) {
         }
         for( var j = 0; j < pad.buttons.length; j++ ) {
             var down = buttonPressed(pad.buttons[j]);
-            if( down && !previous.buttons[j] ) pressed = true;
+            if( down && !previous.buttons[j] ) {
+                // Give the other half of Minus + R a moment to arrive before waking the TV.
+                if( (j === TV_MINUS_BUTTON || j === TV_R_BUTTON) && tvPowerShortcutEnabled() ) {
+                    previous.wakeAt = now + TV_POWER_CHORD_MS;
+                } else pressed = true;
+            }
             previous.buttons[j] = down;
         }
+        if( previous.wakeAt && now >= previous.wakeAt ) pressed = true;
+        if( pressed || tvPowerOff.shortcutPad !== undefined ) previous.wakeAt = 0;
     }
+    if( tvPowerOff.shortcutPad !== undefined || tvPowerOff.shortcutRequested ) return;
     if( pressed && !tvWake.pending && now >= tvWake.next ) requestTvWake(tvWake, now);
+}
+
+// Only the host menu receives this handoff. Browser focus can flicker on launch
+// and during capture, and virtual controllers are visible to Chrome too.
+function setGameInputActive(active) {
+    if( !isServer || active === gameInputActive ) return;
+    gameInputActive = active;
+    sampleHeldGameInputs = !active;
+    heldGameInputs.length = 0;
+    gamepadMenuRepeats.length = profileTaps.length = heldMenuLaunches.length = 0;
+    keyboardMenuRepeat = {};
+    menuLaunchTaps.clear();
+}
+
+function canNavigateWithGamepad() {
+    return !disableMenuControls && !gameInputActive && !(isServer && makingRequest);
 }
 
 /**
@@ -9157,7 +9134,8 @@ function manageGamepadInput() {
             }
         }
         // Discard pending taps when leaving the menu or removing a controller.
-        var menuPadCount = focused && !disableMenuControls ? gamepads.length : 0;
+        var menuReady = focused && canNavigateWithGamepad();
+        var menuPadCount = menuReady ? gamepads.length : 0;
         gamepadMenuRepeats.length = menuPadCount;
         profileTaps.length = menuPadCount;
         heldMenuLaunches.length = menuPadCount;
@@ -9180,6 +9158,7 @@ function manageGamepadInput() {
             var gp = gamepads[i];
             if( !gp || gp.connected === false ) {
                 delete gamepadMenuRepeats[i];
+                delete heldGameInputs[i];
                 delete profileTaps[i];
                 delete heldMenuLaunches[i];
                 menuLaunchTaps.delete(i);
@@ -9188,7 +9167,8 @@ function manageGamepadInput() {
                 continue;
             }
             nextPoll = isScreencast && currentConnectedVirtualControllers > 0 ? SCREENCAST_GAMEPAD_INPUT_INTERVAL : GAMEPAD_INPUT_INTERVAL;
-            var isMenu = !disableMenuControls && focused && gp.buttons;
+            // An earlier pad in this poll may already have launched a game.
+            var isMenu = menuReady && canNavigateWithGamepad() && gp.buttons;
             if(!gamepadButtonsDown[i] || !focused) {
                 gamepadButtonsDown[i] = {};
                 gamepadAxisLastValues[i] = {};
@@ -9276,8 +9256,21 @@ function manageGamepadInput() {
                 }
             }
 
+            if( tvPowerOff.shortcutPad === i ) {
+                delete profileTaps[i];
+                continue;
+            }
             // Handle the menu controls
             if( isMenu ) {
+                // On return, ignore only the controls carried over from the game.
+                // A held stick must not disable other buttons or another player.
+                var down = gamepadButtonsDown[i];
+                if( sampleHeldGameInputs ) heldGameInputs[i] = Object.keys(down).filter(key => down[key]);
+                if( heldGameInputs[i] ) {
+                    heldGameInputs[i] = heldGameInputs[i].filter(key => down[key]);
+                    for( var key of heldGameInputs[i] ) delete gamepadButtonsPressed[i][key];
+                    if( !heldGameInputs[i].length ) delete heldGameInputs[i];
+                }
                 // See this helpful image for mappings: https://www.html5rocks.com/en/tutorials/doodles/gamepad/gamepad_diagram.png
                 // A or Start - launch a game (no need to quit a game, since they should have escape mapped to a key so they can go back to the menu)
                 var launchButtons = (joyMapping.A || []).concat(joyMapping.Start || []);
@@ -9334,6 +9327,7 @@ function manageGamepadInput() {
                 if( joyMapping["L2"] && joyMapping["L2"].filter(el => gamepadButtonsPressed[i][el]).length ) playNextMedia(-1);
             }
         }
+        if( menuReady ) sampleHeldGameInputs = false;
     }
     catch( err ) {
         console.log(err);
@@ -9373,8 +9367,9 @@ function moveGamepadMenu(index, now) {
     var repeat = gamepadMenuRepeats[index];
     if( !repeat ) repeat = gamepadMenuRepeats[index] = {save: {}, move: {}};
     var down = gamepadButtonsDown[index];
+    var ignored = heldGameInputs[index];
     function held(control) {
-        return joyMapping[control] && joyMapping[control].some(key => down[key]);
+        return joyMapping[control] && joyMapping[control].some(key => down[key] && !(ignored && ignored.includes(String(key))));
     }
 
     var save = null;

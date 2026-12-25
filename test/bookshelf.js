@@ -108,7 +108,21 @@ async function checkBookshelfHeader(page) {
     }
 }
 
-async function checkStreamCover(page) {
+function checkTrainColors(background, paint) {
+    // Normalizing the RGB channels removes differences in brightness and saturation.
+    function hue(rgb) {
+        const min = Math.min(...rgb), range = Math.max(...rgb) - min;
+        assert(range > 0, "The train and its backdrop should be colored");
+        return rgb.map(channel => (channel - min) / range);
+    }
+    const backdrop = background.match(/\d+/g).map(Number);
+    const train = paint.match(/\d+/g).map(Number);
+    assert(Math.max(...backdrop) + Math.min(...backdrop) < 0.6 * 255, "The backdrop should be dark");
+    const a = hue(backdrop), b = hue(train);
+    assert(a.every((value, i) => Math.abs(value - b[i]) < 0.1), "The train should match its backdrop");
+}
+
+async function checkTrainPassengers(page) {
     const result = await page.evaluate(async () => {
         function render(siteUrl, game = "Stream", system = "browser") {
             const row = document.createElement("div");
@@ -117,24 +131,44 @@ async function checkStreamCover(page) {
         }
         const url = "http://localhost/assets/stream.html";
         const tile = render(url);
-        const icon = tile.querySelector(".bookshelf-stream");
-        icon.loading = "eager";
-        await icon.decode();
+        const icon = tile.querySelector(".bookshelf-train .bookshelf-stream");
+        for (const cover of [tile, render(url, "Dog")]) {
+            const row = cover.parentElement;
+            const rider = cover.querySelector(".bookshelf-train img");
+            rider.loading = "eager";
+            await rider.decode();
+            row.className = "bookshelf";
+            row.style.cssText = "width:180px;height:250px;--shelf-cover-height:250px;position:fixed";
+            document.body.appendChild(row);
+            const train = rider.parentElement.getBoundingClientRect();
+            const box = rider.getBoundingClientRect();
+            row.remove();
+            // The wagon fills the left half. Its rim is 60% down and its base is at 85%.
+            const bottom = (box.bottom - train.top) / train.height;
+            if (!(box.width > 0 && box.left > train.left && box.right < train.left + train.width / 2 &&
+                box.top >= train.top && box.top < train.top + train.height / 2 && bottom > 0.73 && bottom < 0.85)) {
+                throw new Error(rider.src + " should sit inside the wagon with its top visible above the rim");
+            }
+        }
+        tile.style.color = tile.style.getPropertyValue("--train-paint");
         const others = [render(url, "Steam"), render(url, "Stream", "media"), render("http://localhost/"),
             render("https://example.org/assets/stream.html"), render("http://localhost:9000/assets/stream.html"),
             render("http://10.0.5.18/"), render("http://localhost/watch?url=/assets/stream.html")];
-        return {icon: icon.getAttribute("src"), color: tile.style.backgroundColor, title: tile.textContent,
+        return {icon: icon.getAttribute("src"), color: tile.style.backgroundColor, paint: tile.style.color, title: tile.textContent,
             relative: !!render("/assets/stream.html?input=1").querySelector(".bookshelf-stream"),
             others: others.every(el => el.querySelector(".bookshelf-animal") && !el.querySelector(".bookshelf-stream"))};
     });
-    assert.deepStrictEqual(result, {icon: "/assets/stream-controller.webp", color: "rgb(96, 182, 255)",
-        title: "Stream", relative: true, others: true});
+    const {color, paint, ...cover} = result;
+    checkTrainColors(color, paint);
+    const [r, g, b] = color.match(/\d+/g).map(Number);
+    assert(b > r && b > g, "The local Stream cover should stay blue");
+    assert.deepStrictEqual(cover, {icon: "/assets/stream-controller.svg", title: "Stream", relative: true, others: true});
 }
 
 async function checkAnimalCovers(page) {
-    const files = fs.readdirSync(path.join(assets, "animals")).filter(name => name.endsWith(".webp"));
+    const files = fs.readdirSync(path.join(assets, "animals")).filter(name => name.endsWith(".svg"));
     assert.strictEqual(files.length, 50);
-    assert.deepStrictEqual(await page.evaluate(() => bookshelfAnimals.map(name => name + ".webp").sort()), files.sort());
+    assert.deepStrictEqual(await page.evaluate(() => bookshelfAnimals.map(name => name + ".svg").sort()), files.sort());
     assert.deepStrictEqual(await page.evaluate(() => [
         "Peppa Pig", "Mickey Mouse Clubhouse", "DuckTales", "Red Pandas", "Peregrine-Falcon",
         "Mice and Wolves", "Wolves", "Bunnies", "Rabbit's Adventure", "Cats & Dogs",
@@ -154,38 +188,42 @@ async function checkAnimalCovers(page) {
             context.fillStyle = color;
             context.fillRect(9, 9, 14, 14);
             const row = document.createElement("div");
-            addBookshelfCover(row, {game: "Site", favicon: true, cover: {url: canvas.toDataURL()}}, "browser", []);
-            const icon = row.querySelector(".bookshelf-site-icon");
+            const site = {game: "Site", favicon: true, cover: {url: canvas.toDataURL()}};
+            addBookshelfCover(row, site, "browser", ["Links"]);
+            const icon = row.querySelector(".bookshelf-train .bookshelf-site-icon");
             // decode() can resolve before the tint's load handler runs.
             await new Promise((resolve, reject) => {
                 icon.addEventListener("load", resolve, {once: true});
                 icon.addEventListener("error", reject, {once: true});
                 icon.loading = "eager";
             });
-            return icon.parentElement.style.backgroundColor.match(/\d+/g).map(Number);
+            function colors(container) {
+                const tile = container.querySelector(".bookshelf-train .bookshelf-site-icon").closest(".bookshelf-placeholder");
+                container.style.color = tile.style.getPropertyValue("--train-paint");
+                return [tile.style.backgroundColor, container.style.color];
+            }
+            // The folder creates another train for the same icon using its cached tint.
+            const folder = document.createElement("div");
+            addBookshelfFolder(folder, {game: "Links", games: {Site: site}}, "browser", []);
+            return {cover: colors(row), preview: colors(folder)};
         }
         return Promise.all(["#18dd70", "#2244ef", "#aaa"].map(render));
     });
-    const [green, blue, gray] = icons;
-    assert(green[1] > green[2] && green[2] > green[0] && green[0] > 100, "Green icon needs a lighter green tint");
-    assert(blue[2] > blue[1] && blue[1] > blue[0] && blue[0] > 100, "Blue icon needs a lighter blue tint");
-    assert(gray[0] === gray[1] && gray[1] === gray[2], "Neutral icon needs a neutral tint");
-    await page.evaluate(async files => {
+    for (const {cover, preview} of icons) assert.deepStrictEqual(preview, cover, "Folder should reuse the site's train colors");
+    for (const {cover} of icons.slice(0, 2)) checkTrainColors(...cover);
+    const [green, blue, gray] = icons.map(({cover}) => cover[0].match(/\d+/g).map(Number));
+    assert(green[1] > green[2] && green[2] > green[0], "Green icon needs a green tint");
+    assert(blue[2] > blue[1] && blue[1] > blue[0], "Blue icon needs a blue tint");
+    assert(gray[0] < 0.3 * 255, "A neutral site background should stay dark");
+    for (const color of icons[2].cover) {
+        const rgb = color.match(/\d+/g).map(Number);
+        assert(rgb[0] === rgb[1] && rgb[1] === rgb[2], "Neutral icon needs a neutral train and background");
+    }
+    const colors = await page.evaluate(async files => {
         const canvas = document.createElement("canvas");
         canvas.width = canvas.height = 32;
         const context = canvas.getContext("2d", {willReadFrequently: true});
-        for (const file of files) {
-            const row = document.createElement("div");
-            const name = file.slice(0, -5).replace(/-/g, " ").toUpperCase();
-            addBookshelfCover(row, {game: "The " + name + " Adventure"}, "nes", ["Favorites"]);
-            const image = row.querySelector(".bookshelf-animal");
-            if (image.getAttribute("src") !== "/assets/animals/" + file) throw new Error("Wrong animal for " + name);
-            await new Promise((resolve, reject) => {
-                image.addEventListener("load", resolve, {once: true});
-                image.addEventListener("error", reject, {once: true});
-                image.loading = "eager";
-            });
-            if (!image.parentElement.style.backgroundColor) throw new Error("Missing background for " + name);
+        function checkTransparency(image, file) {
             context.clearRect(0, 0, 32, 32);
             context.drawImage(image, 0, 0, 32, 32);
             const pixels = context.getImageData(0, 0, 32, 32).data;
@@ -195,19 +233,39 @@ async function checkAnimalCovers(page) {
                 throw new Error(file + " needs both art and transparency");
             }
         }
+        const train = new Image();
+        train.src = "/assets/cover-train.webp";
+        await train.decode();
+        checkTransparency(train, train.src);
+        const colors = [];
+        for (const file of files) {
+            const row = document.createElement("div");
+            const name = file.slice(0, -4).replace(/-/g, " ").toUpperCase();
+            addBookshelfCover(row, {game: "The " + name + " Adventure"}, "nes", ["Favorites"]);
+            const image = row.querySelector(".bookshelf-train .bookshelf-animal");
+            if (image.getAttribute("src") !== "/assets/animals/" + file) throw new Error("Wrong animal for " + name);
+            await new Promise((resolve, reject) => {
+                image.addEventListener("load", resolve, {once: true});
+                image.addEventListener("error", reject, {once: true});
+                image.loading = "eager";
+            });
+            checkTransparency(image, file);
+            const tile = image.closest(".bookshelf-placeholder");
+            row.style.color = tile.style.getPropertyValue("--train-paint");
+            colors.push([tile.style.backgroundColor, row.style.color]);
+        }
+        return colors;
     }, files);
+    for (const [background, paint] of colors) checkTrainColors(background, paint);
 
-    // The original path varies the shade without changing the animal's color family.
+    // A title match fixes the passenger, while the path still controls its train.
     const foxes = await page.evaluate(() => [[], ["Cats"]].map(folders => {
         const row = document.createElement("div");
         addBookshelfCover(row, {game: "123", title: "Star Fox 64"}, "n64", folders);
         const image = row.querySelector(".bookshelf-animal");
-        return [image.getAttribute("src"), image.parentElement.style.backgroundColor.match(/\d+/g).map(Number)];
+        return [image.getAttribute("src"), image.closest(".bookshelf-placeholder").style.getPropertyValue("--train-paint")];
     }));
-    for (const [src, [r, g, b]] of foxes) {
-        assert.strictEqual(src, "/assets/animals/fox.webp");
-        assert(r > g && g > b, "Use the fox's orange coat");
-    }
+    for (const [src] of foxes) assert.strictEqual(src, "/assets/animals/fox.svg");
     assert.notDeepStrictEqual(foxes[0][1], foxes[1][1]);
 
     // Vary one component at a time. A single pair of titles can legitimately
@@ -225,17 +283,17 @@ async function checkAnimalCovers(page) {
         }
         const path = ["Games Cloud", "Inner"];
         getGamesInFolder(path, "nes").Bird.lastLaunched = Date.now();
-        rememberLocalLaunch(systemsDict, "nes", "Bird", path);
         const tile = (system, name, parents = [], layer = ".bookshelf-fallback") => {
             const row = document.querySelector(`.system[data-system="${system}"] ` +
                 `.bookshelf-game[data-game="${encodeURIComponent(name)}"][data-parents="${parentsArrayToString(parents)}"]`);
-            return [row.querySelector(".bookshelf-animal").getAttribute("src"),
-                getComputedStyle(row.querySelector(layer)).backgroundColor];
+            const style = getComputedStyle(row.querySelector(layer));
+            return [row.querySelector(".bookshelf-train .bookshelf-animal").getAttribute("src"),
+                style.backgroundColor, style.getPropertyValue("--train-paint")];
         };
         redraw();
         const original = tile("nes", "Bird", path);
         const folder = tile("nes", "Games Cloud", [], ".bookshelf-layer");
-        const recent = ["recent", "local-recent"].map(id => tile(id, "Bird", path));
+        const recent = tile("recent", "Bird", path);
         currentSearch = "Bird";
         redraw(null, null, null, null, null, null, true);
         const search = tile("nes", "Bird", path);
@@ -245,11 +303,12 @@ async function checkAnimalCovers(page) {
             folders: names.map(name => tile("nes", "Bird", ["Games " + name, "Inner"]))};
     });
     assert.deepStrictEqual(art.folder, art.original);
-    assert.deepStrictEqual(art.recent, [art.original, art.original]);
+    assert.deepStrictEqual(art.recent, art.original);
     assert.deepStrictEqual(art.search, art.original);
     for (const group of ["systems", "titles", "folders"]) {
         assert(new Set(art[group].map(([src]) => src)).size > 1, group + " should influence the animal");
         assert(new Set(art[group].map(([, color]) => color)).size > 1, group + " should influence the background");
+        assert(new Set(art[group].map(([, , paint]) => paint)).size > 1, group + " should influence the train");
     }
 }
 
@@ -257,22 +316,21 @@ async function checkTitleNavigation(page, launches) {
     const parent = "Archive & Shows > 1";
     const path = ["Folder", parent];
     const originalLaunches = launches.length;
-    for (const [view, shortcut] of [["bookshelf", "local-recent"], ["classic", "recent"]]) {
-        await page.evaluate(({view, shortcut, path}) => {
+    for (const view of ["bookshelf", "classic"]) {
+        await page.evaluate(({view, path}) => {
             // The same folder name exists in two branches. Its punctuation is part of the name.
             for (const branch of ["Folder", "Folder Plus"]) {
                 systemsDict.nes.games[branch].games[path[1]] = {game: path[1], isFolder: true, games: {}};
             }
             systemsDict.nes.games.Folder.games[path[1]].games.Feature = {game: "Feature", lastLaunched: Date.now()};
-            rememberLocalLaunch(systemsDict, "nes", "Feature", path);
             clearSearch();
             localStorage.guystationMenuView = view;
             const start = generateStartSystem();
-            start.system = shortcut;
-            start.games[shortcut] = {sourceSystem: "nes", game: "Feature", parents: parentsArrayToString(path)};
+            start.system = "recent";
+            start.games.recent = {sourceSystem: "nes", game: "Feature", parents: parentsArrayToString(path)};
             start.openFolders.nes = [{game: "Folder Plus", parents: []}];
             draw(start);
-        }, {view, shortcut, path});
+        }, {view, path});
         const area = ".system.selected " + (view === "bookshelf" ? ".bookshelf-title .bookshelf-context" : ".game.selected .game-folder");
         const buttons = area + " button";
         assert.deepStrictEqual(await page.$$eval(buttons, els => els.map(el => el.textContent)), path);
@@ -863,33 +921,42 @@ async function run() {
         }
         assert.strictEqual(await page.evaluate(() => localStorage.getItem("guystationMenuView")), null);
         await page.waitForSelector("#systems.bookshelf");
-        await checkFocusedShelf("local-recent");
+        await checkFocusedShelf("recent");
         const initialScroll = await page.$eval("#systems", root => root.scrollTop);
         const bookmark = card("browser", "Bookmark");
         await page.$eval(bookmark, el => el.scrollIntoView({block: "center"}));
         await page.waitForFunction(selector => {
-            const tile = document.querySelector(selector), icon = tile.querySelector(".bookshelf-site-icon");
+            const tile = document.querySelector(selector), icon = tile.querySelector(".bookshelf-train .bookshelf-site-icon");
             const title = tile.querySelector(".bookshelf-fallback");
             return icon && icon.naturalWidth && icon.offsetHeight > 0 && icon.offsetWidth < tile.offsetWidth &&
                 title.innerText === "Bookmark" && title.offsetHeight > 0 && title.style.backgroundColor;
         }, {}, bookmark);
-        assert.strictEqual(await page.$(bookmark + " .bookshelf-animal"), null);
+        assert.strictEqual(await page.$$eval(bookmark + " .bookshelf-train", trains => trains.length), 1);
         const bookmarkColor = await page.$eval(bookmark + " .bookshelf-fallback", el => el.style.backgroundColor);
         assert(bookmarkColor, "A working website icon should have a colored backdrop");
-        await page.$eval(bookmark + " .bookshelf-site-icon", icon => { icon.src = "/broken-cover.png"; });
+        await page.$eval(bookmark + " .bookshelf-train .bookshelf-site-icon", icon => { icon.src = "/broken-cover.png"; });
         await page.waitForFunction(selector => {
-            const image = document.querySelector(selector + " .bookshelf-animal");
-            return image && image.naturalWidth && image.parentElement.style.backgroundColor;
+            const image = document.querySelector(selector + " .bookshelf-train .bookshelf-animal");
+            return image && image.naturalWidth && image.closest(".bookshelf-placeholder").style.backgroundColor;
         }, {}, bookmark);
+        assert.deepStrictEqual(await page.$eval(bookmark, tile => [
+            tile.querySelectorAll(".bookshelf-train").length, tile.querySelectorAll(".bookshelf-train img").length,
+            tile.querySelectorAll(".bookshelf-site-icon").length
+        ]), [1, 1, 0], "A failed favicon should leave one animal in a single train");
         assert.notStrictEqual(await page.$eval(bookmark + " .bookshelf-fallback", el => el.style.backgroundColor),
-            bookmarkColor, "A broken favicon should take on the replacement animal's color");
+            bookmarkColor, "A broken favicon should use the train's backdrop");
         assert(await page.$eval(card("browser", encodeURIComponent(longTitle)) + " .bookshelf-fallback", el => {
-            const image = el.querySelector(".bookshelf-animal"), title = el.querySelector("span");
-            return image.offsetHeight > 0 && title.offsetHeight > 0 && image.offsetTop + image.offsetHeight <= title.offsetTop + 1 &&
-                title.offsetTop + title.offsetHeight <= el.offsetHeight + 1;
-        }), "A long game title should have its own space below the illustration");
+            const train = el.querySelector(".bookshelf-train");
+            const image = train.querySelector(".bookshelf-animal");
+            const title = el.querySelector(":scope > span:not(.bookshelf-train)").getBoundingClientRect();
+            const front = getComputedStyle(train, "::after");
+            return (front.backgroundImage + front.maskImage).includes("cover-train.webp") &&
+                image.offsetWidth > 0 && image.offsetWidth < el.offsetWidth / 2 && train.offsetHeight > 0 &&
+                title.height > 0 && train.getBoundingClientRect().bottom <= title.top + 1 &&
+                title.bottom <= el.getBoundingClientRect().bottom + 1;
+        }), "A small passenger and its train should leave a long title its own space");
         await page.$eval("#systems", (root, value) => { root.scrollTop = value; }, initialScroll);
-        assert.deepStrictEqual(await selected(), ["local-recent", null]);
+        assert.deepStrictEqual(await selected(), ["recent", "Echo"]);
         await page.evaluate(() => document.fonts.ready.then(() => true));
         for (const width of [300, 320, 390, 540, 667, 835, 836, 900, 1024, 1100, 1200, 1280]) {
             await page.setViewport({width, height: 800});
@@ -938,33 +1005,26 @@ async function run() {
             assert(samples.some(offset => offset > Math.min(start, end) + 1 && offset < Math.max(start, end) - 1),
                 selector + " should pass through intermediate " + property + " positions: " + samples);
         }
-        // A sideways flick over an empty shelf cannot displace it vertically.
-        await checkFocusedShelf("local-recent");
-        const beforeSideways = await page.$eval("#systems", root => root.scrollTop);
-        await wheel(await centerPoint(scope("local-recent") + " .bookshelf-empty"), 80, 20);
-        await settleScroll("#systems", "scrollTop");
-        assert.strictEqual(await page.$eval("#systems", root => root.scrollTop), beforeSideways);
-        assert.strictEqual((await selected())[0], "local-recent");
         // Trackpad deltas accumulate and the trailing movement of one flick stays on one shelf.
+        await checkFocusedShelf("recent");
         const libraryPoint = await centerPoint("#systems.bookshelf");
         await checkIntermediateMotion("#systems", "scrollTop", async () => {
             for (const delta of [18, 18, 18, 16, 13, 10, 8, 4, 1]) await wheel(libraryPoint, 1, delta);
         }, async () => {
-            await page.waitForSelector(scope("recent") + ".selected");
-            await checkFocusedShelf("recent");
+            await page.waitForSelector(scope("browser") + ".selected");
+            await checkFocusedShelf("browser");
         });
-        // A single wheel notch in the opposite direction returns to the empty first shelf.
+        // A single wheel notch in the opposite direction returns to the first shelf.
         await wheel(libraryPoint, 0, -100);
-        await page.waitForSelector(scope("local-recent") + ".selected");
-        await checkFocusedShelf("local-recent");
+        await page.waitForSelector(scope("recent") + ".selected");
+        await checkFocusedShelf("recent");
         // Separate mouse notches can advance rapidly without waiting for each shelf to settle.
-        for (const [delta, system] of [[100, "recent"], [100, "browser"], [-100, "recent"], [-100, "local-recent"]]) {
+        for (const [delta, system] of [[100, "browser"], [100, "gba"], [-100, "browser"], [-100, "recent"]]) {
             await wheel(libraryPoint, 0, delta);
             await page.waitForSelector(scope(system) + ".selected");
         }
-        await checkFocusedShelf("local-recent");
+        await checkFocusedShelf("recent");
         // Walk through empty, populated, and final shelves and wrap back to the start.
-        await checkIntermediateMotion("#systems", "scrollTop", () => page.keyboard.press("ArrowDown"), () => checkFocusedShelf("recent"));
         const shelfAppearance = (system, game) => page.$eval(card(system, game), tile => ({
             height: tile.offsetHeight, opacity: Number(getComputedStyle(tile.closest(".bookshelf-shelf")).opacity)
         }));
@@ -982,7 +1042,16 @@ async function run() {
         await page.keyboard.press("ArrowUp");
         await checkFocusedShelf("browser");
         assert.deepStrictEqual(await shelfAppearance("browser", "Bookmark"), browserFocus);
-        for (const system of ["gba", "media", "nes", "snes", "local-recent"]) {
+        // A sideways flick over an empty shelf cannot displace it vertically.
+        await page.keyboard.press("ArrowDown");
+        await checkFocusedShelf("gba");
+        const beforeSideways = await page.$eval("#systems", root => root.scrollTop);
+        await wheel(await centerPoint(scope("gba") + " .bookshelf-empty"), 80, 20);
+        await settleScroll("#systems", "scrollTop");
+        assert.strictEqual(await page.$eval("#systems", root => root.scrollTop), beforeSideways);
+        assert.deepStrictEqual(await selected(), ["gba", null]);
+        await checkIntermediateMotion("#systems", "scrollTop", () => page.keyboard.press("ArrowDown"), () => checkFocusedShelf("media"));
+        for (const system of ["nes", "snes", "recent"]) {
             await page.keyboard.press("ArrowDown");
             await checkFocusedShelf(system);
         }
@@ -1164,9 +1233,9 @@ async function run() {
         await page.waitForFunction(() => !document.querySelector("#functions.open"));
         assert.strictEqual(await page.$eval("#functions", el => el.hasAttribute("inert")), true);
         assert.deepStrictEqual(await page.$$eval(".bookshelf-shelf", shelves => shelves.map(shelf => shelf.dataset.system)),
-            ["local-recent", "recent", "browser", "gba", "media", "nes", "snes"]);
+            ["recent", "browser", "gba", "media", "nes", "snes"]);
         assert(await page.$(scope("gba") + " .bookshelf-empty"));
-        for (const system of ["local-recent", "recent", "media"]) {
+        for (const system of ["recent", "media"]) {
             await page.click(scope(system) + " .bookshelf-heading img");
             await checkPointerFocus(system);
         }
@@ -1193,7 +1262,7 @@ async function run() {
         await page.focus(scope("snes") + " .bookshelf-heading button");
         await page.keyboard.press("Enter");
         await checkLaunch({system: "snes", game: null, parents: []});
-        assert(await page.$(scope("local-recent") + " .bookshelf-empty"));
+        assert.deepStrictEqual(await page.$$eval(scope("recent") + " .bookshelf-game", rows => rows.map(row => row.dataset.game)), ["Echo"]);
         await checkFolder(folder, false, card("nes", "Echo"));
         assert.strictEqual(await page.$eval(folder + " .bookshelf-folder-label", el => el.innerText), "Folder");
         assert.strictEqual(await page.$eval(folder + " .bookshelf-folder-label",
@@ -1323,7 +1392,7 @@ async function run() {
             redraw();
         });
         await page.keyboard.press("ArrowRight");
-        for (const system of ["nes", "recent", "local-recent"]) {
+        for (const system of ["nes", "recent"]) {
             assert(await page.$eval(card(system, "Echo"), el => {
                 const icon = el.querySelector(".bookshelf-playing.fa-gamepad");
                 if (!icon || !el.getAttribute("aria-label").includes("Now playing")) return false;
@@ -1396,25 +1465,21 @@ async function run() {
         await page.click(card("nes", "Echo"));
         await checkLaunch(nested);
 
-        for (const system of ["recent", "local-recent"]) {
-            await checkFolderBackground(system, "Echo", false);
-            await page.click(card(system, "Echo"));
-            await checkPointerFocus(system, "Echo");
-            await page.click(card(system, "Echo"));
-            await checkLaunch(nested);
-            await checkFocusedShelf(system);
-            assert.deepStrictEqual(await coverSize(system, "Echo"), rootSize);
-            assert.deepStrictEqual(await selected(), [system, "Echo"]);
-            assert.strictEqual(await page.$eval(scope(system) + " .bookshelf-details .current-save", el => el.innerText), "slot-2");
-            if (system === "recent") {
-                await page.keyboard.press("Enter");
-                await checkLaunch(nested);
-            }
-        }
+        await checkFolderBackground("recent", "Echo", false);
+        await page.click(card("recent", "Echo"));
+        await checkPointerFocus("recent", "Echo");
+        await page.click(card("recent", "Echo"));
+        await checkLaunch(nested);
+        await checkFocusedShelf("recent");
+        assert.deepStrictEqual(await coverSize("recent", "Echo"), rootSize);
+        assert.deepStrictEqual(await selected(), ["recent", "Echo"]);
+        assert.strictEqual(await page.$eval(scope("recent") + " .bookshelf-details .current-save", el => el.innerText), "slot-2");
         // The second click on the same cover requests a cast without launching again.
-        await page.click(card("local-recent", "Echo"), {clickCount: 2});
+        await page.click(card("recent", "Echo"), {clickCount: 2});
         await page.waitForFunction(() => window.castRequests === 1);
         assert.strictEqual(launches.length, checkedLaunches);
+        await page.keyboard.press("Enter");
+        await checkLaunch(nested);
         const nesButton = scope("nes") + " .bookshelf-heading button";
         // A rapid second click at the same position still belongs to the heading as its shelf moves.
         const headingPoint = await page.$eval(nesButton, button => {
@@ -1874,10 +1939,8 @@ async function run() {
         await page.focus(card("steam", "70"));
         await page.keyboard.press("Enter");
         await checkLaunch({system: "steam", game: "70", parents: []});
-        const shortcuts = [".system[data-system='recent']", ".system[data-system='local-recent']"];
-        for (const shelf of shortcuts) {
-            assert.strictEqual(await page.$eval(shelf + " .game[data-source-system='steam'][data-game='70'] .game-title", el => el.textContent), "Alpha");
-        }
+        assert.strictEqual(await page.$eval(scope("recent") + " .game[data-source-system='steam'][data-game='70'] .game-title",
+            el => el.textContent), "Alpha");
         const checks = await page.evaluate(() => {
             currentSearch = "Alpha";
             redraw(null, null, null, null, null, null, true);
@@ -1922,7 +1985,7 @@ async function run() {
         await checkTitleNavigation(page, launches);
         await checkPipSources(page, pipStarts);
         await checkNarrowTitle(page, swipe);
-        await checkStreamCover(page);
+        await checkTrainPassengers(page);
         await checkAnimalCovers(page);
         require("child_process").execFileSync("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i",
             "color=s=32x32:r=2", "-t", "60", "-an", "-c:v", "libvpx", "-threads", "1", clip]);

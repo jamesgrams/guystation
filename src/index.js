@@ -462,6 +462,7 @@ let currentGame = null;
 let currentParentsString = null;
 let currentEmulator = null;
 let currentGameStart = null;
+let pendingGameLaunches = 0;
 let recordCurrentPlaytime = null;
 let currentPlaytimeInterval = null;
 
@@ -1465,6 +1466,7 @@ async function startGuystation() {
         reportPads(state);
     });
     menuPage.on("load", () => {
+        syncMenuInput();
         if( localPads ) reportPads({count: localPads.count, initial: true, bluetoothConnected: false});
     });
     socketsServer = server.listen(SOCKETS_PORT);
@@ -1615,6 +1617,15 @@ function removeChromeCrashed() {
     catch(err) { console.log(err.message); }
 }
 
+// Chrome's 1.5-second Escape shortcut fires before the menu's hold-to-quit
+// action. Keep Puppeteer's existing feature list in the same Chrome switch.
+function reserveMenuEscape(options) {
+    const prefix = "--disable-features=";
+    const disabled = puppeteer.defaultArgs({headless: false}).find(arg => arg.startsWith(prefix));
+    if( disabled ) options.ignoreDefaultArgs.push(disabled);
+    options.args.push((disabled ? disabled + "," : prefix) + "PressAndHoldEscToExitBrowserFullscreen");
+}
+
 /**
  * Launch a puppeteer browser.
  */
@@ -1646,6 +1657,7 @@ async function launchBrowser() {
         ignoreDefaultArgs: ["--disable-extensions"],
         userDataDir: USER_DATA_DIR
     };
+    reserveMenuEscape(options);
     if( dedicatedMenuWindow ) {
         options.args.push("--app=" + menuUrl.href);
         // Restore Puppeteer's controller bindings on history navigation in the app's browser.
@@ -2960,7 +2972,10 @@ async function launchSteam(game = null, parents) {
     }
     try {
         if( isBeingPlayed("steam", game, []) ) {
-            await currentEmulator.focus();
+            const session = currentEmulator;
+            await session.focus();
+            if( currentEmulator !== session ) return false;
+            session.menuRequested = false;
         } else {
             let target;
             if( library ) {
@@ -2980,6 +2995,7 @@ async function launchSteam(game = null, parents) {
             const options = {username: desktopAccount.username, launcher: target.launcher};
             const session = library ? await launchSteamLibrary(options) : await launchSteamSession({...options, appId: game});
             currentEmulator = session;
+            session.menuRequested = false;
             currentSystem = "steam";
             currentGame = game;
             currentParentsString = "";
@@ -3007,6 +3023,35 @@ async function launchSteam(game = null, parents) {
     }
 }
 
+// Chrome can report focus while an emulator is accepting the very same pad.
+// A paused game is still "playing" in the catalog. The Steam Library has no
+// playtime clock, and the in-page media player handles its own controls.
+function gameHasInput() {
+    return !!currentEmulator && currentSystem !== MEDIA &&
+        (currentGameStart !== null || currentEmulator.menuRequested === false);
+}
+
+async function syncMenuInput() {
+    if( !menuPage || menuPage.isClosed() ) return;
+    const blocked = pendingGameLaunches > 0 || gameHasInput() || (!!currentEmulator && needToRefocusGame);
+    await menuPage.evaluate(active => {
+        if( typeof setGameInputActive === "function" ) setGameInputActive(active);
+    }, blocked).catch(() => {}); // A navigating menu gets a fresh snapshot on load.
+}
+
+// Cover validation, slow startups, resumes and the gap between games. Playlists
+// and NAND setup can recursively launch a game before the outer call completes.
+async function launchGame(...args) {
+    pendingGameLaunches++;
+    try {
+        await syncMenuInput();
+        return await openGame(...args);
+    } finally {
+        pendingGameLaunches--;
+        await syncMenuInput();
+    }
+}
+
 /**
  * Launch a game.
  * @param {string} system - The system to run the game on.
@@ -3017,7 +3062,7 @@ async function launchSteam(game = null, parents) {
  * @param {boolean} [forceNoNand] - Do not update nand symlinks.
  * @returns {Promise<(boolean|string)>} A promise containing an error message if there was an error, or false if there was not.
  */
-async function launchGame(system, game, restart=false, parents=[], dontSaveResolution, forceNoNand) {
+async function openGame(system, game, restart=false, parents=[], dontSaveResolution, forceNoNand) {
     if( system === "steam" ) return launchSteam(game, parents);
 
     let launchRom;
@@ -3223,17 +3268,22 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
             };
         }
         currentEmulator = proc.spawn( command, arguments, {detached: true, stdio: 'ignore', env} );
-        if( system === SYSTEM_DOS ) currentEmulator.dosMenuRequested = false;
+        currentEmulator.menuRequested = false;
         if( env.GUYSTATION_GAME_WINDOW ) currentEmulator.windowEnv = env;
         if( system === SYSTEM_PC && !noGame ) {
             // An installer or launcher may open the actual game in a second Wine process.
             const changes = proc.spawn("xprop", ["-spy", "-root", "_NET_ACTIVE_WINDOW", "_NET_CLIENT_LIST"], {stdio: ["ignore", "pipe", "ignore"]});
             changes.on("error", console.error);
             changes.stdout.on("data", () => execFile("python3", ["scripts/game-window.py", "--active"], {env}).catch(console.error));
-            currentEmulator.once("exit", () => changes.kill());
+            currentEmulator.once("close", () => changes.kill());
         }
         if( ps1LaunchDir ) currentEmulator.once("close", () => fsExtra.remove(ps1LaunchDir).catch(console.error));
         currentEmulator.on('exit', blankCurrentGame);
+        currentEmulator.once("error", function(err) {
+            console.error("Emulator error", err.message);
+            // A failed spawn has no PID and never emits exit.
+            if( this === currentEmulator && !this.pid ) blankCurrentGame().catch(console.error);
+        });
 
         currentGame = game;
         currentSystem = system;
@@ -3258,9 +3308,12 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
             // I guess the only time this would come into play is if we failed to full screen
             // due to this program not opening. I think it is best we don't wait another X tries
             // in that case.
+            const emulator = currentEmulator;
             for( let i=0; i<fullScreenTries; i++ ) {
+                if( !emulator || emulator !== currentEmulator || emulator.menuRequested ) return false;
                 try {
                     await execPromise( systemsDict[system].activateCommand );
+                    if( emulator !== currentEmulator || emulator.menuRequested ) return false;
                     if( systemsDict[system].fullScreenButtons ) {
                         ks.sendCombination( systemsDict[system].fullScreenButtons );
                     }
@@ -3278,10 +3331,10 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
             return val;
         }
     }
-    else if( system === SYSTEM_DOS ) {
+    else if( currentEmulator !== true ) {
         // Home may have paused the splash before the game window was created.
-        currentEmulator.dosMenuRequested = false;
-        currentEmulator.kill("SIGCONT");
+        currentEmulator.menuRequested = false;
+        if( system === SYSTEM_DOS ) currentEmulator.kill("SIGCONT");
     }
 
     if( systemsDict[system].activateCommand ) {
@@ -3290,7 +3343,7 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
         if( noGame && systemsDict[system].frontendActivateCommand ) command = systemsDict[system].frontendActivateCommand;
         
         for( let i=0; i<activateTries; i++ ) {
-            if( !emulator || currentEmulator !== emulator || emulator.dosMenuRequested ) return false;
+            if( !emulator || currentEmulator !== emulator || emulator.menuRequested ) return false;
             try {
                 await exec(command, {env: emulator.windowEnv || process.env});
                 await updateMute();
@@ -3302,8 +3355,9 @@ async function launchGame(system, game, restart=false, parents=[], dontSaveResol
             }
         }
         try {
-            if( currentEmulator !== emulator || emulator.dosMenuRequested ) return false;
+            if( currentEmulator !== emulator || emulator.menuRequested ) return false;
             if( system !== SYSTEM_DOS ) await resumeGame();
+            if( currentEmulator !== emulator || emulator.menuRequested ) return false;
             if( currentGameStart === null ) {
                 currentGameStart = Date.now();
                 await startUpdatePlaytime();
@@ -3426,7 +3480,9 @@ async function quitGame(keepMediaPlayer = false) {
         currentParentsString = null;
         currentSystem = null;
         currentGameStart = null;
+        needToRefocusGame = false;
         await stopUpdatePlaytime();
+        await syncMenuInput();
         updateTwitchStream();
         await disableQuitMotionDetectGameOnIdle();
 
@@ -3454,7 +3510,9 @@ async function blankCurrentGame() {
     currentParentsString = null;
     currentEmulator = null;
     currentGameStart = null;
+    needToRefocusGame = false;
     await stopUpdatePlaytime();
+    await syncMenuInput();
 
     await blankOnboardInstance();
     await disableQuitMotionDetectGameOnIdle();
@@ -5126,7 +5184,7 @@ async function resumeGame() {
     const emulator = currentEmulator;
     if(emulator && currentSystem !== "steam" && !isBrowserOrClone(currentSystem) && currentSystem != MEDIA) {
         await execPromise( SLEEP_HALF_COMMAND ); // give time to load to avoid button press issues
-        if( emulator === currentEmulator ) await execPromise( RESUME_COMMAND + emulator.pid );
+        if( emulator === currentEmulator && !emulator.menuRequested ) await execPromise( RESUME_COMMAND + emulator.pid );
     }
     return Promise.resolve(false);
 }
@@ -5321,21 +5379,22 @@ async function hideSharingPrompt() {
  * Go to the home menu.
  * @returns {Promise<(boolean|string)>} An error message if there was an error, or an object indicating if we paused if not.
  */
-async function goHome() {
+async function goHome(temporary = false) {
     const emulator = currentEmulator;
     const playtime = recordCurrentPlaytime;
-    const leavingDos = emulator && emulator.dosMenuRequested === false;
+    const leavingGame = gameHasInput();
+    const leavingDos = leavingGame && currentSystem === SYSTEM_DOS;
     const gameChanged = () => emulator !== currentEmulator || playtime !== recordCurrentPlaytime;
     if( !menuPage || menuPage.isClosed() ) {
         return Promise.resolve(ERROR_MESSAGES.menuPageClosed);
     }
 
-    if( leavingDos ) emulator.dosMenuRequested = true;
+    if( emulator && emulator !== true ) emulator.menuRequested = true;
     stopFullscreenChecks();
 
     await ensurePipNotFullscreen();
 
-    const needsPause = leavingDos || (currentSystem === "steam" && currentGameStart !== null) || !await menuPageIsActive();
+    const needsPause = leavingGame || !await menuPageIsActive();
     if( gameChanged() ) return { didPause: false };
     if( !dedicatedMenuWindow ) await execPromise(FOCUS_CHROMIUM_COMMAND);
     try {
@@ -5348,7 +5407,7 @@ async function goHome() {
             await pauseGame(emulator, playtime);
             if( gameChanged() ) return { didPause: false };
             // A DOS game can map its main window while Home is waiting to pause the splash.
-            if( leavingDos && emulator.dosMenuRequested ) await menuPage.bringToFront();
+            if( leavingDos && emulator.menuRequested ) await menuPage.bringToFront();
             if( currentEmulator && isBrowserOrClone(currentSystem) && browsePage && !browsePage.isClosed() ) await browsePage.evaluate( () => document.exitFullscreen() );
         }
         if( !gameChanged() ) await pauseRemoteMedia();
@@ -5361,6 +5420,7 @@ async function goHome() {
     currentGameStart = null;
     await stopUpdatePlaytime();
     if( emulator !== currentEmulator || recordCurrentPlaytime !== null ) return { didPause: false };
+    if( !temporary ) await syncMenuInput();
     await blankOnboardInstance();
     await syncPipWindow();
 
@@ -6793,14 +6853,19 @@ async function screencastPrepare(alreadyStarted) {
     if( typeof alreadyStarted === 'undefined' ) alreadyStarted = startedClientIds.length;
     // starting a screencast will activate the home tab
     // it is best to predict that and to it anyway
-    if( (currentEmulator || fullscreenPip) && !alreadyStarted && ( !( await menuPageIsActive() ) || (await menuPage.evaluate(() => isRemoteMediaActive())) ) ) { 
+    if( (currentEmulator || fullscreenPip) && !alreadyStarted && (gameHasInput() ||
+        !await menuPageIsActive() || await menuPage.evaluate(() => isRemoteMediaActive())) ) {
         const currentlyFullscreenPip = fullscreenPip;
         const game = currentEmulator;
+        const playtime = recordCurrentPlaytime;
         if( !currentlyFullscreenPip && !properEmulatorResolution && systemsDict[currentSystem] ) {
             // Mupen can restore the menu's display mode as soon as its window loses focus.
-            properEmulatorResolution = await readEmulatorResolution(systemsDict[currentSystem]);
+            const resolution = await readEmulatorResolution(systemsDict[currentSystem]);
+            if( game !== currentEmulator || playtime !== recordCurrentPlaytime ) return false;
+            properEmulatorResolution = resolution;
         }
 
+        needToRefocusGame = !currentlyFullscreenPip && !!game;
         await goHome();
 
         if( currentlyFullscreenPip ) {
@@ -6814,7 +6879,6 @@ async function screencastPrepare(alreadyStarted) {
                 }
                 catch(err) {}
             }
-            needToRefocusGame = true;
         }
     }
 
@@ -6860,8 +6924,8 @@ async function screencastFix(alreadyStarted) {
 
     // we can return to the game now
     if( currentEmulator && !alreadyStarted && needToRefocusGame ) {
-        await launchGame( currentSystem, currentGame, false, currentParentsString.split(SEPARATOR).filter(el => el != ''), true ); 
         needToRefocusGame = false;
+        await launchGame( currentSystem, currentGame, false, currentParentsString.split(SEPARATOR).filter(el => el != ''), true );
     }
     else if( !alreadyStarted && needToRefocusPip ) {
         // this will check to make sure the pip video is indeed still there
@@ -6903,6 +6967,10 @@ async function stopScreencast(id) {
         streamerMediaReady = false;
         clientJoined = false;
         serverSocketId = null;
+        if( needToRefocusGame ) {
+            needToRefocusGame = false;
+            await syncMenuInput();
+        }
         for( const clientId of screencastInputQueues.keys() ) endScreencastInput(clientId);
     }
     if( !menuPage || menuPage.isClosed() ) return ERROR_MESSAGES.menuPageClosed;
@@ -7119,7 +7187,7 @@ async function screencastEscape(down, id) {
         const emulator = currentEmulator;
         const onMenu = await menuPage.evaluate(() => document.hasFocus() && !isRemoteMediaActive());
         if( emulator !== currentEmulator ) return;
-        if( gameUsesEscape() && (!onMenu || currentGameStart !== null || emulator.dosMenuRequested === false) ) {
+        if( gameUsesEscape() && (!onMenu || gameHasInput()) ) {
             screencastGameEscapes.add(id);
             if( doubleGameEscape(id) ) return homeFromEscape();
             if( !onMenu ) await sendGameEscape(emulator);
@@ -7127,7 +7195,7 @@ async function screencastEscape(down, id) {
         }
         // Escape during play returns Home. Only a press that starts on the menu
         // participates in the menu's double-tap and hold-to-quit shortcuts.
-        if( fullscreenPip || !onMenu ) return homeFromEscape();
+        if( fullscreenPip || !onMenu || gameHasInput() ) return homeFromEscape();
         escapeTaps.delete(id);
         screencastMenuEscapes.add(id);
         if( screencastMenuEscapes.size > 1 ) return;
@@ -7861,7 +7929,7 @@ async function syncPipWindow() {
  * @returns {Promise} - A promise containing false or an error message if there is one.
  */
 async function startPip( url, pipMuteMode, script ) {
-    const wasOnMenu = await menuPageIsActive();
+    const wasOnMenu = !gameHasInput() && await menuPageIsActive();
     const pipRefocusGame = !fullscreenPip && currentEmulator &&
         (!wasOnMenu || await menuPage.evaluate(() => isRemoteMediaActive()));
     const replacingVideo = !!pipVideo;
@@ -7910,7 +7978,7 @@ async function startPip( url, pipMuteMode, script ) {
         if( page.isClosed() ) return ERROR_MESSAGES.pipPageClosed;
         pipVideo = player;
         fullscreenPip = false;
-        await goHome();
+        await goHome(!!pipRefocusGame);
         if( pipRefocusGame && currentEmulator ) {
             await launchGame(currentSystem, currentGame, false, currentParentsString.split(SEPARATOR).filter(Boolean), true);
         }
