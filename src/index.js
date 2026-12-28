@@ -9,14 +9,17 @@ const puppeteer = require('puppeteer');
 const proc = require( 'child_process' );
 const fs = require('fs');
 const fsExtra = require('fs-extra');
-const { findLaunchRom, selectSaveLink, readMetadataFile, updateMetadataFile } = require("./lib/game-files");
+const { findLaunchRom, selectSaveLink, readMetadataFile, updateMetadataFile, emulatorArguments,
+    restoreCitraMetadata } = require("./lib/game-files");
+const { createShadowSession } = require("./lib/shadow-session");
+const {startShadowBrowser, isShadowTarget, tabCaptureFlag, createStationPage} = require("./lib/shadow-browser");
 const {createMediaPreviews} = require("./lib/media-previews");
 const {createPipVideo} = require("./lib/pip-video");
 const {createSwitch2Stream} = require("./lib/switch2-stream");
-const {createTvRemoteRouter} = require("./lib/tv-remotes");
+const {createTvRemoteRouter, controlBrowserMedia} = require("./lib/tv-remotes");
 const {watchLocalTvGamepads} = require("./lib/local-tv-gamepads");
 const {createSteamLibrary} = require("./lib/steam-library");
-const {launchSteamSession, launchSteamLibrary} = require("./lib/steam-session");
+const {launchSteamSession, launchSteamLibrary, readSteamAccount} = require("./lib/steam-session");
 const {eligibleMediaVideo} = require("./lib/media-video");
 const {gameSearchQuery, gameFallbackQuery, selectGameMatch, preferredGamePlatform} = require("./lib/igdb");
 const util = require('util');
@@ -121,14 +124,14 @@ const KILL_COMMAND = "kill -9 ";
 const KILL_FIRST_COMMAND = "kill ";
 const RESUME_COMMAND = "kill -CONT ";
 const PAUSE_COMMAND = "kill -STOP ";
-const SLEEP_COMMAND = "sleep 1";
 const SLEEP_HALF_COMMAND = "sleep 0.5";
 const MAX_ACTIVATE_TRIES = 30;
+// Retry ten times in the first second, then once a second as before.
+const STARTUP_ACTIVATE_TRIES = MAX_ACTIVATE_TRIES + 9;
 const FOCUS_CHROMIUM_COMMAND = "wmctrl -a 'Chrom'";
 const TMP_ROM_LOCATION = "/tmp/tmprom";
 const TMP_SAVE_LOCATION = "/tmp/save";
 const NAND_ROM_FILE_PLACEHOLDER = "ROM_FILE_PLACEHOLDER";
-const GAME_DIRECTORY_PLACEHOLDER = "GAME_DIRECTORY_PLACEHOLDER";
 const BROWSER = "browser";
 const MEDIA = "media";
 const MENU = "menu";
@@ -463,6 +466,17 @@ let currentParentsString = null;
 let currentEmulator = null;
 let currentGameStart = null;
 let pendingGameLaunches = 0;
+let launchCover = null;
+const shadowLaunch = createShadowSession({
+    tvSystem: () => currentEmulator && currentSystem,
+    busy: () => requestLocked || pendingGameLaunches > 0 || stoppingGuystation,
+    resolve: resolveShadowGame,
+    browserWorker: () => startShadowBrowser(browser),
+    onLocksChanged: locks => io.emit("shadow-locks", locks),
+    onGameChanged: game => io.emit("shadow-game", game),
+    recordLaunch: ({system, game, parents}) => recordItemLaunch(system, game, parents),
+    recordTime: ({system, game, parents}, start, end) => recordPlaytime(system, game, parents, start, end)
+});
 let recordCurrentPlaytime = null;
 let currentPlaytimeInterval = null;
 
@@ -692,8 +706,14 @@ app.post("/home", async function(request, response) {
     }
 });
 
+// A Samba menu sends the write to the storage host, but the shadow game
+// using this slot belongs to the player station. Check both ends.
+app.post("/game/check-edit", rejectProtectedEdit, function(request, response) {
+    writeActionResponse(request, response, false);
+});
+
 // Add a save
-app.use("/save", rejectSteamEdit);
+app.use("/save", rejectProtectedEdit);
 app.post("/save", async function(request, response) {
     console.log("app serving /save (POST) with body: " + JSON.stringify(request.body));
     if( ! requestLocked ) {
@@ -782,7 +802,7 @@ app.delete("/save", async function(request, response) {
 });
 
 // Add a game
-app.post("/game", upload.single("file"), rejectSteamEdit, async function(request, response) {
+app.post("/game", upload.single("file"), rejectProtectedEdit, async function(request, response) {
     console.log("app serving /game (POST)");
     if( ! requestLocked ) {
         requestLocked = true;
@@ -804,7 +824,7 @@ app.post("/game", upload.single("file"), rejectSteamEdit, async function(request
 });
 
 // Update a game
-app.put("/game", upload.single("file"), rejectSteamEdit, async function(request, response) {
+app.put("/game", upload.single("file"), rejectProtectedEdit, async function(request, response) {
     console.log("app serving /game (PUT)");
     if( ! requestLocked ) {
         requestLocked = true;
@@ -826,7 +846,7 @@ app.put("/game", upload.single("file"), rejectSteamEdit, async function(request,
 });
 
 // Delete a game
-app.delete("/game", rejectSteamEdit, async function(request, response) {
+app.delete("/game", rejectProtectedEdit, async function(request, response) {
     console.log("app serving /game (DELETE) with body: " + JSON.stringify(request.body));
     if( ! requestLocked ) {
         requestLocked = true;
@@ -1482,6 +1502,8 @@ async function startGuystation() {
 async function stopGuystation() {
     if( stoppingGuystation ) return;
     stoppingGuystation = true;
+    stopLaunchCover();
+    await shadowLaunch.shutdown();
     if( currentSystem === "steam" && currentEmulator ) await currentEmulator.resume().catch(console.error);
     if( localTvGamepads ) localTvGamepads.close();
     if( expressStatic ) expressStatic.close();
@@ -1522,12 +1544,25 @@ function isInvalidGame( system, game, parents ) {
     return false;
 }
 
-function rejectSteamEdit(request, response, next) {
-    if( request.body.system !== "steam" && request.body.oldSystem !== "steam" ) return next();
+function rejectProtectedEdit(request, response, next) {
+    const {system, game, oldSystem, oldGame} = request.body;
+    let {parents, oldParents} = request.body;
+    let error;
+    if( system === "steam" || oldSystem === "steam" ) error = "Manage Steam games and saves in Steam";
+    else {
+        try {
+            if( typeof parents === "string" ) parents = JSON.parse(parents);
+            if( typeof oldParents === "string" ) oldParents = JSON.parse(oldParents);
+            if( shadowLaunch.protects(system, game, parents) || shadowLaunch.protects(oldSystem, oldGame, oldParents) ) {
+                error = "Quit the shadow game before editing it or changing its save.";
+            }
+        } catch(err) { error = ERROR_MESSAGES.invalidParents; }
+    }
+    if( !error ) return next();
     if( request.file ) fs.unlink(request.file.path, err => {
         if( err ) console.warn("Could not clean up rejected upload", err.message);
     });
-    writeActionResponse(request, response, "Manage Steam games and saves in Steam");
+    writeActionResponse(request, response, error);
 }
 
 /**
@@ -1650,6 +1685,7 @@ async function launchBrowser() {
             '--disable-infobars',
             '--start-maximized',
             '--disable-blink-features=AutomationControlled',
+            tabCaptureFlag,
             // Request immediate playout for screencast viewers that support it.
             '--force-fieldtrials=WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/',
             `--auto-select-desktop-capture-source=${numMonitors > 1 ? SCREEN_ONE : ENTIRE_SCREEN}` // this has to be like this otherwise the launcher will not read the argument. It has to do with node.js processes and how they handle quotes with shell=true. 
@@ -1687,6 +1723,7 @@ async function launchBrowser() {
     await menuPage.bringToFront();
 
     browser.on("targetcreated", async target => {
+        if( isShadowTarget(target) ) return;
         const page = await target.page();
         if( !page ) return;
         if( pipPage && target.opener() === pipPage.target() ) {
@@ -1695,7 +1732,7 @@ async function launchBrowser() {
         }
         if( dedicatedMenuWindow && target.opener() === menuPage.target() ) await applyBrowserWindowMode(page).catch(console.error);
         async function onBrowseLoad() {
-            if( page === pipPage || page === menuPage || page.isClosed() || page.url() === BLANK_PAGE ) return;
+            if( page === pipPage || page === menuPage || page.isClosed() || isShadowTarget(target) || page.url() === BLANK_PAGE ) return;
             if( dedicatedMenuWindow && await isActivePage(page) ) browsePage = page;
             await addGamepadControls(page);
         }
@@ -1708,7 +1745,7 @@ async function launchBrowser() {
     ks.sendKey('tab');
 
     browser.on("targetdestroyed", async target => {
-        if( stoppingGuystation || (target.type() !== "page" && target.type() !== "other") ) return;
+        if( stoppingGuystation || isShadowTarget(target) || (target.type() !== "page" && target.type() !== "other") ) return;
         if( dedicatedMenuWindow && (!browsePage || target !== browsePage.target()) ) return;
         const closedTab = browsePage;
         const tabs = await browseTabs();
@@ -2253,10 +2290,11 @@ async function applyBrowserWindowMode(page, fullscreen) {
  * Launch a browse tab.
  * @param {string} url - The url to launch the browse tab to.
  * @param {Array<string>} script - An array of strings to be evaluated on the browse page.
+ * @param {ChildProcess} [cover] - The menu snapshot for an initial Browser launch.
  * @returns {Promise<boolean>} A promise containing false when completed.
  */
-async function launchBrowseTab( url, script ) {
-    const page = await browser.newPage();
+async function launchBrowseTab( url, script, cover ) {
+    const page = dedicatedMenuWindow ? await createStationPage(browser) : await browser.newPage();
     browsePage = page;
     await addGamepadControls(page).catch(console.error);
     if( dedicatedMenuWindow ) {
@@ -2264,12 +2302,26 @@ async function launchBrowseTab( url, script ) {
         await page.bringToFront();
     }
     try {
+        if( cover ) {
+            // The load event and custom scripts can take much longer than the
+            // first visible frame. Never hold the menu for either of them.
+            page.once("domcontentloaded", async () => {
+                if( cover !== launchCover ) return;
+                try {
+                    const paint = await page.waitForFunction(
+                        () => performance.getEntriesByName("first-contentful-paint").length > 0,
+                        {timeout: 2200, polling: 50});
+                    await paint.dispose();
+                } catch(err) { /* Navigation changed or the page closed. */ }
+                stopLaunchCover(cover);
+            });
+        }
         await page.goto(url ? url : HOMEPAGE);
         if( script ) {
             await runScript( page, script );
         }
     }
-    catch(err) {};
+    catch(err) { if( cover ) stopLaunchCover(cover); }
     return Promise.resolve(false);
 }
 
@@ -2294,7 +2346,8 @@ async function runScript( page, script ) {
 }
 
 async function browseTabs() {
-    return (await browser.pages()).filter(page => page !== menuPage && page !== pipPage && !page.isClosed());
+    return (await browser.pages()).filter(page => page !== menuPage && page !== pipPage &&
+        !page.isClosed() && !isShadowTarget(page.target()));
 }
 
 function isActivePage(page) {
@@ -2993,6 +3046,7 @@ async function launchSteam(game = null, parents) {
             properEmulatorResolution = null;
             await saveCurrentResolution();
             const options = {username: desktopAccount.username, launcher: target.launcher};
+            if( !library ) await startLaunchCover();
             const session = library ? await launchSteamLibrary(options) : await launchSteamSession({...options, appId: game});
             currentEmulator = session;
             session.menuRequested = false;
@@ -3018,6 +3072,7 @@ async function launchSteam(game = null, parents) {
         await syncPipWindow();
         return false;
     } catch(err) {
+        stopLaunchCover();
         console.warn("Steam launch", err.message);
         return err.message || "Could not launch the Steam game";
     }
@@ -3039,13 +3094,94 @@ async function syncMenuInput() {
     }, blocked).catch(() => {}); // A navigating menu gets a fresh snapshot on load.
 }
 
+// Resolve all paths and commands from this station's catalog. A remote player
+// can only request an item and an attachment, never supply a file or command.
+async function resolveShadowGame({system, game, parents, extension}) {
+    if( sambaOn && system !== "steam" ) await refreshSambaLaunchData();
+    const invalid = isInvalidGame(system, game, parents);
+    if( invalid ) throw new Error(invalid);
+    if( system === "steam" ) {
+        if( parents.length || !/^[1-9]\d{0,9}$/.test(game) ) throw new Error("Select an installed Steam game.");
+        const account = await readSteamAccount(desktopAccount.username);
+        return {system, account, ...await steamLibrary.shadowGame(game)};
+    }
+    let entry = getGameDictEntry(system, game, parents);
+    if( system === MEDIA && entry.isPlaylist ) {
+        const tracks = Object.keys(entry.games || {});
+        parents = parents.concat(game);
+        game = tracks[Number(entry.track)] || tracks[0];
+        if( !game ) throw new Error(ERROR_MESSAGES.playlistItemsRequired);
+        entry = entry.games[game];
+    }
+    if( entry.status === STATUS_DOWNLOADING ) throw new Error(ERROR_MESSAGES.romNotYetDownloaded);
+    if( entry.status === STATUS_ROM_FAILED ) throw new Error(ERROR_MESSAGES.romFailedDownload);
+    if( system === BROWSER ) {
+        const url = new URL(entry.siteUrl);
+        if( !/^https?:$/.test(url.protocol) || /\/stream\.html$/i.test(url.pathname) ) {
+            throw new Error("Open this item with the regular launcher.");
+        }
+        return {system, siteUrl: url.href, script: entry.script};
+    }
+    const launchRom = await findLaunchRom(entry, name => launchRomLocation(system, game, name, parents),
+        sambaOn ? SYSTEMS_DIR_FULL : null);
+    if( !launchRom ) throw new Error(ERROR_MESSAGES.noRomFile);
+    const rom = launchRom.location;
+    if( system === MEDIA ) return {system, rom};
+    const metadata = await readSystemMetadata(system);
+    await fsExtra.access(metadata.command, fs.constants.X_OK);
+    const saves = await fsExtra.realpath(generateSavesDir(system, game, parents));
+    const save = await fsExtra.realpath(path.join(saves, CURRENT_SAVE_DIR));
+    if( path.dirname(save) !== saves || !(await fsExtra.stat(save)).isDirectory() ) {
+        throw new Error("Select a valid save before using Shadow Launch.");
+    }
+    const args = emulatorArguments(metadata, launchRom, generateGameDir(system, game, parents),
+        save, path.join(save, SCREENSHOTS_DIR));
+    return {system, rom, metadata, save, args, extension, sourceHome: desktopHome};
+}
+
+// Only wait for the menu snapshot, never for the transition to finish. The
+// helper verifies the active Chrome window and has its own hard timeout.
+async function startLaunchCover(web = false) {
+    stopLaunchCover();
+    if( !process.env.DISPLAY || !browser || !browser.process() ) return null;
+    const args = [String(browser.process().pid)];
+    if( web ) args.push("browser");
+    const cover = proc.spawn(path.resolve("node_modules/.guystation/launch-transition"), args,
+        {stdio: ["pipe", "pipe", "ignore"]});
+    launchCover = cover;
+    cover.stdin.on("error", () => {}); // The X window may have already closed.
+    await new Promise(resolve => {
+        const timer = setTimeout(() => { stopLaunchCover(cover); resolve(); }, 150);
+        const done = () => {
+            clearTimeout(timer);
+            if( cover === launchCover ) launchCover = null;
+            resolve();
+        };
+        cover.once("error", done); // Existing installations may not have rebuilt the helper yet.
+        cover.once("exit", done);
+        cover.stdout.once("data", () => { clearTimeout(timer); resolve(); });
+    });
+    return cover === launchCover ? cover : null;
+}
+
+function stopLaunchCover(cover = launchCover) {
+    if( !cover || cover !== launchCover ) return;
+    launchCover = null;
+    cover.stdin.end();
+}
+
 // Cover validation, slow startups, resumes and the gap between games. Playlists
 // and NAND setup can recursively launch a game before the outer call completes.
 async function launchGame(...args) {
+    const unavailable = shadowLaunch.conflict(args[0]);
+    if( unavailable ) return unavailable;
     pendingGameLaunches++;
     try {
         await syncMenuInput();
         return await openGame(...args);
+    } catch(err) {
+        stopLaunchCover();
+        throw err;
     } finally {
         pendingGameLaunches--;
         await syncMenuInput();
@@ -3114,8 +3250,7 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
     }
 
     // Restart unless restart is false, we have a current emulator, and we are playing the game we selected
-    let fullScreenTries = MAX_ACTIVATE_TRIES;
-    let activateTries = MAX_ACTIVATE_TRIES;
+    let activateTries = STARTUP_ACTIVATE_TRIES;
     if( !isBeingPlayed(system, game, parents) || restart || !currentEmulator ) {
         let ps1LaunchDir, ps1Discs;
         if( system === SYSTEM_PS1 && !noGame ) {
@@ -3156,7 +3291,8 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
                 script = gameDictEntry.script;
             }
             await toggleSoundCardProfile(); // stream is when we need the mic input to work properly
-            await launchBrowseTab( noGame ? null : gameDictEntry.siteUrl, !noGame && script ? script : null );
+            const cover = noGame ? null : await startLaunchCover(true);
+            await launchBrowseTab( noGame ? null : gameDictEntry.siteUrl, !noGame && script ? script : null, cover );
             currentSystem = system;
             currentGame = game;
             currentParentsString = parents.join(SEPARATOR);
@@ -3193,49 +3329,9 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
             } );
         }
 
-        let arguments = [];
-
-        if( !noGame ) {
-            arguments.push( systemsDict[system].romOnly ? launchRom.name : launchRom.location );
-
-            if( systemsDict[system].saveDirFlag ) {
-                if( systemsDict[system].optionPrefix ) { arguments.push( systemsDict[system].optionPrefix ); }
-                arguments.push(systemsDict[system].saveDirFlag);
-
-                let saveDir = generateSaveDir( system, game, CURRENT_SAVE_DIR, parents );
-                // for space seperated arguments, add to arguments
-                if( systemsDict[system].saveDirArgType == SPACE ) {
-                    arguments.push(saveDir);
-                }
-                // otherwise edit the argument
-                else {
-                    arguments[arguments.length-1] += systemsDict[system].saveDirArgType + saveDir;
-                }
-            }
-
-            if( systemsDict[system].screenshotsDirFlag ) {
-                if( systemsDict[system].optionPrefix ) { arguments.push( systemsDict[system].optionPrefix ); }
-                arguments.push( systemsDict[system].screenshotsDirFlag );
-                let screenshotsDir = generateScreenshotsDir( system, game, CURRENT_SAVE_DIR, parents );
-                // for space seperated arguments, add to arguments
-                if( systemsDict[system].screenshotsDirArgType == SPACE ) {
-                    arguments.push(screenshotsDir + SEPARATOR);
-                }
-                // otherwise edit the argument
-                else {
-                    arguments[arguments.length-1] += systemsDict[system].screenshotsDirArgType + screenshotsDir + SEPARATOR;
-                }
-            }
-
-            if( systemsDict[system].extraFlags ) {
-                arguments = arguments.concat( systemsDict[system].extraFlags.map( el => el.replace(GAME_DIRECTORY_PLACEHOLDER, generateGameDir(system, game, parents)) ) );
-            }
-
-            if( systemsDict[system].argsFirst ) {
-                arguments.push(arguments[0]);
-                arguments.shift();
-            }
-        }
+        let arguments = noGame ? [] : emulatorArguments(systemsDict[system], launchRom,
+            generateGameDir(system, game, parents), generateSaveDir(system, game, CURRENT_SAVE_DIR, parents),
+            generateScreenshotsDir(system, game, CURRENT_SAVE_DIR, parents));
 
         let env = process.env;
         if( system === SYSTEM_DOS || (system === SYSTEM_PC && !noGame) ) {
@@ -3267,6 +3363,7 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
                 LD_PRELOAD: [library, env.LD_PRELOAD].filter(Boolean).join(" ")
             };
         }
+        if( !noGame ) await startLaunchCover();
         currentEmulator = proc.spawn( command, arguments, {detached: true, stdio: 'ignore', env} );
         currentEmulator.menuRequested = false;
         if( env.GUYSTATION_GAME_WINDOW ) currentEmulator.windowEnv = env;
@@ -3309,7 +3406,7 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
             // due to this program not opening. I think it is best we don't wait another X tries
             // in that case.
             const emulator = currentEmulator;
-            for( let i=0; i<fullScreenTries; i++ ) {
+            for( let i=0; i<STARTUP_ACTIVATE_TRIES; i++ ) {
                 if( !emulator || emulator !== currentEmulator || emulator.menuRequested ) return false;
                 try {
                     await execPromise( systemsDict[system].activateCommand );
@@ -3319,10 +3416,7 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
                     }
                     break;
                 }
-                catch(err) { 
-                    console.log("full screen failed.");
-                    await execPromise( SLEEP_COMMAND );
-                }
+                catch(err) { await sleep(i < 10 ? 100 : 1000); }
             }
         }
 
@@ -3349,10 +3443,7 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
                 await updateMute();
                 break;
             }
-            catch(err) { 
-                console.log("activate failed."); 
-                await execPromise( SLEEP_COMMAND );
-            }
+            catch(err) { await sleep(i < 10 ? 100 : 1000); }
         }
         try {
             if( currentEmulator !== emulator || emulator.menuRequested ) return false;
@@ -3414,7 +3505,7 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
                 if( timer === fullscreenCheckTimer && hidden ) await execPromise(emulator.activateCommand);
             }
             catch(err) { /* The emulator window may still be opening. */ }
-            if( timer === fullscreenCheckTimer && ++attempts < fullScreenTries ) {
+            if( timer === fullscreenCheckTimer && ++attempts < MAX_ACTIVATE_TRIES ) {
                 fullscreenCheckTimer = setTimeout(checkFullscreen, FAILSAFE_TRIES_INTERVAL);
             }
         };
@@ -3432,6 +3523,7 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
  */
 async function quitGame(keepMediaPlayer = false) {
 
+    stopLaunchCover();
     stopFullscreenChecks();
 
     if(currentEmulator) {
@@ -3502,6 +3594,7 @@ async function quitGame(keepMediaPlayer = false) {
  * @returns {Promise} A promise containing false.
  */
 async function blankCurrentGame() {
+    stopLaunchCover();
     stopFullscreenChecks();
     pcChangeClear = setTimeout( () => clearInterval(pcChangeLoop), WATCH_FOLDERS_INTERVAL * 5); // stop looking for pc game changes - give some time to find installed files
 
@@ -3524,30 +3617,28 @@ async function blankCurrentGame() {
     return Promise.resolve(false);
 }
 
-/**
- * Start updating the playtime.
- */
+function recordPlaytime(system, game, parents, start, end) {
+    return updateGameMetaData(system, game, parents, metadata => {
+        const sessions = metadata.sessions || [];
+        const update = { sessions };
+        // Preserve legacy history before playtime advances. A playlist track, internal
+        // refocus, or failed startup can create a session without a successful item launch.
+        if( !Number.isFinite(metadata.lastLaunched) ) {
+            update.lastLaunched = getTotalPlaytime(metadata).mostRecentPlaytime;
+        }
+        const session = sessions.find(entry => Array.isArray(entry) && entry[0] === start);
+        if( session ) session[1] = Math.max(session[1] || start, start, end);
+        else sessions.push([start, Math.max(start, end)]);
+        return update;
+    }).catch(err => console.error("Could not save playtime for", system, game, err));
+}
+
 function startUpdatePlaytime() {
     const previous = stopUpdatePlaytime();
     if( !currentEmulator || !currentSystem || !currentGame ) return previous;
     const system = currentSystem, game = currentGame, start = currentGameStart;
     const parents = currentParentsString.split(SEPARATOR).filter(Boolean);
-    const record = () => {
-        const end = Date.now();
-        return updateGameMetaData(system, game, parents, metadata => {
-            const sessions = metadata.sessions || [];
-            const update = { sessions };
-            // Preserve legacy history before playtime advances. A playlist track, internal
-            // refocus, or failed startup can create a session without a successful item launch.
-            if( !Number.isFinite(metadata.lastLaunched) ) {
-                update.lastLaunched = getTotalPlaytime(metadata).mostRecentPlaytime;
-            }
-            const session = sessions.find(entry => Array.isArray(entry) && entry[0] === start);
-            if( session ) session[1] = Math.max(session[1] || start, start, end);
-            else sessions.push([start, Math.max(start, end)]);
-            return update;
-        }).catch(err => console.error("Could not save playtime for", system, game, err));
-    };
+    const record = () => recordPlaytime(system, game, parents, start, Date.now());
     recordCurrentPlaytime = record;
     currentPlaytimeInterval = setInterval(record, UPDATE_PLAYTIME_INTERVAL);
     return record();
@@ -3619,6 +3710,8 @@ function isBeingPlayed(system, game, parents) {
 }
 
 function manualQuitConflict({system, game, parents = [], previousMediaTrack}) {
+    const unavailable = shadowLaunch.conflict(system);
+    if( unavailable ) return unavailable;
     if( !Array.isArray(parents) ) return ERROR_MESSAGES.invalidParents;
     if( !currentEmulator || isBeingPlayed(system, game, parents) ) return false;
     if( system === MEDIA ) {
@@ -4223,6 +4316,10 @@ async function updateNandSymlinks( system, game, oldRomNandPath, parents, relaun
             linkSaveDir = nandTmpDir;
         }
         await fsExtra.symlink( linkSaveDir, nandSavePath, 'dir');
+
+        // A game first saved in Shadow Launch already has a formatted archive.
+        // Restore its format on the TV before Citra gets a chance to recreate it.
+        if( system === SYSTEM_3DS && await restoreCitraMetadata(currentSaveDir, nandSavePath) ) return false;
 
         if( relaunch && sambaOn && madeDir && ( system == SYSTEM_3DS || system == SYSTEM_WII ) ) {
             // this is the first time launching the game on samba mode.
@@ -5196,8 +5293,19 @@ async function resumeGame() {
 
 async function sendMediaCommand(action) {
     if( !menuPage || menuPage.isClosed() ) throw new Error(ERROR_MESSAGES.menuPageClosed);
-    // Only the station's menu owns this player. Never send global media keys to the focused app.
     try {
+        if( pendingGameLaunches ) return {active: false};
+        if( isBrowserOrClone(currentSystem) && gameHasInput() ) {
+            const started = currentGameStart;
+            for( const page of await browseTabs() ) {
+                if( !await isActivePage(page) ) continue;
+                return await controlBrowserMedia(page, currentGame, action, () =>
+                    !pendingGameLaunches && currentGameStart === started && isBrowserOrClone(currentSystem) &&
+                    gameHasInput() && isActivePage(page));
+            }
+            return {active: false};
+        }
+        // Minimized media still accepts controls without routing keys to the menu.
         return await menuPage.evaluate(command => controlStationMedia(command), action);
     } catch(err) {
         throw new Error("Could not control the GuyStation media player. Try again.");
@@ -5380,6 +5488,7 @@ async function hideSharingPrompt() {
  * @returns {Promise<(boolean|string)>} An error message if there was an error, or an object indicating if we paused if not.
  */
 async function goHome(temporary = false) {
+    stopLaunchCover();
     const emulator = currentEmulator;
     const playtime = recordCurrentPlaytime;
     const leavingGame = gameHasInput();
@@ -5700,7 +5809,7 @@ async function updateGuystation() {
  * @returns {boolean|string} An error message if there is an error, false if not.
  */
 function restartGuystation() {
-    if( currentEmulator ) {
+    if( currentEmulator || shadowLaunch.running() ) {
         return ERROR_MESSAGES.gameBeingPlayed;
     }
     for( let id of clientSocketIds ) {
@@ -6598,6 +6707,10 @@ let disconnectControllerTimeouts = {};
 let ffmpegProcess = null;
 let feedStream = false;
 io.on('connection', function(socket) {
+    shadowLaunch.attach(socket);
+    socket.emit("shadow-systems", shadowLaunch.supportedSystems);
+    socket.emit("shadow-locks", shadowLaunch.locks());
+    socket.emit("shadow-game", shadowLaunch.currentGame());
     socket.emit("switch2-controller-active", switch2Stream.isActive());
     socket.on("connect-screencast-streamer", function() {
         if( !serverSocketId && cancelStreamingTimeouts.size ) {
@@ -7834,6 +7947,7 @@ async function applyMute() {
  */
 async function handleWithinBrowserMute( separateVideo, mode ) {
     for( const page of await browser.pages() ) {
+        if( isShadowTarget(page.target()) ) continue;
         const mutePage = separateVideo && (mode === MUTE_MODES.game ? page !== pipPage : page === pipPage);
         try {
             await setPageMute(page, mutePage);
@@ -7889,7 +8003,7 @@ async function setPageMute( page, shouldMute ) {
 }
 
 async function createPipPage() {
-    const page = await browser.newPage();
+    const page = dedicatedMenuWindow ? await createStationPage(browser) : await browser.newPage();
     pipPage = page;
     page.once("close", () => {
         if( pipPage === page ) {

@@ -303,6 +303,17 @@ window.tvRemotes = (() => {
                 parent.appendChild(button);
                 return button;
             }
+            function directionPad(parent) {
+                const pad = document.createElement("div");
+                pad.className = "tv-pad";
+                parent.appendChild(pad);
+                control(pad, "up", "Up", "chevron-up");
+                control(pad, "left", "Left", "chevron-left");
+                control(pad, "select", "OK");
+                control(pad, "right", "Right", "chevron-right");
+                control(pad, "down", "Down", "chevron-down");
+                return pad;
+            }
             if( remote === mediaRemote ) {
                 const info = document.createElement("div");
                 info.className = "tv-media-info";
@@ -316,6 +327,7 @@ window.tvRemotes = (() => {
                 const play = control(playback, "playPause", "Play", "play");
                 const forward = control(playback, "forward", "+10s");
                 const next = control(playback, "next", "Next Track", "step-forward");
+                const pad = directionPad(row("tv-media-pad"));
                 const volume = row();
                 const quieter = control(volume, "volumeDown", "Volume Down", "volume-low");
                 const mute = control(volume, "mute", "Mute", "volume-xmark");
@@ -327,17 +339,22 @@ window.tvRemotes = (() => {
                 }
                 updateMedia = state => {
                     name.textContent = state.active ? state.title : "No Media Playing";
-                    const canSeek = state.active && state.duration > 0;
+                    const canSeek = state.active && Number.isFinite(state.duration) && state.duration > 0;
+                    const canAdjust = state.active && Number.isFinite(state.volume);
+                    const muted = state.muted || state.volume === 0;
                     const time = canSeek ? formatMediaTime(state.currentTime) + " / " + formatMediaTime(state.duration) + " · " : "";
-                    details.textContent = state.active ? time + (state.volume ? "Volume " + Math.round(state.volume * 100) + "%" : "Muted") : "";
+                    details.textContent = canAdjust ? time + (muted ? "Muted" : "Volume " + Math.round(state.volume * 100) + "%") : "";
+                    for( const button of pad.children ) button.disabled = !state.active;
                     previous.disabled = next.disabled = !state.canSkip;
                     rewind.disabled = forward.disabled = !canSeek;
-                    play.disabled = mute.disabled = !state.active;
-                    quieter.disabled = !state.active || state.volume === 0;
-                    louder.disabled = !state.active || state.volume === 1;
-                    if( state.active && !state.paused ) setIcon(play, "Pause", "pause");
+                    play.disabled = !state.active;
+                    mute.disabled = !canAdjust;
+                    quieter.disabled = !canAdjust || state.volume === 0;
+                    louder.disabled = !canAdjust || state.volume === 1;
+                    if( state.active && state.paused === false ) setIcon(play, "Pause", "pause");
+                    else if( state.active && state.paused == null ) setIcon(play, "Play / Pause", "play");
                     else setIcon(play, "Play", "play");
-                    if( state.active && !state.volume ) setIcon(mute, "Unmute", "volume-high");
+                    if( canAdjust && muted ) setIcon(mute, "Unmute", "volume-high");
                     else setIcon(mute, "Mute", "volume-xmark");
                 };
                 updateMedia({});
@@ -368,14 +385,7 @@ window.tvRemotes = (() => {
                 center.appendChild(box);
             }
             rocker("volume", "Vol", "Volume");
-            const pad = document.createElement("div");
-            pad.className = "tv-pad";
-            center.appendChild(pad);
-            control(pad, "up", "Up", "chevron-up");
-            control(pad, "left", "Left", "chevron-left");
-            control(pad, "select", "OK");
-            control(pad, "right", "Right", "chevron-right");
-            control(pad, "down", "Down", "chevron-down");
+            directionPad(center);
             rocker("channel", "Ch", "Channel");
 
             const playback = row();

@@ -1,0 +1,171 @@
+"use strict";
+
+const path = require("path");
+const {spawn, execFile} = require("child_process");
+const {promisify} = require("util");
+const puppeteer = require("puppeteer");
+const run = promisify(execFile);
+
+function timeout(task, ms, message) {
+    let timer;
+    return Promise.race([task, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), ms);
+    })]).finally(() => clearTimeout(timer));
+}
+
+// Run on the capture page only. A Browser shadow shares the station's Chrome
+// process, so it must verify its exact tab before it can offer any tracks.
+async function captureShadow(tabHandle) {
+    const video = {frameRate: {ideal: 60}, cursor: "always"};
+    let stream;
+    if (tabHandle) {
+        const controller = new CaptureController();
+        controller.setFocusBehavior("no-focus-change");
+        stream = await navigator.mediaDevices.getDisplayMedia({
+            controller, video: {...video, displaySurface: "browser"}, audio: {suppressLocalAudioPlayback: true},
+            monitorTypeSurfaces: "exclude", selfBrowserSurface: "exclude", surfaceSwitching: "exclude"
+        });
+        const [track] = stream.getVideoTracks(), [audio] = stream.getAudioTracks();
+        const handle = track.getCaptureHandle && track.getCaptureHandle();
+        if (track.getSettings().displaySurface !== "browser" || !handle || handle.handle !== tabHandle ||
+            !audio || !audio.getSettings().suppressLocalAudioPlayback) {
+            stream.getTracks().forEach(t => t.stop());
+            throw new Error("Could not isolate the Shadow Launch tab and its sound.");
+        }
+    } else {
+        stream = await navigator.mediaDevices.getDisplayMedia({video, audio: false});
+        const audio = await navigator.mediaDevices.getUserMedia({audio: {
+            echoCancellation: false, noiseSuppression: false, autoGainControl: false, latency: {ideal: 0.01}
+        }});
+        stream.addTrack(audio.getAudioTracks()[0]);
+    }
+    // Keep menu text and pixel art legible on initial connect and resume.
+    // Chromium otherwise starts 720p captures at just 320x180.
+    stream.getVideoTracks()[0].contentHint = "detail";
+    for (const track of stream.getTracks()) track.onended = () => window.captureEnded();
+
+    let peer, pendingIce;
+    window.unwatch = () => {
+        if (peer) peer.close();
+        peer = null;
+    };
+    window.watch = async () => {
+        window.unwatch();
+        const next = new RTCPeerConnection({iceServers: [{urls: "stun:stun.l.google.com:19302"}]});
+        peer = next;
+        pendingIce = [];
+        next.onicecandidate = ({candidate}) => {
+            if (peer === next && candidate) window.sendSignal({candidate: candidate.toJSON()});
+        };
+        for (const track of stream.getTracks()) next.addTrack(track, stream);
+        await next.setLocalDescription(await next.createOffer());
+        if (peer === next) await window.sendSignal({description: next.localDescription.toJSON()});
+    };
+    window.receiveSignal = async ({description, candidate}) => {
+        const current = peer;
+        if (!current) return;
+        if (description && description.type === "answer") {
+            await current.setRemoteDescription(description);
+            if (current !== peer) return;
+            for (const ice of pendingIce.splice(0)) await current.addIceCandidate(ice);
+        } else if (candidate) {
+            if (current.remoteDescription) await current.addIceCandidate(candidate);
+            else pendingIce.push(candidate);
+        }
+    };
+}
+
+async function createShadowDesktop({onSignal, onExit}) {
+    const launchEnv = {...process.env, DBUS_SESSION_BUS_ADDRESS: "unix:path=" + path.join(process.env.HOME, "no-bus")};
+    // Never fall back to the TV's X or audio sockets, even during startup.
+    for (const key of ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "SESSION_MANAGER",
+        "PULSE_SERVER", "PULSE_SINK", "PULSE_SOURCE", "PULSE_RUNTIME_PATH", "PULSE_COOKIE", "PULSE_CLIENTCONFIG"]) {
+        delete launchEnv[key];
+    }
+    const desktop = spawn("xvfb-run", ["-a", "-n", "191", "-s", "-screen 0 1280x720x24 -noreset -nolisten tcp",
+        "sh", path.resolve(__dirname, "../../scripts/headless-session.sh"), "--shadow-desktop"], {
+        env: launchEnv, stdio: ["pipe", "ignore", "inherit", "pipe"], detached: true
+    });
+    let browser, closing, ready = false, failed = false;
+    const lost = () => {
+        failed = true;
+        if (!ready || closing) return;
+        ready = false;
+        onExit(new Error("The Shadow Launch display closed."));
+    };
+    const stopped = new Promise(resolve => desktop.once("close", resolve));
+    desktop.once("exit", lost);
+    function close() {
+        if (!closing) closing = (async () => {
+            ready = false;
+            if (browser) await timeout(browser.close(), 2500, "Chrome is still closing").catch(() => {});
+            desktop.stdin.end();
+            await timeout(stopped, 3000, "Desktop is still closing").catch(() => {
+                // Only the process group of the private xvfb-run.
+                if (desktop.pid && desktop.exitCode === null) {
+                    try { process.kill(-desktop.pid, "SIGKILL"); } catch (_) {}
+                }
+            });
+        })();
+        return closing;
+    }
+    try {
+        // fd 3 carries one private environment record. stdin is the lifetime
+        // pipe, separate from Xvfb and desktop diagnostics.
+        const env = await timeout(new Promise((resolve, reject) => {
+            let line = "";
+            desktop.once("error", reject);
+            desktop.once("exit", () => reject(new Error("Could not start the Shadow Launch display or audio server.")));
+            desktop.stdio[3].setEncoding("utf8").on("data", data => {
+                line += data;
+                if (!line.endsWith("\n")) return;
+                try { resolve(JSON.parse(line)); } catch (err) { reject(err); }
+            });
+        }), 15000, "Timed out starting the Shadow Launch desktop.");
+        browser = await puppeteer.launch({
+            executablePath: "/usr/bin/google-chrome", env, headless: false, defaultViewport: null, pipe: true,
+            userDataDir: path.join(env.HOME, "chrome"), handleSIGTERM: false, handleSIGINT: false,
+            args: ["--no-sandbox", "--disable-gpu", "--start-fullscreen", "--autoplay-policy=no-user-gesture-required",
+                "--force-fieldtrials=WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/",
+                "--auto-select-desktop-capture-source=Entire screen"]
+        });
+        browser.once("disconnected", lost);
+        // Incognito keeps the capture tab and microphone permission separate
+        // from games opened in the regular browser window.
+        const context = await browser.createIncognitoBrowserContext();
+        const capture = await context.newPage();
+        capture.once("close", lost);
+        await capture.setRequestInterception(true);
+        capture.on("request", request => {
+            const task = request.url() === "http://localhost/shadow-capture" ?
+                request.respond({contentType: "text/html", body: "<title>GuyStation Shadow</title><body style='background:black'>"}) :
+                request.abort();
+            task.catch(() => {});
+        });
+        await context.overridePermissions("http://localhost", ["microphone"]);
+        await capture.goto("http://localhost/shadow-capture");
+        await capture.exposeFunction("sendSignal", onSignal);
+        await capture.exposeFunction("captureEnded", lost);
+        await capture.bringToFront();
+        await timeout(capture.evaluate(captureShadow), 15000, "Could not capture the Shadow Launch display.");
+        // Openbox has no compositor. Minimize the separate capture window
+        // and the sharing indicator before the game is opened.
+        const hide = pattern => run("xdotool", ["search", "--onlyvisible", "--name", pattern, "windowminimize", "%@"],
+            {env, timeout: 2000}).catch(() => {});
+        await hide("^((http://)?localhost|GuyStation Shadow) is sharing your screen[.]$");
+        await hide("^GuyStation Shadow - ");
+        if (failed) throw new Error("The Shadow Launch display closed during startup.");
+        ready = true;
+        return {
+            env, browser, close,
+            watch: () => capture.evaluate(() => window.watch()),
+            signal: message => capture.evaluate(data => window.receiveSignal(data), message),
+            unwatch: () => capture.evaluate(() => window.unwatch())
+        };
+    } catch (err) {
+        await close();
+        throw err;
+    }
+}
+
+module.exports = {createShadowDesktop, captureShadow, timeout};

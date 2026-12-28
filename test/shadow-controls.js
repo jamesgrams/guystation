@@ -1,0 +1,262 @@
+"use strict";
+
+const assert = require("assert");
+const {EventEmitter} = require("events");
+const fs = require("fs-extra");
+const os = require("os");
+const path = require("path");
+const {readEzNativeIni, readBlastemConfig} = require("../src/lib/ez-config-files");
+const {prepareShadowControls, createShadowControls} = require("../src/lib/shadow-controls");
+
+async function profiles() {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "gs-test-shadow-controls-"));
+    const home = path.join(root, "private");
+    const save = path.join(root, "save");
+    const sourceHome = path.join(root, "original");
+    const original = path.join(sourceHome, ".config/snes9x/snes9x.conf");
+    try {
+        await fs.outputFile(original, "[Joypad 0]\nA=Joystick 1 Button 1\n");
+        await fs.outputFile(path.join(sourceHome, ".pcsxr/pcsxr.cfg"), "Bios = selected.bin\nMcd1 = /old/save.mcd\n");
+        await fs.ensureDir(save);
+        await fs.writeFile(path.join(root, "default.cfg"), "bindings {\n pads {\n  0 old\n }\n}\nvideo {\n width 640\n}\n");
+        const sdmc = path.join(home, ".local/share/citra-emu/sdmc/Nintendo 3DS", "0".repeat(32), "0".repeat(32));
+        const title = path.join(sdmc, "title/00040000/1234abcd/data/00000001");
+        const env = {HOME: home, TEST_TITLE: title};
+        await fs.writeFile(path.join(root, "citra"), '#!/bin/sh\necho "$TEST_TITLE"\n', {mode: 0o700});
+        for (const system of ["gba", "snes", "nes", "n64", "sg", "nds", "psp", "ps1", "3ds", "ps2"]) {
+            const metadata = {...require("../systems/" + system + "/metadata.json"), command: path.join(root, system)};
+            const options = {system, metadata, home, sourceHome, save, env, rom: "/test/game"};
+            if (system === "3ds") {
+                const wrong = {...env, TEST_TITLE: path.join(sourceHome, "unrelated")};
+                await assert.rejects(prepareShadowControls({...options, env: wrong}), /private SD/);
+                assert(!await fs.pathExists(wrong.TEST_TITLE));
+            } else if (system === "ps2") {
+                await assert.rejects(prepareShadowControls(options), /Select a BIOS/);
+                await fs.outputFile(path.join(sourceHome, "pcsx2/bin/inis/PCSX2_ui.ini"),
+                    "[Folders]\nMemoryCards=/old/save\n[Filenames]\nBIOS=selected.bin\n");
+                await fs.outputFile(path.join(sourceHome, "pcsx2/bin/bios/selected.bin"), "test");
+            }
+            await prepareShadowControls(options);
+        }
+        const read = file => fs.readFileSync(path.join(home, file), "utf8");
+        const ini = file => readEzNativeIni(read(".config/" + file), false, "=").values;
+        assert.strictEqual(await fs.readFile(original, "utf8"), "[Joypad 0]\nA=Joystick 1 Button 1\n");
+        await assert.rejects(prepareShadowControls({system: "snes", home: sourceHome, sourceHome}), /own home/);
+        const gba = ini("visualboyadvance-m/vbam.ini")["Joypad/1"];
+        assert.deepStrictEqual([gba.A, gba.B, gba.L, gba.R, gba.Speed, gba.Start, gba.Capture],
+            ["X", "Z", "C", "V", "W", "ENTER", "61:0"]);
+        const snes = ini("snes9x/snes9x.conf");
+        assert.strictEqual(snes["Joypad 0"].Up, "Keyboard Up");
+        assert.strictEqual(snes["Joypad 0"].B, "Keyboard z");
+        assert.strictEqual(snes.Shortcuts.Screenshot, "Keyboard equal");
+        assert.strictEqual(snes.Sound.AutomaticInputRate, "false");
+        assert.strictEqual(snes.Sound.InputRate, "31950");
+        const nes = readEzNativeIni(read(".fceux/fceux.cfg"), true, " = ").values;
+        assert.strictEqual(nes["SDL.Input.GamePad.0DeviceType"], "Keyboard");
+        assert.strictEqual(nes["SDL.Input.GamePad.0A"], "120");
+        assert.strictEqual(nes["SDL.Input.GamePad.0B"], "122");
+        assert.strictEqual(nes["SDL.Input.GamePad.0TurboB"], "0");
+        assert(!await fs.pathExists(path.join(home, ".fceux/disksys.rom")));
+        const legacy = path.join(sourceHome, ".fceux/disksys.rom");
+        const modern = path.join(sourceHome, ".config/fceux-guystation/disksys.rom");
+        for (const bios of [legacy, modern]) {
+            await fs.ensureFile(bios);
+            const profile = await fs.mkdtemp(path.join(root, "nes-"));
+            await prepareShadowControls({system: "nes", home: profile, sourceHome,
+                metadata: require("../systems/nes/metadata.json")});
+            assert.strictEqual(await fs.readlink(path.join(profile, ".fceux/disksys.rom")), bios);
+        }
+        const n64 = ini("mupen64plus/mupen64plus.cfg");
+        assert.strictEqual(n64["Input-SDL-Control1"]["X Axis"], "key(106,108)");
+        assert.strictEqual(n64["Input-SDL-Control1"]["C Button L"], "key(102)");
+        assert.strictEqual(n64.CoreEvents["Kbd Mapping Fast Forward"], "0");
+        assert.strictEqual(n64["Input-SDL-Control2"].plugged, "False");
+        const sg = readBlastemConfig(read(".config/blastem/blastem.cfg")).values;
+        assert.strictEqual(sg.bindings.keys.w, "gamepads.1.c");
+        assert.strictEqual(sg.bindings.keys["="], "ui.screenshot");
+        assert(!sg.bindings.pads);
+        assert.strictEqual(sg.video.width, "640");
+        const ds = ini("desmume/config");
+        assert.strictEqual(ds.KEYS.Right, "65363");
+        assert(Object.values(ds.JOYKEYS).every(value => value === "65535"));
+        assert.strictEqual(ini("desmume/config.cfg").Window.Fullscreen, "true");
+        const psp = ini("ppsspp/PSP/SYSTEM/controls.ini").ControlMapping;
+        assert.strictEqual(psp.Circle, "1-52");
+        assert.strictEqual(psp["An.Up"], "1-37");
+        assert.strictEqual(ini("ppsspp/PSP/SYSTEM/ppsspp.ini").Sound.AudioBufferSize, "4096");
+        assert.strictEqual(await fs.readlink(path.join(home, ".config/ppsspp/PSP/SAVEDATA")), save);
+        const ps1 = readEzNativeIni(read(".pcsxr/pcsxr.cfg"), true, " = ").values;
+        assert.strictEqual(ps1.Bios, "selected.bin");
+        assert.strictEqual(ps1.Mcd1, path.join(save, "card1.mcd"));
+        const pad = readEzNativeIni(read(".pcsxr/plugins/dfinput.cfg"), false, "=").values;
+        assert.strictEqual(pad.PAD1.Cross, "122,0,0");
+        assert.strictEqual(pad.PAD1.R3, "101,0,0");
+        assert.strictEqual(pad.PAD1.DevNum, "-1");
+        assert.strictEqual(pad.EMU.EMU_SCREENSHOT, "61,0,0");
+        const citra = ini("citra-emu/qt-config.ini");
+        assert.strictEqual(citra.Controls["profiles\\1\\button_a"], '"code:88,engine:keyboard"');
+        assert(citra.Controls["profiles\\1\\circle_pad"].includes("left:engine$0keyboard$1code$074"));
+        assert.strictEqual(citra.UI.firstStart, "false");
+        assert.strictEqual(await fs.readlink(title), path.join(home, "nand-data"));
+        assert.strictEqual(await fs.readlink(path.join(home, "pcsx2/bin/bios/selected.bin")),
+            path.join(sourceHome, "pcsx2/bin/bios/selected.bin"));
+        assert(!read("pcsx2/bin/inis/PCSX2_ui.ini").includes("/old/save"));
+        const keys = read("pcsx2/bin/inis/OnePAD2.ini").split("\n");
+        assert.strictEqual(keys[0], "first_time_wizard = 0");
+        assert.strictEqual(keys[6], "uid[1] = 0");
+        assert(keys.includes("PAD 0:KEYSYM 0x7a = 6"));
+        assert(keys.includes("PAD 0:KEYSYM 0x65 = 10"));
+        assert.strictEqual(read("pcsx2/bin/inis/PCSX2_keys.ini"), "Sys_TakeSnapshot = =\n");
+    } finally {
+        await fs.remove(root);
+    }
+}
+
+async function inputs() {
+    const commands = [];
+    const env = {DISPLAY: ":207", XAUTHORITY: "/private/Xauthority"};
+    let homes = 0;
+    function spawn(command, args, options) {
+        assert.strictEqual(command, "xdotool");
+        assert.deepStrictEqual(args, ["-"]);
+        assert.strictEqual(options.env, env);
+        const child = new EventEmitter();
+        child.stdin = new EventEmitter();
+        child.stdin.write = value => commands.push(value.trim());
+        child.stdin.end = () => child.emit("exit", 0);
+        return child;
+    }
+    const open = system => createShadowControls({system, env, spawn, onHome: () => homes++});
+    assert.throws(() => createShadowControls({env: {...env, DISPLAY: ":0"}, spawn}), /private display/);
+    assert.throws(() => createShadowControls({env: {DISPLAY: ":207"}, spawn}), /private display/);
+    let controls = open("snes");
+    const input = (kind, body) => controls.input({path: "/screencast/" + kind, body});
+    const pad = (code, value, type = 1) => input("gamepad", {controllerNum: 0, event: {type, code, value}});
+    const key = (button, down) => input("buttons", {buttons: [button], down});
+    for (const [code, keyName] of [[0x130, "x"], [0x131, "z"], [0x133, "s"], [0x134, "a"]]) {
+        pad(code, true);
+        pad(code, false);
+        assert.deepStrictEqual(commands.splice(0), ["keydown --delay 0 " + keyName, "keyup --delay 0 " + keyName]);
+    }
+    pad(0x131, true);
+    pad(0x131, true);
+    key(90, true);
+    pad(0x131, false);
+    key(90, false);
+    pad(0, 11, 3);
+    pad(0, 128, 3);
+    pad(0x223, 1);
+    pad(0, 0, 3);
+    pad(0x223, 0);
+    assert.deepStrictEqual(commands.splice(0), ["keydown --delay 0 z", "keyup --delay 0 z",
+        "keydown --delay 0 Right", "keyup --delay 0 Right"]);
+    pad(0x13c, 1);
+    key(27, true);
+    assert.strictEqual(homes, 1);
+    pad(0x13c, 0);
+    key(27, false);
+    key("88\nkey Return", true);
+    key(9999, true);
+    input("pointer", {button: "left\nkey Return", down: true, wheelY: "5\nkey z"});
+    input("gamepad", {controllerNum: 1, event: {type: 1, code: 0x131, value: 1}});
+    assert.deepStrictEqual(commands, []);
+    input("pointer", {button: "left", down: true, xPercent: 1, yPercent: 0.5});
+    input("mouse", {wheelY: -20, wheelX: 2});
+    controls.release();
+    assert.deepStrictEqual(commands.splice(0), ["mousemove 1279 360", "mousedown 1",
+        "click --delay 1 --repeat 2 7", "click --delay 1 --repeat 8 4", "mouseup 1"]);
+    controls.close();
+    key(90, true);
+    controls = open("ps2");
+    pad(0x13e, 1);
+    pad(0x13e, 0);
+    key(187, true);
+    key(187, false);
+    controls.close();
+    assert.deepStrictEqual(commands.splice(0), ["keydown --delay 0 e", "keyup --delay 0 e",
+        "keydown --delay 0 equal", "keyup --delay 0 equal"]);
+    controls = open("ngc");
+    pad(0, -128, 3);
+    pad(0, 128, 3);
+    pad(4, -110, 3);
+    controls.close();
+    assert.deepStrictEqual(commands.splice(0), ["keydown --delay 0 j", "keyup --delay 0 j",
+        "keydown --delay 0 l", "keydown --delay 0 t", "keyup --delay 0 l", "keyup --delay 0 t"]);
+    controls = open("browser");
+    pad(0x130, 1);
+    controls.close();
+    controls = open("media");
+    pad(0x13b, 1);
+    controls.close();
+    assert.deepStrictEqual(commands, ["mousedown 1", "mouseup 1", "keydown --delay 0 space", "keyup --delay 0 space"]);
+
+    // Both sticks can move independently. A slow page must never accumulate
+    // more scroll calls, and Home or Quit must stop both sticks.
+    const wait = () => new Promise(resolve => setTimeout(resolve, 60));
+    commands.length = 0;
+    controls = open("scummvm");
+    pad(0, 128, 3);
+    await wait();
+    pad(0, 0, 3);
+    assert(commands.length && commands.splice(0).every(line => line === "mousemove_relative -- 18 0"));
+    pad(0x130, 1);
+    pad(0x130, 0);
+    pad(0x13a, 1);
+    pad(0x13a, 0);
+    pad(0x136, 1);
+    pad(0x136, 0);
+    pad(0x137, 1);
+    pad(0x137, 0);
+    pad(0x13b, 1);
+    controls.close();
+    assert.deepStrictEqual(commands.splice(0), ["mousedown 1", "mouseup 1", "keydown --delay 0 Escape",
+        "keyup --delay 0 Escape", "keydown --delay 0 l", "keyup --delay 0 l", "keydown --delay 0 s",
+        "keyup --delay 0 s", "keydown --delay 0 F5", "keyup --delay 0 F5"]);
+    controls = open("undertale");
+    pad(0, -128, 3);
+    pad(0x130, 1);
+    pad(0x131, 1);
+    pad(0x133, 1);
+    controls.close();
+    assert.deepStrictEqual(commands.splice(0), ["keydown --delay 0 Left", "keydown --delay 0 z", "keydown --delay 0 x",
+        "keydown --delay 0 c", "keyup --delay 0 Left", "keyup --delay 0 z", "keyup --delay 0 x", "keyup --delay 0 c"]);
+    const scrolls = [];
+    let finish;
+    const busy = new Promise(resolve => { finish = resolve; });
+    controls = createShadowControls({system: "browser", env, spawn,
+        onScroll(x, y) { scrolls.push([x, y]); return busy; }});
+    try {
+        pad(0, 128, 3);
+        pad(3, -128, 3);
+        pad(4, 64, 3);
+        await wait();
+        assert.deepStrictEqual(scrolls.splice(0), [[-25, 5]]);
+        assert(commands.length && commands.splice(0).every(line => line === "mousemove_relative -- 18 0"));
+        finish();
+        pad(0, 0, 3);
+        pad(3, 0, 3);
+        pad(4, -128, 3);
+        await wait();
+        assert(scrolls.length && scrolls.splice(0).every(([x, y]) => !x && y === -25));
+        assert.deepStrictEqual(commands, []);
+        pad(4, 10, 3);
+        await wait();
+        assert.deepStrictEqual(scrolls, []);
+        pad(0, -128, 3);
+        pad(3, 128, 3);
+        controls.release();
+        await wait();
+        assert.deepStrictEqual([commands, scrolls], [[], []]);
+        pad(1, -128, 3);
+        pad(4, 128, 3);
+    } finally {
+        controls.close();
+    }
+    await wait();
+    assert.deepStrictEqual([commands, scrolls], [[], []]);
+}
+
+profiles().then(inputs).catch(err => {
+    console.error(err);
+    process.exitCode = 1;
+});

@@ -1,0 +1,631 @@
+"use strict";
+
+const assert = require("assert");
+const fs = require("fs");
+const path = require("path");
+const puppeteer = require("puppeteer");
+
+async function checkDialog(page, status, controls) {
+    const actual = await page.$eval(".modal [data-shadow]", form => {
+        const buttons = Array.from(form.querySelectorAll("#shadow-controls button"));
+        const modal = form.parentElement;
+        return {
+            title: form.querySelector("h2").innerText,
+            status: form.querySelector("#shadow-status[role=status]").innerText,
+            controls: buttons.map(button => button.innerText.trim()),
+            fits: modal.scrollWidth <= modal.clientWidth && buttons.every(button =>
+                button.offsetWidth && button.scrollWidth <= button.clientWidth)
+        };
+    });
+    assert.deepStrictEqual(actual, {title: "Shadow Launch", status, controls, fits: true});
+}
+
+async function checkShadowMode(page, ready, events) {
+    const starts = async () => (await events()).filter(([name]) => name === "shadow-start").map(([, data]) => data);
+    const before = (await starts()).length;
+    const phone = {width: 375, height: 667}, desktop = {width: 1440, height: 640};
+    await page.setViewport(phone);
+    await page.evaluate(() => {
+        // Exercise Fit at both aspect ratios. Touch controls are checked separately.
+        isTouch = () => false;
+        localStorage.guystationShadowMode = "true";
+        systemsDict = {steam: {games: {"98765": {game: "98765", title: "Train & Friends"}}}};
+        row.dataset.sourceSystem = "steam";
+        row.dataset.game = "98765";
+        row.dataset.parents = "";
+        row.onclick = event => {
+            event.stopPropagation();
+            activateMenuItem("mouse", row, true, event.detail);
+        };
+        row.click();
+    });
+    await checkDialog(page, "Starting Train & Friends…", ["Cancel"]);
+    const steam = (await starts())[before];
+    assert.strictEqual(steam.game, "98765");
+    assert.strictEqual(steam.resumeOnly, false);
+    assert.strictEqual(await page.evaluate(() => {
+        started({ok: true});
+        return document.querySelector(".modal #shadow-status").innerText;
+    }), "Waiting for video from Train & Friends…");
+    await ready();
+    assert.strictEqual(await page.$(".modal .shadow-cursor"), null);
+    assert.strictEqual(await page.$eval(".modal video", el => getComputedStyle(el).cursor), "none",
+        "The viewer must not draw a second cursor over the virtual desktop");
+    await page.evaluate(() => notify("shadow-home"));
+    await page.waitForFunction(() => !disableMenuControls);
+    for (const id of ["#shadow-launch", "#quick-shadow-launch"]) {
+        assert.strictEqual(await page.$eval(id, el => el.title), "Shadow Launch · Train & Friends");
+    }
+
+    // The second click on the underlying shelf must not dismiss the conflict,
+    // resume the wrong game, or fall through to the TV.
+    const prevented = await page.evaluate(() => {
+        localStorage.guystationRequireManualQuit = "true";
+        row.dataset.sourceSystem = "browser";
+        row.dataset.game = "Example";
+        row.click();
+        return !row.dispatchEvent(new MouseEvent("click", {detail: 2, bubbles: true, cancelable: true}));
+    });
+    assert(prevented);
+    await checkDialog(page, "Train & Friends", ["Resume", "Quit Shadow"]);
+    assert.match(await page.$eval(".modal .shadow-notice", el => el.innerText), /quit the current shadow game/i);
+    assert.strictEqual((await starts()).length, before + 1);
+    await page.evaluate(() => {
+        closeModal(true);
+        localStorage.removeItem("guystationRequireManualQuit");
+        row.dataset.sourceSystem = "steam";
+        row.dataset.game = "98765";
+        row.click();
+    });
+    await checkDialog(page, "Resuming Train & Friends…", ["Cancel"]);
+    assert.deepStrictEqual((await starts()).slice(before), [steam, {...steam, resumeOnly: true}]);
+    assert(!(await events()).some(([name, data]) => name === "shadow-quit" && data.token === steam.token));
+    await page.evaluate(() => started({ok: true}));
+    await ready();
+    await page.click(".modal #screencast-size-change");
+    await checkDialog(page, "Train & Friends", ["Quit Shadow"]);
+    for (const size of [desktop, phone]) {
+        await page.setViewport(size);
+        assert(await page.$eval(".modal [data-shadow]", form => {
+            const right = selector => form.querySelector(selector).getBoundingClientRect().right;
+            const edge = right("video");
+            return Math.abs(right("#shadow-tools .screen-button") - edge) < 1 &&
+                Math.abs(right("#shadow-quit") - edge) < 1 && form.scrollWidth <= form.clientWidth;
+        }), "Shadow controls should line up with the video's right edge");
+    }
+    assert(await page.$eval(".modal label[for=shadow-mute]", label => {
+        const text = label.querySelector("span").getBoundingClientRect();
+        const box = label.querySelector("input").getBoundingClientRect();
+        return box.left - text.right >= 6 && box.left - text.right <= 10 &&
+            Math.abs(box.top + box.height / 2 - text.top - text.height / 2) < 1;
+    }));
+    await page.evaluate(() => { window.delayQuit = true; });
+    await page.click(".modal #shadow-quit");
+    await checkDialog(page, "Quitting Train & Friends…", ["Quit Shadow"]);
+    assert(await page.$eval(".modal #shadow-quit", el => el.disabled));
+    assert.deepStrictEqual((await events()).pop(), ["shadow-quit", {token: steam.token}]);
+    await page.evaluate(() => { window.delayQuit = false; window.quitReply({ok: true}); });
+    await page.waitForFunction(() => !disableMenuControls);
+
+    await page.evaluate(() => {
+        row.dataset.sourceSystem = "browser";
+        row.dataset.game = "Example";
+        localStorage.guystationScreencastView = "fit";
+        row.click();
+        started({ok: true});
+    });
+    await ready();
+    for (const size of [phone, desktop]) {
+        await page.setViewport(size);
+        // The fixture canvas is 300x150. The pointer belongs on the picture,
+        // excluding both horizontal and vertical letterboxing.
+        const cursor = await page.$eval(".modal.fit-screen .shadow-cursor", el => {
+            const hidden = el.hidden;
+            const schedule = window.setTimeout;
+            let expire;
+            window.setTimeout = (fn, delay, ...args) => {
+                if (delay === 5000) expire = fn;
+                return schedule(fn, delay, ...args);
+            };
+            try { notify("shadow-pointer", {x: .25, y: .75}); }
+            finally { window.setTimeout = schedule; }
+            const rect = el.getBoundingClientRect();
+            const visible = !el.hidden && rect.width > 0;
+            if (expire) expire();
+            const timedOut = el.hidden;
+            notify("shadow-pointer", {x: .5, y: .5});
+            const returned = !el.hidden;
+            notify("shadow-pointer", null);
+            return {hidden, visible, timedOut, returned, cleared: el.hidden,
+                x: rect.left + rect.width / 2, y: rect.top + rect.height / 2};
+        });
+        assert(cursor.hidden && cursor.visible && cursor.timedOut && cursor.returned && cursor.cleared);
+        const width = Math.min(size.width, size.height * 2);
+        assert(Math.abs(cursor.x - (size.width / 2 - width / 4)) < 1, JSON.stringify(cursor));
+        assert(Math.abs(cursor.y - (size.height / 2 + width / 8)) < 1, JSON.stringify(cursor));
+    }
+    assert.deepStrictEqual(await page.$eval(".modal video", async video => {
+        const schedule = window.setTimeout;
+        const box = video.getBoundingClientRect();
+        let expire;
+        window.setTimeout = (fn, delay, ...args) => {
+            if (delay === 5000) expire = fn;
+            return schedule(fn, delay, ...args);
+        };
+        try {
+            video.dispatchEvent(new MouseEvent("mousemove", {
+                clientX: box.left + box.width / 2, clientY: box.top + box.height / 2
+            }));
+            await new Promise(requestAnimationFrame);
+            const moving = getComputedStyle(video).cursor;
+            if (expire) expire();
+            return [moving, getComputedStyle(video).cursor];
+        } finally { window.setTimeout = schedule; }
+    }), ["default", "none"], "A shared Chrome tab needs a local mouse that also hides after five seconds");
+    await checkShadowSwitches(page, ready, events);
+    await page.evaluate(() => { row.onclick = null; });
+}
+
+async function checkShadowSwitches(page, ready, events) {
+    const saved = () => page.evaluate(() => JSON.parse(sessionStorage.guystationShadow));
+    const pause = async () => {
+        await page.evaluate(() => notify("shadow-home"));
+        await page.waitForFunction(() => !disableMenuControls);
+    };
+    let checked = (await events()).length;
+    async function changes() {
+        const all = await events();
+        const added = all.slice(checked);
+        checked = all.length;
+        return added.filter(([name]) => name === "shadow-quit" || name === "shadow-start");
+    }
+    async function pendingSwitch(previous, game) {
+        const pending = await changes();
+        assert.strictEqual(pending.length, 1);
+        const [[name, request]] = pending;
+        assert.strictEqual(name, "shadow-quit");
+        assert(request.next && request.next.token && request.next.token !== previous.token);
+        assert.deepStrictEqual(request, {token: previous.token, next: {...game, token: request.next.token}});
+        return request.next;
+    }
+    async function confirmSwitch(next) {
+        await page.evaluate(() => quitReply({ok: true}));
+        assert.deepStrictEqual(await changes(), [["shadow-start", {...next, resumeOnly: false}]]);
+        await page.evaluate(() => started({ok: true}));
+        await ready();
+        assert.deepStrictEqual(await saved(), next);
+    }
+    const original = await saved();
+    await pause();
+    // A failed check for the next game must leave the existing shadow game resumable.
+    await page.evaluate(() => {
+        window.delayQuit = true;
+        row.dataset.sourceSystem = "steam";
+        row.dataset.game = "98765";
+        row.click();
+    });
+    await pendingSwitch(original, {system: "steam", game: "98765", parents: []});
+    await page.evaluate(() => quitReply({error: "Steam is already running on the TV."}));
+    assert.deepStrictEqual(await saved(), original);
+    assert.deepStrictEqual(await page.evaluate(() => shadowSession), original);
+    assert.deepStrictEqual(await changes(), []);
+    assert.strictEqual(await page.$(".modal"), null);
+
+    // The same title in another folder is a different game. A second tap and
+    // the old game's end notification must not dismiss or duplicate the switch.
+    assert(await page.evaluate(() => {
+        row.dataset.sourceSystem = "browser";
+        row.dataset.game = "Example";
+        row.dataset.parents = parentsArrayToString(["TV"]);
+        row.click();
+        return !row.dispatchEvent(new MouseEvent("click", {detail: 2, bubbles: true, cancelable: true}));
+    }));
+    await page.evaluate(() => notify("shadow-ended", {}));
+    await checkDialog(page, "Switching to Example…", ["Cancel"]);
+    const next = await pendingSwitch(original, {system: "browser", game: "Example", parents: ["TV"]});
+    await confirmSwitch(next);
+
+    // The moon button also replaces the paused game with Shadow Mode off.
+    await pause();
+    await page.evaluate(() => {
+        localStorage.removeItem("guystationShadowMode");
+        row.dataset.sourceSystem = "wii";
+        row.dataset.game = "Example";
+        row.dataset.parents = "";
+        updateShadowLaunchButton(row);
+        launch();
+    });
+    const wii = await pendingSwitch(next, {system: "wii", game: "Example", parents: [], extension: "Nunchuk"});
+    await confirmSwitch(wii);
+
+    // Closing the dialog while the old game exits must cancel the queued launch.
+    await pause();
+    await page.evaluate(() => {
+        row.dataset.sourceSystem = "browser";
+        updateShadowLaunchButton(row);
+        launch();
+    });
+    await pendingSwitch(wii, {system: "browser", game: "Example", parents: []});
+    await page.evaluate(() => {
+        notify("shadow-ended", {});
+        click(".modal #shadow-cancel");
+        window.delayQuit = false;
+        quitReply({ok: true});
+    });
+    assert.deepStrictEqual(await changes(), []);
+    assert.strictEqual(await page.$(".modal"), null);
+    assert.strictEqual(await page.evaluate(() => sessionStorage.guystationShadow), undefined);
+}
+
+// Exercise the menu, touch controls and real WebRTC playback in an isolated browser.
+// No TV, emulator, gamepad or running GuyStation instance is used.
+async function checkClient() {
+    const assets = path.join(__dirname, "../assets");
+    const html = fs.readFileSync(path.join(assets, "index.html"), "utf8")
+        .replace(/<script[^>]+><\/script>|<link[^>]+>/g, "");
+    const browser = await puppeteer.launch({
+        executablePath: process.env.CHROME_BIN ||
+            (fs.existsSync("/usr/bin/google-chrome") ? "/usr/bin/google-chrome" : puppeteer.executablePath()),
+        args: ["--no-sandbox", "--no-proxy-server"]
+    });
+    try {
+        const page = await browser.newPage();
+        page.setDefaultTimeout(8000);
+        const errors = [];
+        page.on("pageerror", error => errors.push(error.message));
+        await page.setRequestInterception(true);
+        page.on("request", request => request.resourceType() === "document" ?
+            request.respond({contentType: "text/html", body: html}) : request.abort());
+        await page.goto("http://shadow.invalid/");
+        await page.addStyleTag({path: path.join(assets, "index.css")});
+        await page.addScriptTag({path: path.join(assets, "index.js")});
+        await page.evaluate(() => {
+            window.events = [];
+            window.pads = [];
+            Object.defineProperty(navigator, "getGamepads", {value: () => pads});
+            localStorage.guystationAutoloadEzProfiles = JSON.stringify({0: {profile: {nunchuk: true}}});
+            localStorage.guystationScreencastView = "fit";
+            localStorage.guystationConnectController = "0";
+            window.row = document.createElement("div");
+            row.className = "game selected";
+            row.dataset.game = encodeURIComponent("Example & Test");
+            row.dataset.sourceSystem = "wii";
+            row.dataset.parents = parentsArrayToString(["Older Games", "Wii"]);
+            const shelf = document.createElement("div");
+            shelf.className = "system selected";
+            shelf.dataset.system = "recent";
+            shelf.appendChild(row);
+            document.querySelector("#systems").appendChild(shelf);
+            const tv = document.createElement("div");
+            tv.className = "system playing";
+            tv.dataset.system = "gba";
+            document.querySelector("#systems").appendChild(tv);
+            document.getElementById("quit-game").onclick = () => events.push(["unexpected-tv-quit"]);
+            const listeners = new Map();
+            window.notify = (name, data) => {
+                for (const listener of listeners.get(name) || []) listener(data);
+            };
+            makeRequest = (method, route) => events.push(["unexpected", method, route]);
+            socket = {
+                connected: true, id: "viewer",
+                on(name, fn) {
+                    if (!listeners.has(name)) listeners.set(name, new Set());
+                    listeners.get(name).add(fn);
+                },
+                off(name, fn) { listeners.get(name).delete(fn); },
+                emit(name, data, ack) {
+                    events.push([name, data]);
+                    if (name === "shadow-start") window.started = ack;
+                    if (name === "shadow-quit" && window.delayQuit) { window.quitReply = ack; return; }
+                    if (name === "shadow-watch") startVideo();
+                    if (name === "shadow-signal") {
+                        if (data.description) host.setRemoteDescription(data.description).then(() => {
+                            for (const ice of pending.splice(0)) host.addIceCandidate(ice);
+                        });
+                        if (data.candidate && host.remoteDescription) host.addIceCandidate(data.candidate);
+                        else if (data.candidate) pending.push(data.candidate);
+                    }
+                    if (ack && name !== "shadow-start") ack({ok: true});
+                }
+            };
+            // Keep the WebRTC exchange on the test machine.
+            const NativePeer = window.RTCPeerConnection;
+            window.RTCPeerConnection = class extends NativePeer { constructor() { super(); } };
+            const canvas = document.createElement("canvas");
+            const context = canvas.getContext("2d");
+            setInterval(() => context.fillRect(0, 0, 30, 30), 60);
+            const stream = canvas.captureStream(15);
+            let host, pending;
+            async function startVideo() {
+                if (host) host.close();
+                pending = [];
+                const sender = host = new RTCPeerConnection();
+                sender.onicecandidate = event => {
+                    if (sender === host && event.candidate) notify("shadow-signal", {candidate: event.candidate});
+                };
+                sender.addTrack(stream.getVideoTracks()[0], stream);
+                await sender.setLocalDescription(await sender.createOffer());
+                if (sender === host) notify("shadow-signal", {description: sender.localDescription});
+            }
+            window.click = selector => document.querySelector(selector).click();
+            window.launch = () => click("#shadow-launch");
+            enableControls();
+            updateShadowLaunchButton(row);
+        });
+        const ready = () => page.waitForFunction(() => shadowViewer && shadowViewer.ready);
+        const events = () => page.evaluate(() => window.events);
+        // Both moons should ignore plain folders when no shadow game is paused.
+        await page.evaluate(() => {
+            row.dataset.isFolder = "true";
+            updateShadowLaunchButton(row);
+            launch();
+            click("#quick-shadow-launch");
+        });
+        assert(await page.$eval("#search + #quick-shadow-launch", button =>
+            !button.hidden && button.disabled && !!button.querySelector(".fa-moon")));
+        assert.deepStrictEqual(await events(), []);
+        assert.strictEqual(await page.$(".modal"), null);
+        await page.evaluate(() => {
+            delete row.dataset.isFolder;
+            updateShadowLaunchButton(row);
+        });
+        await page.click("#quick-shadow-launch");
+        assert.strictEqual(await page.$(".modal video"), null);
+        const result = await events();
+        assert.strictEqual(result.length, 1);
+        const [name, data] = result[0];
+        assert.strictEqual(name, "shadow-start");
+        assert.strictEqual(await page.evaluate(() => JSON.parse(sessionStorage.guystationShadow).token), data.token);
+        assert(/^[0-9a-f]{32}$/.test(data.token));
+        const token = data.token;
+        assert.deepStrictEqual(data, {token, system: "wii", parents: ["Older Games", "Wii"],
+            game: "Example & Test", extension: "Nunchuk", resumeOnly: false});
+        // A conflict should never open a viewer or run any TV requests.
+        await page.evaluate(() => started({error: "GameCube and Wii share Dolphin."}));
+        assert.strictEqual(await page.$(".modal"), null);
+        assert.strictEqual(await page.evaluate(() => sessionStorage.guystationShadow), undefined);
+        assert.strictEqual((await events()).length, 1);
+        await page.evaluate(() => { launch(); started({ok: true}); });
+        await ready();
+        const stored = await page.evaluate(() => JSON.parse(sessionStorage.guystationShadow));
+        assert.notStrictEqual(stored.token, token);
+        assert.deepStrictEqual({...stored, token, resumeOnly: false}, data,
+            "The search shortcut and Cocoa should launch the same game with the same controller profile");
+        assert.deepStrictEqual((await events()).filter(([name]) => ["shadow-watch", "shadow-playing"].includes(name)), [
+            ["shadow-watch", {token: stored.token, waitForVideo: true}],
+            ["shadow-playing", {token: stored.token}]
+        ]);
+        assert(await page.$(".modal.fit-screen #remote-screencast-form[data-shadow]"));
+        assert(await page.$eval(".modal #screencast-size-change", el => el.offsetWidth > 0));
+        // A pointer click on the video tools must not capture subsequent keyboard input.
+        await page.click(".modal #screencast-size-change");
+        await page.click(".modal label[for=shadow-mute] span");
+        assert(await page.$eval(".modal audio", audio => audio.muted));
+        await page.keyboard.press("z");
+        await page.click(".modal #screencast-size-change");
+        await page.keyboard.press("x");
+        await page.keyboard.press("Enter");
+        assert(await page.$(".modal.fit-screen"));
+        const keys = (await events()).filter(([name, message]) =>
+            name === "shadow-input" && message.body.down && message.body.buttons);
+        assert.deepStrictEqual(keys.map(([, message]) => message.body.buttons[0]), [90, 88, 13]);
+        await page.evaluate(() => {
+            const video = document.querySelector(".modal video");
+            const rect = video.getBoundingClientRect();
+            video.dispatchEvent(new WheelEvent("wheel", {clientX: rect.left + rect.width / 2,
+                clientY: rect.top + rect.height / 2, deltaY: 100}));
+            pads.push({id: "test", mapping: "standard", buttons: Array.from({length: 17},
+                (_, i) => ({pressed: i === 0 || i === 12})), axes: [1]});
+            setSwitch2ScreencastActive(true);
+            manageGamepadInput();
+        });
+        const inputs = (await events()).filter(([name]) => name === "shadow-input").map(event => event[1]);
+        assert(inputs.some(({body}) => body.down && body.buttons[0] === 88));
+        assert(inputs.some(({body}) => body.wheelY === 1));
+        for (const code of [0x131, 0x220]) assert(inputs.some(({body}) => body.event && body.event.code === code));
+        // Observe the physical-to-virtual translation before Home can dismiss the viewer.
+        const physical = await page.evaluate(() => {
+            const send = sendRTCMessage;
+            const pressed = [];
+            sendRTCMessage = ({body: {event}}) => {
+                if (event && event.type === 1 && event.value) pressed.push(event.code);
+            };
+            const pad = (id, mapping, down) => ({id, mapping, axes: [],
+                buttons: Array.from({length: 17}, (_, i) => ({pressed: down.includes(i)}))});
+            const poll = (...controllers) => {
+                pads.splice(0, pads.length, ...controllers);
+                manageGamepadInput();
+                return pressed.splice(0);
+            };
+            const standard = pad("test", "standard", [0, 1, 2, 3, 10, 11, 12, 13, 14, 15, 16]);
+            const raw = pad("Nintendo Wii Remote Pro Controller", "", [0, 1, 2, 3, 10, 13]);
+            try {
+                poll();
+                const defaults = poll(standard);
+                poll();
+                const wii = poll(raw);
+                poll();
+                screencastControllerMaps[0] = {0: "3", 2: "1"};
+                const custom = poll(standard);
+                poll();
+                delete screencastControllerMaps[0];
+                const one = poll(pad("first", "standard", [1]), pad("second", "standard", [0]));
+                const takeover = poll(null, pad("second", "standard", [0]));
+                poll();
+                return {defaults, wii, custom, one, takeover};
+            } finally {
+                sendRTCMessage = send;
+                delete screencastControllerMaps[0];
+            }
+        });
+        const extras = [0x13d, 0x13e, 0x220, 0x221, 0x222, 0x223, 0x13c];
+        assert.deepStrictEqual(physical.defaults, [0x131, 0x130, 0x134, 0x133, ...extras]);
+        assert.deepStrictEqual(physical.wii, [0x131, 0x130, 0x133, 0x134, 0x13c, 0x220]);
+        assert.deepStrictEqual(physical.custom, [0x131, 0x133, 0x134, 0x130, ...extras]);
+        assert.deepStrictEqual(physical.one, [0x130]);
+        assert.deepStrictEqual(physical.takeover, [0x131]);
+        await page.evaluate(() => {
+            pads.length = 0;
+            socket.connected = false;
+            notify("disconnect");
+            window.disconnectedStatus = document.querySelector(".modal #shadow-status").textContent;
+            sendRTCMessage({path: "/screencast/buttons", body: {buttons: [65], down: true}});
+            socket.connected = true;
+            notify("connect");
+            started({ok: true});
+        });
+        assert.strictEqual(await page.evaluate(() => disconnectedStatus), "Reconnecting to Example & Test…");
+        await ready();
+        const starts = (await events()).filter(([name]) => name === "shadow-start");
+        assert.deepStrictEqual(starts[2][1], Object.assign({resumeOnly: true}, stored));
+        await page.evaluate(() => {
+            window.activations = [];
+            window.originalActivate = activateMenuItem;
+            activateMenuItem = source => { activations.push(source); };
+        });
+        await page.keyboard.down("Enter");
+        await page.keyboard.press("Escape");
+        assert.strictEqual(await page.$(".modal"), null);
+        assert.strictEqual((await events()).filter(([name]) => name === "shadow-home").length, 1);
+        await page.waitForFunction(() => !disableMenuControls);
+        await page.keyboard.down("Enter"); // Auto-repeat from the game must not start the TV game.
+        await page.keyboard.up("Enter");
+        assert.deepStrictEqual(await page.evaluate(() => activations), []);
+        await page.keyboard.press("Enter");
+        assert.deepStrictEqual(await page.evaluate(() => activations), ["keyboard"]);
+        await page.evaluate(() => {
+            activateMenuItem = originalActivate;
+            isTouch = () => true;
+            row.dataset.isFolder = "true";
+            updateShadowLaunchButton(row);
+        });
+        await page.focus("#quick-shadow-launch");
+        await page.keyboard.press("Space");
+        await checkDialog(page, "Example & Test", ["Resume", "Quit Shadow"]);
+        await page.evaluate(() => {
+            click(".modal #shadow-resume");
+            started({ok: true});
+        });
+        await ready();
+        assert.deepStrictEqual((await events()).filter(([name]) => name === "shadow-start").pop()[1],
+            {...stored, resumeOnly: true});
+        // A finger can cross the private keyboard/mouse dead zones without
+        // moving far enough to pass the ordinary stick noise filter.
+        const analog = await page.evaluate(() => {
+            const before = events.length;
+            const holder = document.querySelector(".black-background .key-display.analog");
+            const button = holder.closest("button");
+            const style = getComputedStyle(holder);
+            const centerX = parseInt(button.style.left) + parseInt(style.left) + holder.clientWidth / 2;
+            const centerY = parseInt(button.style.top) + parseInt(style.top) + holder.clientHeight / 2;
+            const finger = {identifier: 8, clientX: centerX + 17, clientY: centerY};
+            const touch = {changedTouches: [finger], touches: [finger], preventDefault() {}};
+            button.ontouchstart(touch);
+            for (const dx of [15, 16, 7, 6, 7]) {
+                finger.clientX = centerX + dx;
+                const move = new Event("touchmove");
+                Object.defineProperty(move, "touches", {value: [finger]});
+                window.dispatchEvent(move);
+            }
+            button.ontouchend(touch);
+            return events.slice(before).filter(([name, data]) => name === "shadow-input" && data.body.event.code === 0)
+                .map(([, data]) => Math.round(data.body.event.value));
+        });
+        assert.deepStrictEqual(analog, [54, 48, 51, 22, 19, 22, 0]);
+        const touch = await page.evaluate(() => {
+            const before = events.length;
+            const buttons = Array.from(document.querySelectorAll(".black-background .key-button"));
+            for (const label of ["Ⓐ", "Ⓑ", "Ⓧ", "Ⓨ"]) {
+                const button = buttons.find(el => el.querySelector(".key-display").innerText === label);
+                const finger = {changedTouches: [{identifier: 3}], preventDefault() {}};
+                button.ontouchstart(finger);
+                button.ontouchend(finger);
+            }
+            const sent = events.slice(before).filter(([name]) => name === "shadow-input")
+                .map(([, {body: {event}}]) => [event.code, event.value]);
+            notify("shadow-home");
+            return sent;
+        });
+        assert.deepStrictEqual(touch, [0x130, 0x131, 0x133, 0x134].flatMap(code => [[code, 1], [code, 0]]));
+        assert.strictEqual(await page.$(".black-background"), null);
+        assert.strictEqual((await events()).filter(([name]) => name === "shadow-home").length, 1);
+        await page.evaluate(() => {
+            click("#quick-shadow-launch");
+            click(".modal #shadow-quit");
+        });
+        assert.strictEqual(await page.evaluate(() => sessionStorage.guystationShadow), undefined);
+        assert.deepStrictEqual((await events()).pop(), ["shadow-quit", {token: stored.token}]);
+        assert(await page.$eval("#quick-shadow-launch", button => button.disabled && button.title === "Shadow Launch"));
+        await page.evaluate(() => {
+            delete row.dataset.isFolder;
+            updateShadowLaunchButton(row);
+        });
+        await checkShadowMode(page, ready, events);
+        // Cancelling during startup drops a late success and consumes the click behind the modal.
+        const watched = async () => (await events()).filter(([name]) => name === "shadow-watch").length;
+        const before = await watched();
+        await page.evaluate(() => {
+            row.dataset.sourceSystem = "nds";
+            launch();
+            click("#quit-game");
+            started({ok: true});
+        });
+        assert.strictEqual(await watched(), before);
+        assert.strictEqual(await page.$(".modal"), null);
+        const cancelled = (await events()).slice(-2);
+        assert.strictEqual(await page.evaluate(() => sessionStorage.guystationShadow), undefined);
+        assert.strictEqual(cancelled[0][1].system, "nds");
+        assert.deepStrictEqual(cancelled[1], ["shadow-quit", {token: cancelled[0][1].token}]);
+        // An interrupted launch can only resume the existing session, never start a second one.
+        await page.evaluate(() => {
+            row.dataset.sourceSystem = "psp";
+            launch();
+            const oldReply = started;
+            socket.connected = false;
+            notify("disconnect");
+            socket.connected = true;
+            notify("connect");
+            oldReply({ok: true});
+            started({error: "This shadow game has ended.", missing: true});
+        });
+        assert.strictEqual(await watched(), before);
+        assert.strictEqual(await page.evaluate(() => shadowSession), null);
+        const retried = (await events()).slice(-2);
+        assert.strictEqual(retried[0][1].system, "psp");
+        assert.deepStrictEqual(retried[1][1], Object.assign({}, retried[0][1], {resumeOnly: true}));
+        // A timeout cancels the private launch. Its delayed reply must not attach any video.
+        await page.evaluate(() => {
+            const schedule = window.setTimeout;
+            let expire;
+            window.setTimeout = (fn, delay, ...args) => {
+                if (delay === 45000) expire = fn;
+                return schedule(fn, delay, ...args);
+            };
+            launch();
+            window.setTimeout = schedule;
+            expire();
+            started({ok: true});
+        });
+        assert.strictEqual(await watched(), before);
+        assert.strictEqual((await events()).pop()[0], "shadow-quit");
+        // A browser denying WebRTC should pause the shadow session and leave the TV alone.
+        await page.evaluate(() => {
+            window.RTCPeerConnection = class { constructor() { throw new Error("Permission denied"); } };
+            launch();
+            started({ok: true});
+        });
+        assert.strictEqual(await watched(), before);
+        assert.strictEqual(await page.$(".modal"), null);
+        assert.strictEqual((await events()).pop()[0], "shadow-home");
+        const all = await events();
+        assert(all.every(([name]) => name.startsWith("shadow-")), JSON.stringify(all.map(e => e[0])));
+        assert.deepStrictEqual(errors, []);
+    } finally {
+        await browser.close();
+    }
+}
+
+checkClient().then(() => console.log("Shadow Launch browser checks passed")).catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+});

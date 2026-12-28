@@ -441,4 +441,4 @@ async function openSteamSession(appId, username, launcher, platform) {
     return session;
 }
 
-module.exports = {launchSteamSession, launchSteamLibrary};
+module.exports = {launchSteamSession, launchSteamLibrary, readSteamAccount: readAccount};

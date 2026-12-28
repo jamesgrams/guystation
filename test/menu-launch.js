@@ -249,6 +249,7 @@ function checkLocalCdLaunches() {
     assert.deepStrictEqual([native, windowFill], [2, 1], "mobile starts in its regular player");
 
     // Require Quit protects the game running on the station when launching from Recent.
+    client.window.localStorage.guystationShadowMode = "true";
     const checks = [];
     client.startRequest = () => { client.makingRequest = true; };
     client.standardFailure = () => { client.makingRequest = false; };
@@ -303,6 +304,101 @@ function checkLocalBrowserAddresses() {
     ];
     for( const url of local ) assert.strictEqual(client.isLocalBrowserLink(url), true, url);
     for( const url of external ) assert.strictEqual(client.isLocalBrowserLink(url), false, url);
+}
+
+function checkShadowModeControls(device) {
+    let time = 0;
+    const client = makeClient(device, () => time);
+    const select = mockMenuSelection(client);
+    const actions = [];
+    client.systemsDict = {
+        nes: {games: {Folder: {game: "Folder", isFolder: true, games: {One: {game: "One"}}}, One: {game: "One"}}},
+        media: {games: {Movie: {game: "Movie"}}},
+        browser: {games: {Watch: {game: "Watch", siteUrl: "https://example.org/"},
+            Stream: {game: "Stream", siteUrl: "http://localhost/assets/stream.html"}}},
+        steam: {games: {"42": {game: "42"}}}
+    };
+    client.getAllScreenshots = () => [];
+    client.shadowSystems = new Set(["nes", "browser", "media"]);
+    client.window.localStorage.guystationShadowMode = "true";
+    client.window.localStorage.guystationRequireManualQuit = "true";
+    client.openShadowLaunch = (row, automatic) => actions.push(automatic ? "shadow" : "moon");
+    client.launchGame = () => { actions.push("TV"); return Promise.resolve(true); };
+    client.displayPreferredScreencast = () => assert.fail("shadow launch started a TV screencast");
+    client.displayRemoteMedia = client.openRemoteMediaBrowser = () => actions.push("local");
+    client.setTimeout = client.clearTimeout = () => {};
+    client.document.activeElement = {};
+    client.enableControls();
+    function open(row, expected, input = "pointer") {
+        time += 1000;
+        client.activateMenuItem(input, row, true, 1);
+        assert.deepStrictEqual(actions.splice(0), [expected]);
+    }
+    const nested = select("nes", "One", ["Folder"], "recent");
+    client.activateMenuItem("pointer", nested, false, 1);
+    assert.deepStrictEqual(actions, []);
+    const tap = client.activateMenuItem("pointer", nested, true, 2);
+    client.requestMenuScreencast(tap);
+    assert.deepStrictEqual(actions.splice(0), ["shadow"]);
+    time += 1000;
+    client.activateMenuItem("pointer", nested, true, 1);
+    time += 100;
+    client.activateMenuItem("pointer", nested, true, 2);
+    assert.deepStrictEqual(actions.splice(0), ["shadow"], "double tapping a selected game starts one shadow");
+    assert.strictEqual(client.document.getElementById("launch-game").title, "Launch on TV");
+    client.document.getElementById("launch-game").click();
+    client.document.getElementById("shadow-launch").click();
+    const quick = client.document.getElementById("quick-shadow-launch");
+    assert.strictEqual(quick.hidden, false);
+    assert.strictEqual(quick.disabled, false);
+    quick.click();
+    assert.deepStrictEqual(actions.splice(0), ["TV", "moon", "moon"]);
+    const previousScreencast = client.displayPreferredScreencast;
+    client.displayPreferredScreencast = () => actions.push("cast");
+    client.document.getElementById("screencast").click();
+    assert.deepStrictEqual(actions.splice(0), ["cast"], "More still opens a regular screencast");
+    client.displayPreferredScreencast = previousScreencast;
+    client.shadowSession = {system: "nes", game: "One", parents: ["Folder"]};
+    assert.strictEqual(client.selectsAnotherShadowGame(nested), false, "Recent points to the paused game");
+    open(select("nes", "One", ["Folder"]), "shadow", 0); // Controller
+    const other = select("nes", "One", []);
+    assert.strictEqual(client.selectsAnotherShadowGame(other), true, "same name in a different folder");
+    open(other, "shadow");
+    client.shadowSession = null;
+    open(select("browser", "Watch", []), "shadow");
+    open(select("media", "Movie", []), "shadow");
+    open(select("steam", "42", []), "TV");
+    client.shadowSystems.add("steam");
+    open(select("steam", "42", []), "shadow");
+    open(select("browser", "Stream", []), "TV");
+    client.window.localStorage.guystationRemoteMode = "true";
+    open(select("nes", "One", []), "shadow");
+    open(select("browser", "Watch", [], "recent"), "local");
+    open(select("browser", "Stream", []), "TV");
+    select("media", "Movie", []);
+    for( const [key, keyCode, expected] of [["Enter", 13, "local"], [" ", 32, "TV"]] ) {
+        const event = {key, keyCode, preventDefault() {}};
+        client.document.onkeydown(event);
+        client.document.onkeyup(event);
+        assert.deepStrictEqual(actions.splice(0), [expected]);
+    }
+    // Classic view must leave the native button press alone. Otherwise Space
+    // on the rocket can open Browser locally as well as on the TV.
+    client.window.localStorage.guystationMenuView = "classic";
+    client.document.activeElement = {tagName: "BUTTON"};
+    select("browser", "Watch", []);
+    for( const remoteMode of ["false", "true"] ) {
+        client.window.localStorage.guystationRemoteMode = remoteMode;
+        for( const keyCode of [13, 32] ) {
+            const event = {keyCode, preventDefault() { assert.fail("suppressed native button"); }};
+            client.document.onkeydown(event);
+            client.document.onkeyup(event);
+        }
+    }
+    assert.deepStrictEqual(actions, []);
+    client.isServer = true;
+    open(select("nes", "One", []), "TV");
+    open(select("browser", "Watch", []), "TV");
 }
 
 async function checkRemoteModeControls(device, remoteMode, isServer) {
@@ -584,7 +680,9 @@ async function checkManualQuitLaunches() {
         [protectedMenu, true, false, false, ["/launch/check", "viewer", "controllers", "/launch", "close viewer"]],
         [protectedMenu, true, false, true, ["/launch/check", "viewer", "controllers", "/launch"]],
         [protectedMenu, true, true, false, ["/launch/check", "viewer", "controllers", "/launch"]],
-        [ordinaryMenu, true, true, false, ["viewer", "controllers", "/launch"]]
+        [ordinaryMenu, true, true, false, ["viewer", "controllers", "/launch"]],
+        [ordinaryMenu, true, false, false, ["viewer", "controllers", "/launch", "close viewer"]],
+        [ordinaryMenu, true, false, true, ["viewer", "controllers", "/launch"]]
     ] ) {
         const events = [];
         const error = JSON.stringify({message: "Quit the current game first"});
@@ -612,6 +710,17 @@ async function checkManualQuitLaunches() {
         assert.deepStrictEqual(events, expected);
         assert.strictEqual(client.makingRequest, false);
     }
+    // With Require Quit off, a paused shadow game must still block the
+    // conflicting launch before a new viewer opens or EZ Config is applied.
+    const warnings = [];
+    ordinaryMenu.alertError = message => warnings.push(message);
+    ordinaryMenu.shadowLaunchLocks = {ngc: "Dolphin is busy", wii: "Dolphin is busy"};
+    ordinaryMenu.displayPreferredScreencast = () => assert.fail("Conflict opened a TV screencast");
+    ordinaryMenu.autoloadEzProfiles = () => assert.fail("Conflict changed the TV profiles");
+    assert.strictEqual(await ordinaryMenu.launchGame("wii", "Game", []), false);
+    ordinaryMenu.isServer = true;
+    assert.strictEqual(await ordinaryMenu.launchGame("ngc", null, []), false);
+    assert.deepStrictEqual(warnings, ["Dolphin is busy", "Dolphin is busy"]);
 }
 
 async function checkRepeatedOpen() {
@@ -713,9 +822,19 @@ async function checkInterruptedOpen(interruptBeforeConnect) {
     client.localStorage.guystationConnectController = "0";
     client.document.createElement = () => node;
     client.document.querySelector = selector => selector === ".modal" ? modal : null;
-    for( const fn of ["createFormTitle", "createInteractiveScreencast", "createMenu", "createInput", "createButton"] ) {
+    for( const fn of ["createFormTitle", "createInteractiveScreencast", "createMenu", "createButton"] ) {
         client[fn] = () => node;
     }
+    const inputs = {};
+    client.createInput = (checked, id) => {
+        const input = inputs[id] = {checked};
+        return Object.assign({}, node, {querySelector: () => input});
+    };
+    // Web Storage stringifies assigned booleans.
+    let savedShadow = String(interruptBeforeConnect);
+    Object.defineProperty(client.localStorage, "guystationShadowMode", {
+        get: () => savedShadow, set: value => { savedShadow = String(value); }
+    });
     client.autoloadEzProfiles = ready => { loadProfiles = ready; };
     const requests = [];
     client.makeRequest = (method, route, data, ok) => {
@@ -726,6 +845,12 @@ async function checkInterruptedOpen(interruptBeforeConnect) {
     };
     let connected;
     const opening = client.displayPreferredScreencast(() => { connected = true; }, () => { connected = false; });
+    const shadow = inputs["shadow-mode"];
+    assert.strictEqual(shadow.checked, interruptBeforeConnect);
+    shadow.checked = !shadow.checked;
+    shadow.onchange();
+    assert.strictEqual(client.shadowModeEnabled(), !interruptBeforeConnect);
+    assert.strictEqual(client.localStorage.guystationRemoteMode, undefined);
     if( interruptBeforeConnect ) {
         client.makingRequest = true;
         loadProfiles();
@@ -739,12 +864,61 @@ async function checkInterruptedOpen(interruptBeforeConnect) {
     assert.deepStrictEqual(requests, interruptBeforeConnect ? [] : ["/screencast/connect", "/screencast/stop"]);
 }
 
+async function checkBrowserLaunchCover() {
+    const source = fs.readFileSync(require.resolve("../src/index.js"), "utf8");
+    const page = new EventEmitter();
+    const state = vm.createContext({
+        path, setTimeout, clearTimeout, process: {env: {DISPLAY: ":test"}}, launchCover: null,
+        browser: {process: () => ({pid: 42}), newPage: async () => page},
+        dedicatedMenuWindow: false, addGamepadControls: async () => {},
+        proc: {spawn(file, args) {
+            assert.strictEqual(path.basename(file), "launch-transition");
+            assert.deepStrictEqual(Array.from(args), ["42", "browser"]);
+            const child = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stdin = Object.assign(new EventEmitter(), {end() { child.stopped = true; }});
+            setImmediate(() => child.stdout.emit("data", "ready"));
+            return child;
+        }}
+    });
+    for( const name of ["startLaunchCover", "stopLaunchCover", "launchBrowseTab"] ) {
+        vm.runInContext(source.match(new RegExp("^(?:async )?function " + name + "\\([^]*?^\\}", "m"))[0], state);
+    }
+
+    let paint, load;
+    page.waitForFunction = () => new Promise(resolve => { paint = () => resolve({dispose() {}}); });
+    page.goto = () => new Promise(resolve => { load = resolve; page.emit("domcontentloaded"); });
+    const cover = await state.startLaunchCover(true);
+    const launch = state.launchBrowseTab("http://example.test", null, cover);
+    await new Promise(setImmediate);
+    assert(!cover.stopped, "keep the menu visible until the first paint");
+    paint();
+    await new Promise(setImmediate);
+    assert(cover.stopped, "do not wait for every asset to finish loading");
+    load();
+    await launch;
+
+    const next = await state.startLaunchCover(true);
+    cover.emit("exit");
+    state.stopLaunchCover(cover);
+    assert.strictEqual(state.launchCover, next, "a late callback cannot remove a new transition");
+    page.goto = async () => { throw new Error("navigation failed"); };
+    await state.launchBrowseTab("http://example.test", null, next);
+    assert(next.stopped);
+    state.proc.spawn = require("child_process").spawn;
+    state.path = {resolve: () => "/no-such-guystation-build/launch-transition"};
+    assert.strictEqual(await state.startLaunchCover(), null, "missing native helper still allows launch");
+}
+
 (async () => {
+    await checkBrowserLaunchCover();
     checkRecentGames();
     checkSelectedPreviewRefresh();
     checkLocalCdLaunches();
     checkRemoteMediaHome();
     checkLocalBrowserAddresses();
+    checkShadowModeControls("desktop");
+    checkShadowModeControls("touch");
     await checkRemoteModeControls("desktop", true, false);
     await checkRemoteModeControls("touch", true, false);
     await checkRemoteModeControls("desktop", false, false);

@@ -19,10 +19,12 @@ async function run() {
     }
     const subscriptions = [], timers = new Set();
     let scans = 0, pendingWrite, writeStarted, failList = false;
-    const pages = [{}, {}];
+    const pages = [0, 1].map(id => ({target: () => id}));
+    const shadow = {target: () => 2};
     const context = vm.createContext({
         require, console, currentSystem: "ngc", MEDIA: "media", isBrowserOrClone: system => system === "browser",
-        browser: {pages: async () => pages}, pipPage: pages[1], pipVideo: null, dedicatedMenuWindow: true, fullscreenPip: false,
+        browser: {pages: async () => pages.concat(shadow)}, isShadowTarget: target => target === 2,
+        pipPage: pages[1], pipVideo: null, dedicatedMenuWindow: true, fullscreenPip: false,
         closePage: async () => {}, setPageMute: async (page, muted) => { page.muted = muted; },
         MUTE_MODES: {game: "game", browser: "browser", all: "all", none: "none"},
         ERROR_MESSAGES: {invalidMuteMode: "invalid mode", couldNotMuteProperly: "mute failed"},
@@ -100,6 +102,7 @@ async function run() {
     context.currentSystem = "browser";
     await context.updateMute();
     assert.deepStrictEqual(pages.map(page => page.muted), [true, false]);
+    assert.strictEqual(shadow.muted, undefined);
     assert.strictEqual(streams.get("5").muted, false);
     await context.setMuteMode("browser");
     assert.deepStrictEqual(pages.map(page => page.muted), [false, true]);

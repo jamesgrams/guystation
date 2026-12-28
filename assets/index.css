@@ -171,6 +171,13 @@ h1 {
     vertical-align: middle;
 }
 
+.game-title .shadow-playing-icon {
+    font-size: 70%;
+    margin-right: 10px;
+    vertical-align: middle;
+    pointer-events: none;
+}
+
 .game, .game-folder, .current-save, .game-title, .playtime {
     user-select: none;
     overflow: hidden;
@@ -287,7 +294,7 @@ h1 {
     min-width: 0;
 }
 
-#quick-screencast {
+#quick-shadow-launch {
     background: transparent;
     border: 0;
     color: inherit;
@@ -295,6 +302,11 @@ h1 {
     padding: 8px;
     margin-left: 4px;
     cursor: pointer;
+}
+
+#quick-shadow-launch:disabled {
+    cursor: default;
+    opacity: 0.5;
 }
 
 #sort {
@@ -519,6 +531,7 @@ h1 {
 }
 #tv-remotes-form .tv-media-playback button { padding: 4px 0; font-size: clamp(16px, 5vw, 20px); }
 #tv-remotes-form .tv-media-playback [data-command=playPause] { background: white; color: #191919; }
+#tv-remotes-form .tv-media-pad { justify-content: center; }
 #tv-remotes-form .tv-power { margin: 15px 0; }
 #tv-remotes-form [data-command=wake] { color: #a8efbd; }
 #tv-remotes-form [data-command=powerOff], #tv-remotes-form .tv-manage button:last-child { color: #ffaca5; }
@@ -596,6 +609,16 @@ h1 {
 
 #game-functions {
     margin-left: 0;
+}
+
+#functions #shadow-launch[hidden] {
+    display: none;
+}
+
+@media only screen and (min-width: 1147px) {
+    #game-functions.has-shadow button {
+        width: 44px;
+    }
 }
 
 .function-title {
@@ -932,7 +955,8 @@ body {
     object-fit: contain;
 }
 
-.modal.fit-screen #remote-screencast-form > :not(#screencast-size-change):not(.screencast-wrapper) {
+.modal.fit-screen #remote-screencast-form > :not(#screencast-size-change):not(.screencast-wrapper):not(#shadow-tools),
+.modal.fit-screen #shadow-tools > :not(#screencast-size-change) {
     display: none;
 }
 
@@ -954,6 +978,21 @@ body {
     text-align: center;
 }
 
+.modal .screencast-wrapper:has(.shadow-cursor) { position: relative; }
+/* A stationary mouse can already be over the video when the viewer opens. */
+.modal [data-shadow] video { cursor: none; }
+.shadow-cursor {
+    position: absolute;
+    z-index: 1;
+    pointer-events: none;
+    width: 10px;
+    height: 10px;
+    border: 2px solid white;
+    border-radius: 50%;
+    box-shadow: 0 0 3px 1px #000, inset 0 0 2px 1px #000;
+    transform: translate(-50%, -50%);
+}
+
 .screencast-wrapper:fullscreen {
     width: 100%;
     height: 100%;
@@ -966,6 +1005,25 @@ body {
 
 #remote-screencast-form button:not(.no-top) {
     margin-top: 20px;
+}
+
+#remote-screencast-form[data-shadow] { width: min(550px, 100vw - 40px); }
+#remote-screencast-form[data-shadow] video { width: 100%; }
+#shadow-status, .shadow-notice { text-align: center; overflow-wrap: anywhere; }
+#shadow-controls { clear: both; display: flex; justify-content: flex-end; gap: 10px; }
+#shadow-controls button { margin-left: 0; }
+/* Match Screencast's right-floated view buttons, including Fullscreen at the far right. */
+#shadow-tools { display: flex; flex-flow: row-reverse wrap; align-items: center; gap: 10px; }
+.modal:not(.fit-screen) #shadow-tools { margin-top: 20px; }
+.modal:not(.fit-screen) #remote-screencast-form #shadow-tools .screen-button {
+    margin: 0;
+    max-width: calc((100% - 30px) / 4);
+}
+#shadow-tools label[for="shadow-mute"] {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
 }
 
 .video-container {
@@ -1547,12 +1605,14 @@ body {
     --shelf-caption-height: calc(3.45 * var(--shelf-caption-size) + 2px);
     --playing-icon-size: clamp(18px, 2.1vh, 32px);
     --shelf-focus-width: clamp(4px, 0.3vw, 7px);
+    /* Clear the cover's 1px border, 2px outline offset and selection ring. */
+    --playing-icon-offset: calc(var(--shelf-focus-width) + 3px + clamp(7px, 0.8vh, 12px));
     --shelf-focus-duration: 240ms;
     --shelf-preferred-cover-height: clamp(152px, 46vh, 900px);
     /* Keep the focused heading, cover, playing icon and caption together under the header. */
     --shelf-available-cover-height: calc(100vh - var(--shelf-header-height)
         - 2 * var(--shelf-inset) - 1.25 * var(--shelf-heading-size) - var(--shelf-caption-height)
-        - var(--playing-icon-size) - 2 * var(--shelf-focus-width) - 32px);
+        - var(--playing-icon-size) - var(--playing-icon-offset) - var(--shelf-focus-width) - 28px);
     --shelf-focus-height: clamp(56px, var(--shelf-available-cover-height), var(--shelf-preferred-cover-height));
 }
 
@@ -1689,7 +1749,7 @@ body {
     height: auto;
     margin: 0 calc(-1 * var(--track-side-padding));
     /* Keep the selected cover's tilted outline inside the scrollable row. */
-    padding: calc(var(--playing-icon-size) + var(--shelf-focus-width) + 6px) var(--track-side-padding)
+    padding: calc(var(--playing-icon-size) + var(--playing-icon-offset) + 2px) var(--track-side-padding)
         calc(var(--shelf-focus-width) + 7px);
     opacity: 1;
     transform: none;
@@ -1771,19 +1831,24 @@ body {
     border-color: #c7baab;
 }
 
-.bookshelf .bookshelf-game.playing {
+.bookshelf .bookshelf-game.playing,
+.bookshelf .bookshelf-game.shadow-playing {
     overflow: visible;
 }
 
 .bookshelf-game .bookshelf-playing {
     position: absolute;
-    bottom: calc(100% + var(--shelf-focus-width) + 4px);
+    bottom: calc(100% + var(--playing-icon-offset));
     left: 50%;
     transform: translateX(-50%);
     font-size: var(--playing-icon-size);
     color: #fff5e5;
     pointer-events: none;
 }
+
+.bookshelf-game .shadow-playing-icon { color: #c1d9ff; }
+.bookshelf-game.playing.shadow-playing .fa-gamepad { left: calc(50% - .65em); }
+.bookshelf-game.playing.shadow-playing .shadow-playing-icon { left: calc(50% + .75em); }
 
 /* Collapsing children leave keyboard navigation immediately and finish their exit in the row. */
 .bookshelf .bookshelf-game.bookshelf-folding.hidden {
@@ -2131,6 +2196,9 @@ body {
 readers do not read off random characters that represent icons */
 .fa-rocket:before {
     content: "\f135"; }
+
+.fa-moon:before {
+    content: "\f186"; }
 
 .fa-stop:before {
     content: "\f04d"; }

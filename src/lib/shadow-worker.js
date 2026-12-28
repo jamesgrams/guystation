@@ -1,0 +1,250 @@
+"use strict";
+
+// Only run as the session manager's sandboxed IPC child. All X11 clients,
+// including the input bridge, use the private desktop's environment.
+const fs = require("fs-extra");
+const path = require("path");
+const {pathToFileURL} = require("url");
+const {spawn, execFile} = require("child_process");
+const {promisify} = require("util");
+const {createShadowDesktop} = require("./shadow-desktop");
+const {prepareShadowControls, createShadowControls, shadowKeys} = require("./shadow-controls");
+const {translateEzKey} = require("./ez-bindings");
+const run = promisify(execFile);
+const wait = promisify(setTimeout);
+
+let desktop, controls, emulator, gameWindow, gamePage, paused, watching, closing;
+const send = (type, data) => {
+    if (process.connected) process.send({type, data}, () => {});
+};
+const wmctrl = args => run("wmctrl", args, {env: desktop.env, timeout: 2000});
+const running = () => emulator && emulator.pid && emulator.exitCode === null && emulator.signalCode === null;
+
+async function close(error) {
+    if (closing) return;
+    closing = true;
+    send("ended", error && error.message);
+    if (controls) controls.close();
+    if (running()) {
+        const stopped = new Promise(resolve => emulator.once("exit", resolve));
+        if (paused) emulator.kill("SIGCONT");
+        // A window close lets emulators flush their battery-backed saves.
+        if (gameWindow) {
+            await wmctrl(["-ic", gameWindow]).catch(() => {});
+            await Promise.race([stopped, wait(2500)]);
+        }
+        if (running()) {
+            emulator.kill("SIGTERM");
+            await Promise.race([stopped, wait(1000)]);
+        }
+    }
+    if (desktop) await desktop.close().catch(() => {});
+    process.exit(0);
+}
+
+async function prepareDolphin({system, extension = "Classic", metadata, rom}, env) {
+    const wii = system === "wii";
+    const config = path.join(env.XDG_CONFIG_HOME, "dolphin-emu");
+    const device = "Device = XInput2/0/Virtual core pointer";
+    const pad = [wii ? "[Wiimote1]" : "[GCPad1]", device];
+    if (wii) {
+        pad.push("Source = 1", "Extension = " + extension);
+        const tool = path.join(path.dirname(metadata.command), "dolphin-emu-nogui");
+        const {stdout} = await run(tool, ["--save-path=" + rom], {env, timeout: 10000});
+        const nand = stdout.trim();
+        if (!/^\/title\/[0-9a-f]{8}\/[0-9a-f]{8}\/data\/?$/i.test(nand)) {
+            throw new Error("Dolphin could not locate this Wii game's save.");
+        }
+        const target = path.join(env.XDG_DATA_HOME, "dolphin-emu/Wii", nand);
+        await fs.ensureDir(path.dirname(target));
+        await fs.symlink(path.join(env.HOME, "nand-data"), target, "dir");
+    }
+    for (const [control, binding] of Object.entries(metadata.config.controls)) {
+        if (control === "Screenshot" || !shadowKeys[control]) continue;
+        const keys = wii && extension !== "Classic" ? binding.nunchukKeys : binding.keys;
+        if (!keys || (extension === "None" && keys[1].startsWith("Nunchuk/"))) continue;
+        pad.push(keys[1] + " = " + translateEzKey(system, shadowKeys[control], false));
+    }
+    await fs.outputFile(path.join(config, wii ? "WiimoteNew.ini" : "GCPadNew.ini"), pad.join("\n") + "\n");
+    await fs.outputFile(path.join(config, "Hotkeys.ini"), "[Hotkeys]\n" + device + "\nGeneral/Take Screenshot = equal\n");
+    await fs.outputFile(path.join(config, "Dolphin.ini"), "[Interface]\nConfirmStop = False\n[Analytics]\nPermissionAsked = True\nEnabled = False\n");
+}
+
+async function launchSteam({engine, directory, runtime}, env) {
+    const scumm = engine === "scummvm";
+    if (!scumm && engine !== "undertale") throw new Error("Unsupported Steam game.");
+    const executable = path.join(directory, scumm ? "scummvm" : "runner");
+    const save = path.join(env.HOME, "steam-save");
+    const args = [];
+    if (scumm) {
+        // SDL 1.2 otherwise interprets absolute viewer coordinates as
+        // relative mouse deltas after the game repositions its own pointer.
+        env.SDL_MOUSE_RELATIVE = "0";
+        // Use the game's own target (which can differ from its gameid), but
+        // keep video settings private and only expose its regular Saves folder.
+        const configs = (await fs.readdir(directory)).filter(name => /^scummvm-.*\.ini$/i.test(name));
+        const name = configs.find(file => /-opengl\.ini$/i.test(file)) || configs[0];
+        if (!name) throw new Error("Steam's ScummVM configuration is missing.");
+        const original = await fs.readFile(path.join(directory, name), "utf8");
+        const section = original.match(/^\[([\w-]+)\]\s*$/gm);
+        const target = section && section.find(line => !/^\[scummvm\]/i.test(line));
+        if (!target || !/^gameid=[\w-]+\s*$/im.test(original)) throw new Error("Unknown ScummVM game.");
+        const config = path.join(env.HOME, "scummvm.ini");
+        // The private display has a Pulse sink and no hardware MIDI port.
+        await fs.writeFile(config, original.replace(/^last_fullscreen_mode_(width|height)=.*$/gm, "")
+            .replace(/^savepath=.*$/gmi, () => "savepath=" + save)
+            .replace(/^music_driver=alsa\s*$/gmi, "music_driver=auto"));
+        args.push("-c", config, "--fullscreen", "--path=" + path.dirname(directory),
+            "--savepath=" + save, target.trim().slice(1, -1));
+    } else {
+        await fs.ensureDir(env.XDG_CONFIG_HOME);
+        await fs.symlink(save, path.join(env.XDG_CONFIG_HOME, "UNDERTALE"), "dir");
+    }
+    // Prefer the host graphics and audio stack. Older Linux binaries may
+    // also need libraries shipped with the game or Steam's Linux runtime.
+    const libraries = [path.join(directory, scumm ? "libs" : "lib")];
+    for (const arch of ["i386-linux-gnu", "x86_64-linux-gnu"]) {
+        libraries.unshift("/lib/" + arch, "/usr/lib/" + arch);
+        libraries.push(path.join(runtime, "lib", arch), path.join(runtime, "usr/lib", arch));
+    }
+    env.LD_LIBRARY_PATH = libraries.join(":");
+    if (!closing) emulator = spawn(executable, args, {env, cwd: directory, stdio: ["ignore", "ignore", "inherit"]});
+}
+
+async function launchEmulator(spec) {
+    const {metadata, system, args} = spec;
+    const env = {...desktop.env};
+    await prepareShadowControls({...spec, home: env.HOME, env});
+    if (system === "ps2") args.push("--nogui");
+    if (system === "ps1") {
+        const directory = await fs.mkdtemp(path.join(env.HOME, "ps1-"));
+        const {stdout} = await run("python3", [path.resolve(__dirname, "../../scripts/ps1-media.py"),
+            spec.rom, directory], {env});
+        const discs = JSON.parse(stdout);
+        args.splice(0, args.length, ...(/\.exe$/i.test(discs[0]) ? [discs[0]] : ["-cdfile", discs[0]]));
+        env.GUYSTATION_PS1_SAVE = spec.save;
+        if (discs.length > 1) env.GUYSTATION_PS1_DISCS = discs.join("\n");
+    }
+    if (system === "ngc" || system === "wii") {
+        await prepareDolphin(spec, env);
+        args.unshift("-b");
+    }
+    if (system === "nes" && path.basename(metadata.command) === "fceux") {
+        env.LD_LIBRARY_PATH = path.resolve(__dirname, "../../node_modules/.guystation");
+        env.LD_PRELOAD = "libguystation-fceux.so";
+    }
+    if (closing) return;
+    emulator = spawn(metadata.command, args, {env, stdio: "ignore"});
+}
+
+async function waitForGame(spec) {
+    const steam = spec.system === "steam";
+    emulator.once("error", close);
+    emulator.once("exit", (code, signal) => {
+        if (closing) return;
+        if (steam && !gameWindow) return close(new Error("This Steam game could not start on the private display. Try the regular launcher."));
+        close(code || signal ? new Error("The shadow game exited unexpectedly (" + (signal || "code " + code) + ").") : null);
+    });
+    for (let i = 0; i < 100 && !closing; i++) {
+        await wait(150);
+        const {stdout} = await wmctrl(["-lpGx"]);
+        const windows = stdout.trim().split("\n").map(line => line.split(/\s+/)).filter(fields =>
+            (Number(fields[2]) === emulator.pid || (steam && fields[2] === "0" &&
+                /^(UNDERTALE|ScummVM\b)/i.test(fields.slice(9).join(" ")))) &&
+            Number(fields[5]) > 100 && Number(fields[6]) > 80);
+        if (!windows.length) continue;
+        gameWindow = windows[0][0];
+        await wmctrl(["-ia", gameWindow]);
+        if (spec.engine === "undertale") {
+            for (let i = 0; i < 3 && !closing; i++) {
+                await wait(750);
+                const options = {env: desktop.env, timeout: 2000};
+                const state = await run("xprop", ["-id", gameWindow, "_NET_WM_STATE"], options);
+                if (state.stdout.includes("_NET_WM_STATE_FULLSCREEN")) break;
+                await run("xdotool", ["key", "--window", gameWindow, "--delay", "100", "F4"], options);
+            }
+        } else await wmctrl(["-ir", gameWindow, "-b", "add,fullscreen"]);
+        return;
+    }
+    if (!closing) throw new Error("The emulator did not open a game window.");
+}
+
+async function launchMedia(spec) {
+    const page = gamePage = await desktop.browser.newPage();
+    await page.bringToFront();
+    page.once("close", () => close());
+    await page.goto(pathToFileURL(spec.rom).href, {waitUntil: "domcontentloaded"});
+    await page.evaluate(async () => {
+        const media = document.querySelector("video,audio");
+        if (!media) throw new Error("Chrome cannot play this file.");
+        media.style.cssText = "width:100vw;height:100vh;object-fit:contain;background:black";
+        media.controls = true;
+        media.focus();
+        await media.play();
+    });
+}
+
+async function launch(spec) {
+    desktop = await createShadowDesktop({onSignal: data => send("signal", data), onExit: close});
+    if (closing) return;
+    controls = createShadowControls({
+        system: spec.engine || spec.system, env: desktop.env, onHome: () => send("home"), onError: close
+    });
+    if (spec.system === "media") await launchMedia(spec);
+    else {
+        if (spec.system === "steam") await launchSteam(spec, {...desktop.env});
+        else await launchEmulator(spec);
+        if (!closing) await waitForGame(spec);
+    }
+    // A client can disconnect or decline WebRTC before the first offer.
+    // Keep a newly opened game paused until its owner actually watches.
+    if (!closing) {
+        await setPaused(true);
+        send("ready");
+    }
+}
+
+async function setPaused(value) {
+    if (!!paused === value) return;
+    paused = value;
+    if (running()) emulator.kill(value ? "SIGSTOP" : "SIGCONT");
+    if (gamePage) await gamePage.evaluate(pause => {
+        const media = document.querySelector("video,audio");
+        if (!media) return;
+        if (pause && !media.paused) {
+            media.dataset.shadowResume = "1";
+            media.pause();
+        } else if (!pause && media.dataset.shadowResume) {
+            delete media.dataset.shadowResume;
+            media.play().catch(() => {});
+        }
+    }, value);
+}
+
+async function handle({type, data}) {
+    if (closing) return;
+    if (type === "launch") await launch(data);
+    else if (type === "watch") {
+        watching = true;
+        if (!data || !data.waitForVideo) await setPaused(false);
+        await desktop.watch();
+    } else if (watching && type === "play") {
+        await setPaused(false);
+    } else if (type === "home") {
+        watching = false;
+        controls.release();
+        await setPaused(true);
+        await desktop.unwatch();
+    } else if (watching && type === "signal") await desktop.signal(data);
+    else if (watching && type === "input") controls.input(data);
+}
+
+// Preserve the ordering of pause, resume and ICE negotiation. Quit can
+// interrupt a slow boot, even while there is no game window.
+let queue = Promise.resolve();
+process.on("message", message => {
+    if (message.type === "quit") close();
+    else queue = queue.then(() => handle(message)).catch(close);
+});
+process.once("disconnect", () => close());
+process.once("SIGTERM", () => close());

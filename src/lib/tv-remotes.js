@@ -10,9 +10,57 @@ const path = require("path");
 const {randomBytes} = require("crypto");
 const {rokuCommand, braviaCommand} = require("./http-remotes");
 const {webosCommand} = require("./webos-remote");
+const {findVideo} = require("./pip-video");
 
 const commands = new Map([["roku", rokuCommand], ["webos", webosCommand], ["bravia", braviaCommand]]);
-const mediaCommands = new Set(["status", "playPause", "previous", "next", "rewind", "forward", "volumeDown", "mute", "volumeUp"]);
+const browserKeys = new Map([["up", "ArrowUp"], ["left", "ArrowLeft"], ["select", "Enter"],
+    ["right", "ArrowRight"], ["down", "ArrowDown"], ["playPause", "Space"]]);
+const mediaCommands = new Set([...browserKeys.keys(), "status", "previous", "next", "rewind", "forward", "volumeDown", "mute", "volumeUp"]);
+
+// A streaming site can use keyboard navigation even before it creates a video.
+// Keep keys scoped to the active tab. Never use system-wide media key events.
+async function controlBrowserMedia(page, title, action, stillActive) {
+    const state = {active: true, title: title || "Browser"};
+    const player = await findVideo(page, Date.now() + 300);
+    try {
+        if( !await stillActive() ) return {active: false};
+        const key = browserKeys.get(action);
+        if( key ) {
+            // Native controls need focus. Leave a site's own focused controls
+            // alone so Enter and the arrows can navigate its menus.
+            if( player && await page.evaluate(() => document.activeElement === document.body) ) await player.el.evaluate(video => {
+                if( document.activeElement !== document.body ) return;
+                if( video.controls ) video.focus({preventScroll: true});
+                else if( window !== window.top ) window.focus(); // Embedded player with its own keyboard shortcuts.
+            });
+            if( !await stillActive() ) return {active: false};
+            await page.keyboard.press(key);
+        }
+        if( !player ) return state;
+        // These buttons promise exact steps, independent of site shortcuts.
+        const info = await player.el.evaluate((video, command) => {
+            if( !video.isConnected ) return null;
+            if( command === "mute" ) {
+                if( video.volume === 0 ) { video.volume = 1; video.muted = false; }
+                else video.muted = !video.muted;
+            } else if( command === "volumeUp" || command === "volumeDown" ) {
+                const volume = Math.round(video.volume * 100) + (command === "volumeUp" ? 5 : -5);
+                video.volume = Math.max(0, Math.min(100, volume)) / 100;
+                video.muted = false;
+            } else if( (command === "rewind" || command === "forward") && Number.isFinite(video.duration) ) {
+                video.currentTime = Math.max(0, Math.min(video.duration, video.currentTime + (command === "forward" ? 10 : -10)));
+            }
+            return {paused: video.paused, currentTime: video.currentTime, duration: video.duration,
+                volume: video.volume, muted: video.muted};
+        }, action).catch(err => {
+            // OK can replace the player or navigate to a new page.
+            if( !key ) throw err;
+        });
+        return Object.assign(state, info);
+    } finally {
+        if( player ) await player.el.dispose().catch(() => {});
+    }
+}
 
 function localTV(ip) {
     if( typeof ip !== "string" || !net.isIPv4(ip) || ip.split(".").map(Number).join(".") !== ip ) return false;
@@ -249,4 +297,4 @@ function createTvRemoteRouter(file, onChange = () => {}, send = sendCommand, sen
     return router;
 }
 
-module.exports = {createTvRemoteRouter};
+module.exports = {createTvRemoteRouter, controlBrowserMedia};

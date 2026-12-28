@@ -263,4 +263,4 @@ function createPipVideo(page) {
     };
 }
 
-module.exports = {createPipVideo};
+module.exports = {createPipVideo, findVideo};

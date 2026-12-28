@@ -2,7 +2,9 @@ const assert = require("assert");
 const fs = require("fs-extra");
 const os = require("os");
 const path = require("path");
+const vm = require("vm");
 const {createSteamLibrary} = require("../src/lib/steam-library");
+const {readSteamAccount} = require("../src/lib/steam-session");
 
 function u32(n) { const data = Buffer.alloc(4); data.writeUInt32LE(n); return data; }
 function string(value) { return Buffer.from(value + "\0"); }
@@ -33,9 +35,104 @@ async function manifest(library, id, title, flags = 4, dir = "App" + id) {
     if (flags & 4) await fs.ensureDir(path.join(library, "steamapps/common", dir));
 }
 
+async function checkShadowGames(dir) {
+    const home = path.join(dir, "shadow-home");
+    const native = path.join(home, ".local/share/Steam");
+    const snapHome = path.join(home, "snap/steam/common");
+    const snap = path.join(snapHome, ".local/share/Steam");
+    const drive = path.join(dir, "Extra Library");
+    const library = createSteamLibrary(home);
+    const resolve = id => library.shadowGame(String(id));
+    const common = root => path.join(root, "steamapps/common");
+    const executable = file => fs.outputFile(file, "", {mode: 0o755});
+    await assert.rejects(resolve(391540), /no longer installed/i);
+
+    // A game's files and its Steam Linux Runtime can live on different drives.
+    await fs.outputFile(path.join(native, "steamapps/libraryfolders.vdf"),
+        '"libraryfolders" { "1" { "path" ' + JSON.stringify(drive) + ' } }');
+    await manifest(native, 1070560, "Steam Linux Runtime", 4, "SteamLinuxRuntime");
+    await manifest(drive, 10, "Adventure", 4, "Adventure One");
+    await manifest(drive, 11, "Unrecognized game");
+    await manifest(drive, 12, "Tool");
+    await manifest(drive, 391540, "Undertale");
+    await manifest(snap, 391540, "Undertale");
+    await fs.outputFile(path.join(native, "appcache/appinfo.vdf"),
+        legacy(41, [[10, "game"], [11, "game"], [12, "tool"], [391540, "game"], [1070560, "tool"]]));
+    await fs.outputFile(path.join(snap, "appcache/appinfo.vdf"), legacy(40, [[391540, "game"]]));
+    await fs.ensureSymlink(snap, path.join(home, ".steam/root"));
+    const adventure = path.join(common(drive), "Adventure One");
+    const scumm = path.join(adventure, "ScummVM_Linux");
+    const binary = path.join(scumm, "scummvm");
+    const runtime = path.join(common(native), "SteamLinuxRuntime/steam-runtime");
+    await fs.ensureDir(runtime);
+    await executable(binary);
+    await fs.outputFile(path.join(scumm, "scummvm-example.ini"), "[scummvm]\n[example]\ngameid=example\n");
+    const game = await resolve(10);
+    assert.strictEqual(game.engine, "scummvm");
+    assert.strictEqual(game.directory, scumm);
+    assert.strictEqual(game.runtime, runtime);
+    assert.strictEqual(game.save, path.join(adventure, "Saves"));
+    assert.strictEqual(await fs.pathExists(game.save), false, "resolving a game should not create saves");
+
+    // A generic runner, stale binary, tool, or user-supplied path is never a launch command.
+    await executable(path.join(common(drive), "App11/runner"));
+    await executable(path.join(common(drive), "App12/ScummVM_Linux/scummvm"));
+    await assert.rejects(resolve(11), /regular launcher/i);
+    await assert.rejects(resolve(12), /no longer installed/i);
+    await assert.rejects(resolve("../10"), /no longer installed/i);
+    await fs.chmod(binary, 0o644);
+    await assert.rejects(resolve(10), /regular launcher/i);
+    await fs.remove(binary);
+    await fs.symlink(path.join(common(drive), "App11/runner"), binary);
+    await assert.rejects(resolve(10), /regular launcher/i);
+
+    // Refresh the manifest on each attempt, even when the catalog is cached.
+    const runner = path.join(common(drive), "App391540/runner");
+    await assert.rejects(resolve(391540), /regular launcher/i);
+    await executable(runner);
+    await executable(path.join(common(snap), "App391540/runner"));
+    const nativeGame = await resolve(391540);
+    assert.strictEqual(nativeGame.engine, "undertale");
+    assert.strictEqual(nativeGame.directory, path.dirname(runner));
+    assert.strictEqual(nativeGame.save, path.join(home, ".config/UNDERTALE"));
+    await manifest(drive, 391540, "Undertale", 4 | 64);
+    await assert.rejects(resolve(391540), /closed in Steam/i);
+    await fs.remove(path.join(drive, "steamapps/appmanifest_391540.acf"));
+    const snapGame = await resolve(391540);
+    assert.strictEqual(snapGame.directory, path.join(common(snap), "App391540"));
+    assert.strictEqual(snapGame.save, path.join(snapHome, ".config/UNDERTALE"));
+    assert.strictEqual(await fs.pathExists(snapGame.save), false);
+    await manifest(snap, 391540, "Undertale", 1026);
+    await assert.rejects(resolve(391540), /no longer installed/i);
+}
+
+async function checkShadowAccount() {
+    // Exercise account resolution without querying this machine's account database.
+    let uid = 0;
+    const read = vm.runInNewContext("(" + readSteamAccount + ")", {
+        process: {getuid: () => uid}, commandOptions: {},
+        exec: async (command, args) => {
+            assert.strictEqual(command, "getent");
+            assert.deepStrictEqual(Array.from(args).slice(0, 2), ["--", "passwd"]);
+            const name = args[2];
+            return {stdout: name === "root" ? "root:x:0:0::/root:/bin/sh" : "player:x:1200:1201::/home/player:/bin/sh"};
+        }
+    });
+    const player = {name: "player", uid: 1200, gid: 1201, home: "/home/player"};
+    assert.deepStrictEqual({...await read("player")}, player);
+    await assert.rejects(read("root"), /desktop account/i);
+    await assert.rejects(read("different"), /desktop account/i);
+    uid = player.uid;
+    assert.deepStrictEqual({...await read("player")}, player);
+    uid++;
+    await assert.rejects(read("player"), /desktop account/i);
+}
+
 async function run() {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gs-steam-library-"));
     try {
+        await checkShadowAccount();
+        await checkShadowGames(dir);
         const home = path.join(dir, "home");
         const root = path.join(home, ".local/share/Steam");
         const snap = path.join(home, "snap/steam/common/.local/share/Steam");

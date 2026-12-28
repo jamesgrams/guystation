@@ -159,3 +159,33 @@ client.screencastControllerMaps[0] = {0: "0"};
 client.setSwitch2ScreencastActive(true);
 client.manageGamepadInput();
 assert.deepStrictEqual(events.splice(0), [[0, 0x130, 0], [0, 0x220, 0], [0, 0x130, 1], [0, 0x220, 1]]);
+
+// Shadow must release the old layout before the browser reuses its index.
+pads.length = 0;
+client.manageGamepadInput();
+events.length = 0;
+client.setSwitch2ScreencastActive(false);
+delete client.screencastControllerMaps[0];
+client.shadowViewer = {ready: true};
+standard.index = 0;
+standard.buttons[2].pressed = true;
+standard.axes = [56 / 128, -56 / 128, 22 / 128, -22 / 128];
+pads[0] = standard;
+client.manageGamepadInput();
+assert.deepStrictEqual(events.splice(0), [[0, 0x134, 1], [0, 0x220, 1], [0, 0, 56], [0, 1, -56], [0, 3, 22], [0, 4, -22]]);
+// Small changes across the digital and mouse thresholds cannot wait for the next refresh.
+standard.axes = [48 / 128, -48 / 128, 20 / 128, -20 / 128];
+client.manageGamepadInput();
+assert.deepStrictEqual(events.splice(0), [[0, 0, 48], [0, 1, -48], [0, 3, 20], [0, 4, -20]]);
+standard.axes = [51 / 128, -51 / 128, 21 / 128, -21 / 128];
+client.manageGamepadInput();
+assert.deepStrictEqual(events.splice(0), [[0, 0, 51], [0, 1, -51], [0, 3, 21], [0, 4, -21]]);
+listeners.gamepaddisconnected({gamepad: standard});
+assert.deepStrictEqual(events.splice(0), [[0, 0x134, 0], [0, 0x220, 0], [0, 0, 0], [0, 1, 0], [0, 3, 0], [0, 4, 0]]);
+wiiU.index = 0;
+pads[0] = wiiU;
+listeners.gamepadconnected({gamepad: wiiU});
+client.manageGamepadInput();
+assert.deepStrictEqual(events.splice(0), [[0, 0x131, 1], [0, 0x220, 1]]);
+listeners.blur();
+assert.deepStrictEqual(events.splice(0), [[0, 0x131, 0], [0, 0x220, 0]]);

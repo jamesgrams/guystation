@@ -14,13 +14,14 @@ async function run() {
     const second = location("psp", "Second", []);
     let now = 100, tick;
     const server = vm.createContext({
+        shadowLaunch: {conflict: () => false},
         currentSystem: "nes", currentGame: "First", currentParentsString: "Folder", currentEmulator: {},
         currentGameStart: now, currentPlaytimeInterval: null, recordCurrentPlaytime: null,
         SEPARATOR: "/", UPDATE_PLAYTIME_INTERVAL: 60000, Date: { now: () => now },
         setInterval(callback) { tick = callback; return 1; }, clearInterval() {},
         generateGameMetaDataLocation: location, updateMetadataFile, console
     });
-    for( const name of ["startUpdatePlaytime", "stopUpdatePlaytime", "updateGameMetaData", "getTotalPlaytime",
+    for( const name of ["startUpdatePlaytime", "stopUpdatePlaytime", "recordPlaytime", "updateGameMetaData", "getTotalPlaytime",
         "recordItemLaunch", "getGameDictEntry", "isInvalidGame", "isBeingPlayed", "manualQuitConflict"] ) {
         vm.runInContext(source.match(new RegExp("^ *(?:async )?function " + name + "\\([^]*?^\\}", "m"))[0], server);
     }

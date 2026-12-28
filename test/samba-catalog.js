@@ -149,8 +149,26 @@ function checkMenuAfterStorageEdit() {
     for( const name of ["makeRequest", "changeSave", "standardSuccess", "getRecentGames"] ) {
         vm.runInContext(code.match(new RegExp("^function " + name + "\\([^]*?^\\}", "m"))[0], menu);
     }
+    function checkEdit() {
+        const request = calls.shift();
+        assert.strictEqual(request.url, "http://player:8080/game/check-edit");
+        assert.strictEqual(request.method, "POST");
+        assert.strictEqual(request.body.system, "snes");
+        assert.strictEqual(request.body.game, "Example");
+        assert(!("file" in request.body));
+        return request;
+    }
+    let rejected;
+    menu.makeRequest("PUT", "/game", {system: "snes", game: "Example", oldGame: "Playing", file: "upload"},
+        () => assert.fail("Blocked edit reached storage"), error => { rejected = JSON.parse(error); }, true, true);
+    const blocked = checkEdit();
+    assert.strictEqual(blocked.body.oldGame, "Playing");
+    blocked.finish(422, {status: "failure", message: "Quit the shadow game first"});
+    assert.strictEqual(rejected.status, "failure");
+    assert.deepStrictEqual(calls, []);
     function editSave() {
         menu.changeSave("snes", "Example", "New save", []);
+        checkEdit().finish(200, {status: "success"});
         const edit = calls.shift();
         assert.strictEqual(edit.url, "http://storage:8080/save");
         assert.strictEqual(edit.body.omitSystems, true);

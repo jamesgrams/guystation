@@ -28,7 +28,7 @@ function loadServer(context) {
         "writeResponse", "writeActionResponse", "writeLockedResponse", "manualQuitConflict", "isBeingPlayed",
         "isBrowserOrClone", "getGameDictEntry", "launchGame", "openGame", "launchSteam", "quitGame", "blankCurrentGame",
         "gameHasInput", "syncMenuInput",
-        "startUpdatePlaytime", "stopUpdatePlaytime", "goHome", "pauseGame", "rejectSteamEdit",
+        "startUpdatePlaytime", "stopUpdatePlaytime", "recordPlaytime", "goHome", "pauseGame", "rejectProtectedEdit",
         "setMultipleControls", "setControls"
     ]) {
         const match = source.match(new RegExp("^ *(?:async )?function " + name + "\\([^]*?^\\}", "m"));
@@ -38,7 +38,7 @@ function loadServer(context) {
     const routes = /^app\.(get|post|put|patch|delete|use)\("(\/[^"]+)"/gm;
     let match;
     while ((match = routes.exec(source))) {
-        if (!["/data", "/launch/check", "/launch", "/quit", "/home", "/game", "/save", "/controls", "/controls-multiple", "/recent"].includes(match[2])) continue;
+        if (!["/data", "/launch/check", "/launch", "/quit", "/home", "/game", "/game/check-edit", "/save", "/controls", "/controls-multiple", "/recent"].includes(match[2])) continue;
         const end = match[1] === "use" ? source.indexOf(";", match.index) + 1 : source.indexOf("\n});", match.index) + 4;
         vm.runInContext(source.slice(match.index, end), context);
     }
@@ -48,7 +48,7 @@ async function run() {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "guystation-steam-api-"));
     const games = ["10", "20"].map(appId => ({appId, name: "Title " + appId, launcher: "native", steamRoot: dir}));
     const windows = new Set(), dispatched = [], focused = [], inputStates = [];
-    let allowClose = true, rejectDispatch = false, menuFocus = 0, staleWindow;
+    let allowClose = true, rejectDispatch = false, menuFocus = 0, staleWindow, covers = 0, covered = false;
     const platform = {
         readAccount: async name => ({name, uid: 1000}),
         async inspectGame(id) {
@@ -83,6 +83,7 @@ async function run() {
     const history = path.join(dir, "steam-history.json");
     const noop = () => {};
     const state = vm.createContext({
+        shadowLaunch: {conflict: () => false, protects: () => false},
         app, fs, fsExtra: fs, upload: multer({dest: uploads}), steamHistoryPath: history, SYSTEMS_DIR_FULL: systems,
         steamLibrary: {scan: async () => games, getClient: async () => ({launcher: "native", steamRoot: dir})},
         launchSteamSession: options => launchSteamSession(options, platform),
@@ -99,6 +100,7 @@ async function run() {
         ERROR_MESSAGES: {gameBeingPlayed: "Quit first", genericError: "Unexpected failure", noGame: "Unknown game"},
         menuPage: {isClosed: () => false, bringToFront: async () => menuFocus++,
             evaluate: async (fn, active) => inputStates.push(active)}, menuPageIsActive: () => true,
+        startLaunchCover() { covered = true; covers++; }, stopLaunchCover() { covered = false; },
         stopFullscreenChecks: noop, saveCurrentResolution: noop, ensurePipNotFullscreen: noop, updateTwitchStream: noop, updateMute: noop,
         syncPipWindow: noop, disableQuitMotionDetectGameOnIdle: noop, ensureProperResolution: noop,
         blankOnboardInstance: noop, pauseRemoteMedia: noop,
@@ -122,9 +124,19 @@ async function run() {
             }
             return result.data;
         }
+        const catalog = (await request("get", "/data")).systems;
+        // The Samba client station checks both the source of a move and the
+        // selected save before the storage host receives an edit or upload.
+        state.shadowLaunch.protects = (system, game, parents) => system === "snes" && game === "Private" &&
+            Array.isArray(parents) && parents.join("/") === "Folder";
+        const selected = {system: "snes", game: "Private", parents: ["Folder"], omitSystems: true};
+        const blockedSave = await request("post", "/game/check-edit", selected, 422);
+        assert.match(blockedSave.message, /shadow game/);
+        await request("post", "/game/check-edit", {...selected, system: "nes", oldSystem: "snes",
+            oldGame: "Private", oldParents: JSON.stringify(selected.parents)}, 422);
+        await request("post", "/game/check-edit", {...selected, parents: ["Another folder"]});
         const first = {system: "steam", game: "10", parents: []};
         const second = {...first, game: "20"};
-        const catalog = (await request("get", "/data")).systems;
         assert(catalog.steam.readOnly);
         assert.strictEqual(catalog.steam.games["10"].title, "Title 10");
         for (const game of ["", 10, "10/restart", "30"]) {
@@ -139,6 +151,7 @@ async function run() {
         assert.strictEqual(started.itemLaunched, true);
         assert.strictEqual(blocked(), true);
         const item = started.systems.steam.games["10"];
+        assert(covered);
         assert(item.playing && item.lastLaunched && item.playtimeInfo.totalSessions === 1);
         await request("post", "/launch/check", second, 422);
         await request("post", "/launch", {...second, requireManualQuit: true}, 422);
@@ -147,6 +160,7 @@ async function run() {
         let pauses = 0;
         state.currentEmulator.pause = async () => { pauses++; return true; };
         assert((await request("post", "/home", {})).didPause);
+        assert(!covered, "Home releases the launch cover");
         assert.strictEqual(pauses, 1);
         assert.strictEqual(menuFocus, 1);
         assert.strictEqual(blocked(), false, "Home returns controls even when Chrome already reports focus");
@@ -157,6 +171,7 @@ async function run() {
         assert.strictEqual(blocked(), true);
         assert.deepStrictEqual(dispatched, ["10"]);
         assert.deepStrictEqual(focused, ["10", "10"]);
+        assert.strictEqual(covers, 1, "resuming a Steam game skips the launch cover");
 
         allowClose = false;
         await request("post", "/quit", {}, 422);
@@ -186,6 +201,7 @@ async function run() {
         rejectDispatch = true;
         const launchHistory = await fs.readJson(history);
         await request("post", "/launch", first, 422);
+        assert(!covered, "failed Steam launch releases the menu");
         assert.deepStrictEqual(await fs.readJson(history), launchHistory);
         rejectDispatch = false;
         await request("post", "/launch", first);
@@ -219,6 +235,7 @@ async function run() {
         const library = {system: "steam", game: null, parents: []};
         state.steamLibrary.scan = async () => [];
         const opened = await request("post", "/launch", library);
+        assert(!covered, "the Steam Library is not a game");
         assert.strictEqual(opened.itemLaunched, false);
         assert.strictEqual(opened.systems.steam.playing, true);
         assert.deepStrictEqual(opened.systems.steam.games, {});

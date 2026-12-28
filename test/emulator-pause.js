@@ -8,7 +8,7 @@ const next = { pid: 42 };
 const commands = [];
 const context = vm.createContext({
     currentSystem: "ps1", currentEmulator: original, MEDIA: "media", SYSTEM_DOS: "dos", recordCurrentPlaytime: () => {},
-    pendingGameLaunches: 0, needToRefocusGame: false,
+    pendingGameLaunches: 0, needToRefocusGame: false, stopLaunchCover() {},
     isBrowserOrClone: () => false, ensureProperResolution: async () => {},
     SLEEP_HALF_COMMAND: "delay", PAUSE_COMMAND: "pause ", RESUME_COMMAND: "resume "
 });

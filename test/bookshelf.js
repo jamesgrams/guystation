@@ -3,7 +3,8 @@ const fs = require("fs");
 const http = require("http");
 const path = require("path");
 const os = require("os");
-const {createTvRemoteRouter} = require("../src/lib/tv-remotes");
+const {createTvRemoteRouter, controlBrowserMedia} = require("../src/lib/tv-remotes");
+const vm = require("vm");
 const express = require("express");
 const puppeteer = require("puppeteer");
 
@@ -552,7 +553,7 @@ async function checkSharedRemotes(page, roku, lg) {
     }
 }
 
-async function checkTvRemotes(page, station) {
+async function checkTvRemotes(page, station, host) {
     await page.setViewport({width: 390, height: 844, isMobile: true, hasTouch: true});
     await page.reload();
     await page.waitForSelector(".player-wrapper");
@@ -574,6 +575,7 @@ async function checkTvRemotes(page, station) {
     assert.deepStrictEqual(await page.evaluate(() => tvRemotes.list()), []);
     assert.strictEqual(await page.$('[aria-label="Edit Remote"]'), null);
     assert(await page.$('[data-command="playPause"]:disabled'));
+    assert.strictEqual(await page.$$eval(".tv-pad button:disabled", buttons => buttons.length), 5);
     assert(await page.$eval(".modal", el => el.scrollWidth === el.clientWidth));
     await page.tap('[aria-label="Add Remote"]');
     await page.tap('.tv-editor button[type=button]');
@@ -604,10 +606,27 @@ async function checkTvRemotes(page, station) {
     assert.strictEqual((await media("mute")).volume, 0);
     assert.strictEqual((await media("mute")).volume, 0.95);
     assert.strictEqual((await media("volumeUp")).volume, 1);
+    assert.strictEqual((await media("down")).volume, 0.95);
+    assert.strictEqual((await media("up")).volume, 1);
+    assert.strictEqual((await media("right")).currentTime, 5);
+    assert.strictEqual((await media("left")).currentTime, 0);
+    assert.strictEqual((await media("select")).paused, false);
+    await station.keyboard.press("Space");
+    await station.waitForFunction(() => document.querySelector("#remote-media-form video").paused);
+    await station.keyboard.press("ArrowDown");
+    assert.strictEqual(await station.$eval("#remote-media-form video", v => v.volume), 0.95);
+    await station.keyboard.press("ArrowUp");
+    await station.keyboard.press("Enter");
+    assert.strictEqual((await media("playPause")).paused, true);
     assert.strictEqual((await media("next")).title, "Second");
     assert.strictEqual((await media("previous")).title, "First");
     await station.evaluate(() => minimizeRemoteMedia());
     assert.strictEqual((await media("mute")).volume, 0);
+    const selected = () => station.$eval(".system.selected", el => el.dataset.system);
+    const initial = await selected();
+    assert.strictEqual((await media("up")).volume, 0.05);
+    assert.strictEqual(await selected(), initial);
+    await checkBrowserMediaRemote(station, host, media);
     await page.evaluate(() => tvRemotes.refresh());
     assert.strictEqual(await page.evaluate(() => localStorage.guystationLastRemote), "guystation");
     await page.tap('[aria-label="Add Remote"]');
@@ -672,6 +691,67 @@ async function checkTvRemotes(page, station) {
     await checkSharedRemotes(page, roku, lg);
 }
 
+async function checkBrowserMediaRemote(station, host, media) {
+    const tab = await station.browserContext().newPage();
+    try {
+        await tab.setContent("<button>Watch</button>");
+        await tab.evaluate(() => {
+            window.keys = [];
+            for (const type of ["keydown", "keyup"]) document.addEventListener(type, e => {
+                if (e.isTrusted) window.keys.push([e.type, e.code]);
+            });
+            const button = document.querySelector("button");
+            button.onclick = () => button.textContent = "Watching";
+            button.focus();
+        });
+        Object.assign(host, {currentSystem: "browser", currentGame: "Cinema", currentGameStart: 10, tab});
+        const keys = {up: "ArrowUp", down: "ArrowDown", left: "ArrowLeft", right: "ArrowRight", select: "Enter", playPause: "Space"};
+        const events = [];
+        for (const [command, key] of Object.entries(keys)) {
+            const result = await media(command);
+            assert.strictEqual(result.title, "Cinema");
+            events.push(["keydown", key], ["keyup", key]);
+        }
+        assert.deepStrictEqual(await tab.evaluate(() => window.keys), events);
+        assert.strictEqual(await tab.$eval("button", button => button.textContent), "Watching");
+        host.pendingGameLaunches = 1;
+        assert.strictEqual((await media("left")).active, false);
+        host.pendingGameLaunches = 0;
+        assert.strictEqual((await host.sendMediaCommand("status")).active, true);
+        host.currentGameStart = null;
+        await host.sendMediaCommand("right");
+        assert.deepStrictEqual(await tab.evaluate(() => window.keys), events);
+        host.currentGameStart = 11;
+
+        // An iframe can own the video even if the site disables picture-in-picture.
+        await tab.setContent(`<iframe srcdoc='<video controls disablepictureinpicture
+            src="http://guystation.invalid/systems/media/games/First/remote.webm"></video>'></iframe>`);
+        const player = tab.frames()[1];
+        await player.waitForFunction(() => document.querySelector("video").readyState >= 2);
+        assert.strictEqual((await host.sendMediaCommand("playPause")).paused, false);
+        const paused = await host.sendMediaCommand("playPause");
+        assert.strictEqual(paused.paused, true);
+        assert(Math.abs((await host.sendMediaCommand("forward")).currentTime - paused.currentTime - 10) < 0.05);
+        assert.strictEqual((await host.sendMediaCommand("volumeDown")).volume, 0.95);
+        assert.strictEqual((await host.sendMediaCommand("mute")).muted, true);
+        assert.strictEqual(await station.$eval("#remote-media-placeholder video", v => v.volume), 0.05);
+
+        // A custom embedded player listens on its document instead of the video.
+        await player.evaluate(() => {
+            const video = document.querySelector("video");
+            video.controls = false;
+            video.blur();
+            window.addEventListener("keydown", event => { if (event.isTrusted) window.lastKey = event.key; });
+        });
+        await tab.evaluate(() => window.focus());
+        await host.sendMediaCommand("right");
+        assert.strictEqual(await player.evaluate(() => window.lastKey), "ArrowRight");
+    } finally {
+        Object.assign(host, {currentSystem: "media", currentGameStart: null, currentGame: "First", tab: null});
+        await tab.close();
+    }
+}
+
 async function run() {
     const launches = [];
     const pipStarts = [];
@@ -685,6 +765,15 @@ async function run() {
     const file = path.join(directory, "tv-remotes.json");
     const clip = path.join(directory, "remote.webm");
     let station;
+    const host = vm.createContext({
+        get menuPage() { return station; }, currentSystem: "media", currentEmulator: true, MEDIA: "media", BROWSER: "browser",
+        pendingGameLaunches: 0, currentGameStart: null, controlBrowserMedia,
+        browseTabs: async () => [station, host.tab], isActivePage: async page => page === host.tab
+    });
+    const source = fs.readFileSync(path.join(__dirname, "../src/index.js"), "utf8");
+    for (const name of ["sendMediaCommand", "isBrowserOrClone", "gameHasInput"]) {
+        vm.runInContext(source.match(new RegExp("^(?:async )?function " + name + "\\([^]*?^\\}", "m"))[0], host);
+    }
     // Use the real shared list and notification path, substituting only the TVs.
     app.use("/tv-remote", createTvRemoteRouter(file, () => io.emit("tv-remotes-changed"), (remote, action) => {
         if (remote.type === "webos") {
@@ -692,7 +781,7 @@ async function run() {
             assert.strictEqual(remote.key, "fixture-pairing");
         }
         return {mac: "02:11:22:33:44:55"};
-    }, action => station.evaluate(command => controlStationMedia(command), action)));
+    }, host.sendMediaCommand));
     const status = {status: "success", fullscreenPip: false};
     function getResponse(url) {
         if (url.startsWith("/data")) return Object.assign({systems, systemsDictHash: "fixture",
@@ -701,6 +790,7 @@ async function run() {
         return Object.assign({messages: []}, status);
     }
     io.on("connection", socket => {
+        socket.emit("shadow-systems", ["nes", "snes", "browser", "media"]);
         socket.on("request", (req, reply) => reply(JSON.stringify(getResponse(req.url))));
     });
     app.use((req, res, next) => {
@@ -1149,7 +1239,7 @@ async function run() {
         assert.strictEqual(await page.$("#settings-form #back-to-power-options"), null);
         assert.deepStrictEqual(await page.$$eval("#settings-form h3, #settings-form input[type='checkbox'], #settings-form button",
             controls => controls.map(el => el.matches("input") ? el.id : el.textContent.trim())), [
-            "Browser", "classic-view", "require-manual-quit",
+            "Browser", "classic-view", "require-manual-quit", "remote-mode-checkbox", "shadow-mode",
             "System", "windowed-checkbox", "dedicated-menu-window", "motion-detect-game-checkbox", "Update"
         ]);
         assert.strictEqual(await page.$eval("#require-manual-quit", el => el.closest("label").textContent.trim()), "Require Quit");
@@ -1161,19 +1251,24 @@ async function run() {
         assert.strictEqual(await page.$eval("#classic-view", el => el.checked), false);
         assert.strictEqual(await page.$eval("#classic-view", el => el.closest("label").textContent.trim()), "Classic View");
         assert.strictEqual(await page.$eval("#require-manual-quit", el => el.checked), false);
+        assert.strictEqual(await page.$eval("#remote-mode-checkbox", el => el.closest("label").textContent.trim()), "Remote Mode");
+        assert.strictEqual(await page.$eval("#shadow-mode", el => el.closest("label").textContent.trim()), "Shadow Mode");
         async function editBothScopes() {
             await page.click("#require-manual-quit");
             await page.click("#classic-view");
+            await page.click("#remote-mode-checkbox");
+            await page.click("#shadow-mode");
             await page.click("#windowed-checkbox");
         }
-        const browserPreferences = () => page.evaluate(() => [isBookshelfView(), requireManualQuitBeforeSwitching()]);
+        const browserPreferences = () => page.evaluate(() => [isBookshelfView(), requireManualQuitBeforeSwitching(),
+            remoteModeAppliesToSystem("media"), shadowModeEnabled()]);
         await editBothScopes();
-        assert.deepStrictEqual(await browserPreferences(), [true, false]);
+        assert.deepStrictEqual(await browserPreferences(), [true, false, false, false]);
         await dismissSettings();
         await page.reload();
         await page.waitForSelector("#systems.bookshelf");
         await settings();
-        for (const id of ["require-manual-quit", "classic-view", "windowed-checkbox"]) {
+        for (const id of ["require-manual-quit", "classic-view", "remote-mode-checkbox", "shadow-mode", "windowed-checkbox"]) {
             assert.strictEqual(await page.$eval("#" + id, el => el.checked), false);
         }
         assert.strictEqual(stationUpdates.length, 0);
@@ -1182,13 +1277,13 @@ async function run() {
         await page.click("#update-settings-button");
         await page.waitForFunction(() => Array.from(document.querySelectorAll(".toast"))
             .some(toast => toast.textContent === "Could not update settings"));
-        assert.deepStrictEqual(await browserPreferences(), [true, false]);
+        assert.deepStrictEqual(await browserPreferences(), [true, false, false, false]);
         assert.strictEqual(stationSettings.windowed, false);
         assert.deepStrictEqual(stationUpdates, [{windowed: true}]);
         rejectSettingsSave = false;
         await page.click("#update-settings-button");
         await page.waitForSelector("#systems:not(.bookshelf)");
-        assert.deepStrictEqual(await browserPreferences(), [false, true]);
+        assert.deepStrictEqual(await browserPreferences(), [false, true, true, true]);
         assert.strictEqual(stationSettings.windowed, true);
         assert.deepStrictEqual(stationUpdates, [{windowed: true}, {windowed: true}]);
         const beforeArrows = await selected();
@@ -1209,12 +1304,18 @@ async function run() {
         await settings();
         assert.strictEqual(await page.$eval("#classic-view", el => el.checked), true);
         assert.strictEqual(await page.$eval("#require-manual-quit", el => el.checked), true);
+        assert.strictEqual(await page.$eval("#remote-mode-checkbox", el => el.checked), true);
+        assert.strictEqual(await page.$eval("#shadow-mode", el => el.checked), true);
         assert.strictEqual(await page.$eval("#windowed-checkbox", el => el.checked), true);
+        await page.click("#shadow-mode");
+        await page.click("#update-settings-button");
+        assert.deepStrictEqual(await browserPreferences(), [false, true, true, false]);
         await page.click("#require-manual-quit");
         await page.click("#classic-view");
+        await page.click("#remote-mode-checkbox");
         await page.click("#update-settings-button");
         await page.waitForSelector("#systems.bookshelf");
-        assert.deepStrictEqual(await browserPreferences(), [true, false]);
+        assert.deepStrictEqual(await browserPreferences(), [true, false, false, false]);
         assert.strictEqual(stationUpdates.length, 2, "Changing browser preferences alone should not rewrite station settings");
         await dismissSettings();
         await page.reload();
@@ -1387,6 +1488,12 @@ async function run() {
         const nested = {system: "nes", game: "Echo", parents: ["Folder"]};
         await checkLaunch(nested);
         assert.deepStrictEqual(await selected(), ["nes", "Echo"]);
+        io.emit("shadow-game", nested);
+        await page.waitForSelector(card("nes", "Echo") + " .shadow-playing-icon");
+        assert.deepStrictEqual(await selected(), ["nes", "Echo"]);
+        assert.strictEqual(await page.$(".game.playing"), null, "the shadow marker must not enable TV controls");
+        assert.strictEqual(await page.$$eval(".shadow-playing-icon", icons => icons.length), 2);
+        assert.strictEqual(await page.$(card("snes", "Echo") + " .shadow-playing-icon"), null);
         await page.evaluate(() => {
             systemsDict.nes.games.Folder.games.Echo.playing = true;
             redraw();
@@ -1396,11 +1503,21 @@ async function run() {
             assert(await page.$eval(card(system, "Echo"), el => {
                 const icon = el.querySelector(".bookshelf-playing.fa-gamepad");
                 if (!icon || !el.getAttribute("aria-label").includes("Now playing")) return false;
+                const moon = el.querySelector(".shadow-playing-icon.fa-moon");
+                if (!moon || el.getAttribute("aria-description") !== "Shadow Launch") return false;
                 const bounds = icon.getBoundingClientRect();
-                return bounds.height > 0 && bounds.bottom < el.getBoundingClientRect().top &&
-                    bounds.top >= el.parentElement.getBoundingClientRect().top;
+                const shadow = moon.getBoundingClientRect();
+                const style = getComputedStyle(el);
+                const outlineTop = el.getBoundingClientRect().top - parseFloat(style.outlineWidth) - parseFloat(style.outlineOffset);
+                return shadow.width > 0 && bounds.height > 0 && bounds.right < shadow.left &&
+                    Math.max(shadow.bottom, bounds.bottom) <= outlineTop - 6 &&
+                    Math.min(shadow.top, bounds.top) >= el.parentElement.getBoundingClientRect().top;
             }));
         }
+        io.emit("shadow-game", null);
+        await page.waitForSelector(".shadow-playing-icon", {hidden: true});
+        assert.strictEqual(await page.$(".shadow-playing"), null);
+        assert(await page.$(".playing .fa-gamepad"));
         await page.keyboard.press("ArrowLeft");
         await page.evaluate(() => { delete systemsDict.nes.games.Folder.games.Echo.playing; redraw(); });
         assert.strictEqual(await page.$(".bookshelf-playing"), null);
@@ -1509,6 +1626,9 @@ async function run() {
         await checkFolder(folder, false, card("nes", "Echo"));
         await page.type("#search", "Echo");
         await page.waitForFunction(() => !document.querySelector(".bookshelf [data-is-recent]"));
+        io.emit("shadow-game", nested);
+        await page.waitForSelector(card("nes", "Echo") + " .shadow-playing-icon");
+        assert.strictEqual(await page.$$eval(".shadow-playing-icon", icons => icons.length), 1);
         assert.strictEqual(await page.$$eval(".bookshelf-game", rows => rows.filter(row => row.getClientRects().length).length), 2);
         assert.deepStrictEqual(await coverSize("nes", "Echo"), rootSize);
         await checkFolderBackground("nes", "Echo", false);
@@ -1522,6 +1642,10 @@ async function run() {
         await page.waitForSelector("#systems:not(.bookshelf)");
         assert.strictEqual(await page.$eval("#search", el => el.value), "Echo");
         assert.deepStrictEqual(await selected(), searchSelection);
+        assert(await page.$$eval(scope("nes") + ' .game[data-game="Echo"]', copies =>
+            copies.length > 1 && copies.every(el => el.querySelector(".game-title .shadow-playing-icon.fa-moon"))));
+        io.emit("shadow-game", null);
+        await page.waitForFunction(() => !document.querySelector(".shadow-playing-icon"));
         await page.reload();
         await page.waitForSelector(".player-wrapper");
         assert.strictEqual(await page.$("#systems.bookshelf"), null);
@@ -1890,7 +2014,9 @@ async function run() {
             await checkLaunch({system: "snes", game: name, parents: []});
         }
 
-        // Steam is discovered after the directory-backed systems, including Wii.
+        // Use labels for menu order even when IDs and discovery order disagree.
+        systems.ngc = {games: {}};
+        systems["3ds"] = {games: {}};
         systems.wii = {games: {}};
         systems.steam = {system: "steam", readOnly: true, games: {
             "10": {game: "10", title: "Zeta", cover},
@@ -1898,12 +2024,13 @@ async function run() {
         }};
         await page.goto("http://guystation.invalid/");
         await page.waitForSelector(card("steam", "70"));
-        const lastSystems = ["snes", "steam", "wii"];
-        assert.deepStrictEqual(await page.$$eval(".bookshelf-shelf", shelves => shelves.map(shelf => shelf.dataset.system).slice(-3)), lastSystems);
+        assert.deepStrictEqual(await page.$$eval(".bookshelf-shelf", shelves => shelves.map(shelf => shelf.dataset.system)),
+            ["recent", "browser", "gba", "ngc", "media", "nes", "3ds", "steam", "snes", "wii"]);
+        // The picker displays the raw IDs.
         assert.deepStrictEqual(await page.evaluate(() => {
             const picker = createSystemMenu("steam", false, false, false, false, false, false, false, false, true);
             return Array.from(picker.querySelector("select").options, option => option.value).slice(-3);
-        }), lastSystems);
+        }), ["snes", "steam", "wii"]);
         // Steam AppIDs are permanent keys. Use the game's name for display, search and sorting.
         await page.evaluate(() => {
             delete localStorage.guystationMenuSort;
@@ -1926,8 +2053,8 @@ async function run() {
             performance.now() - menuLaunchTaps.get("pointer").time > DOUBLE_TAP_TIME);
         // Select the shelf first. Clicking or activating its heading opens the library;
         // the selected game still launches directly by AppID.
-        await page.click(scope("wii") + " .bookshelf-heading button");
-        await checkPointerFocus("wii");
+        await page.click(scope("snes") + " .bookshelf-heading button");
+        await checkPointerFocus("snes");
         await page.click(steamHeading);
         await checkPointerFocus("steam");
         await page.click(steamHeading);
@@ -1955,6 +2082,9 @@ async function run() {
             redraw();
         });
         assert.strictEqual(await page.$eval(".system.selected .game.selected .game-title", el => el.textContent), "Alpha");
+        // Classic repeats the systems starting at the selection and sorts Recent under R.
+        assert.deepStrictEqual(await page.$$eval("#systems > .system", rows => Array.from(new Set(rows.map(row => row.dataset.system)))),
+            ["steam", "snes", "wii", "browser", "gba", "ngc", "media", "nes", "3ds", "recent"]);
         const classicSteamHeading = ".system.selected[data-system='steam'] > img[role='button']";
         assert.strictEqual(await page.$eval(classicSteamHeading, el => el.tabIndex), 0);
         await waitForSeparateClick();
@@ -1967,7 +2097,7 @@ async function run() {
         await checkLaunch({system: "steam", game: "70", parents: []});
         await page.focus(classicSteamHeading);
         await page.keyboard.press("ArrowRight");
-        await page.waitForSelector(scope("wii") + ".selected");
+        await page.waitForSelector(scope("snes") + ".selected");
         assert.strictEqual(await page.$(".system[data-system='steam'] > img[tabindex='0']"), null);
         // An empty install still has a Library to open.
         systems.steam.games = {};
@@ -1995,7 +2125,7 @@ async function run() {
         await station.goto("http://guystation.invalid/?is_server=true");
         await station.waitForSelector(".player-wrapper");
         await page.bringToFront();
-        await checkTvRemotes(page, station);
+        await checkTvRemotes(page, station, host);
         assert.deepStrictEqual(errors, []);
     } finally {
         if (browser) await browser.close();

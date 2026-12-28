@@ -143,4 +143,46 @@ function updateMetadataFile(filename, changes, createIfMissing = false) {
     return operation;
 }
 
-module.exports = { findLaunchRom, selectSaveLink, readMetadataFile, updateMetadataFile };
+// Citra stores the archive's format beside the save directory. A private SD
+// card disappears at Quit, so keep a copy with the corresponding save slot.
+function citraSaveMetadataPath(save, target) {
+    const title = path.basename(path.dirname(path.dirname(target)));
+    return path.join(save, "nand_tmp", "3ds-" + title, "00000001.metadata");
+}
+
+async function restoreCitraMetadata(save, target) {
+    const source = citraSaveMetadataPath(save, target);
+    try {
+        if (!(await fs.stat(source)).size) return false;
+        await fs.copyFile(source, target + ".metadata", fs.constants.COPYFILE_EXCL);
+        return true;
+    } catch (err) {
+        if (err.code === "ENOENT" || err.code === "EEXIST") return false;
+        throw err;
+    }
+}
+
+// Use the same fork-specific flags for normal and private launches. Only the
+// selected save and screenshot destinations differ between desktops.
+function emulatorArguments(metadata, launchRom, gameDir, saveDir, screenshotsDir) {
+    const args = [];
+    const rom = metadata.romOnly ? launchRom.name : launchRom.location;
+    for (const [flag, separator, value] of [
+        [metadata.saveDirFlag, metadata.saveDirArgType, saveDir],
+        [metadata.screenshotsDirFlag, metadata.screenshotsDirArgType, screenshotsDir + path.sep]
+    ]) {
+        if (!flag) continue;
+        if (metadata.optionPrefix) args.push(metadata.optionPrefix);
+        if (separator === " ") args.push(flag, value);
+        else args.push(flag + separator + value);
+    }
+    for (const flag of metadata.extraFlags || []) {
+        args.push(flag.replace("GAME_DIRECTORY_PLACEHOLDER", () => gameDir));
+    }
+    if (metadata.argsFirst) args.push(rom);
+    else args.unshift(rom);
+    return args;
+}
+
+module.exports = { findLaunchRom, selectSaveLink, readMetadataFile, updateMetadataFile, emulatorArguments,
+    citraSaveMetadataPath, restoreCitraMetadata };

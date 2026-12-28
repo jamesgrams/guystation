@@ -60,8 +60,9 @@ async function installedApps(root) {
             if (!(state & 4) || (state & (1 | 32 | 128 | 2048))) continue;
             const install = appstate.installdir;
             if (typeof install !== "string" || !install || install === "." || install === ".." || path.basename(install) !== install) continue;
-            const stat = await fsp.stat(path.join(dir, "common", install)).catch(() => null);
-            if (stat && stat.isDirectory()) apps.set(match[1], appstate.name.trim());
+            const directory = path.join(dir, "common", install);
+            const stat = await fsp.stat(directory).catch(() => null);
+            if (stat && stat.isDirectory()) apps.set(match[1], {name: appstate.name.trim(), directory, running: !!(state & 64)});
         }
     }
     return apps;
@@ -304,7 +305,7 @@ function createSteamLibrary(home) {
                 if (apps.has(appId)) continue;
                 const coverPath = await portrait(cacheDir, appId, flat.get(appId) || []);
                 if (coverPath) images.set(appId, coverPath);
-                apps.set(appId, {appId, name: installed.get(appId), launcher, steamRoot: root, coverPath});
+                apps.set(appId, {appId, name: installed.get(appId).name, launcher, steamRoot: root, coverPath});
             }
         }
         covers = images;
@@ -342,7 +343,29 @@ function createSteamLibrary(home) {
         } catch (_) { return null; }
         finally { await handle.close(); }
     }
-    return {scan, readCover, getClient};
+    // Steam's running client dispatches ordinary launches on its own desktop.
+    // Only start known standalone Linux layouts on the private display.
+    async function shadowGame(appId) {
+        const game = (await scan(true) || []).find(entry => entry.appId === appId);
+        if (!game) throw new Error("This Steam game is no longer installed on this station.");
+        const installed = await installedApps(game.steamRoot);
+        const app = installed.get(appId);
+        if (!app || app.running) throw new Error("Check that the game is installed and closed in Steam.");
+        const root = await fsp.realpath(app.directory);
+        const scout = installed.get("1070560");
+        const runtime = path.join(scout ? scout.directory : path.join(path.dirname(app.directory), "SteamLinuxRuntime"), "steam-runtime");
+        const scumm = path.join(root, "ScummVM_Linux");
+        const executable = file => fsp.lstat(file).then(stat => stat.isFile() && (stat.mode & 0o111), () => false);
+        if (await executable(path.join(scumm, "scummvm"))) {
+            return {engine: "scummvm", directory: scumm, runtime, save: path.join(root, "Saves")};
+        }
+        if (appId === "391540" && await executable(path.join(root, "runner"))) {
+            const profile = game.launcher === "snap" ? path.join(home, "snap/steam/common") : home;
+            return {engine: "undertale", directory: root, runtime, save: path.join(profile, ".config/UNDERTALE")};
+        }
+        throw new Error("This Steam game needs the regular launcher. Use the rocket to play it on the TV.");
+    }
+    return {scan, readCover, getClient, shadowGame};
 }
 
 module.exports = {createSteamLibrary};

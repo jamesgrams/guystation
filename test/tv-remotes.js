@@ -131,10 +131,11 @@ async function run() {
         // The built-in player is available even before the first TV is paired.
         const media = action => ({id: "guystation", action});
         assert.strictEqual((await post(media("playPause"), "https://example.org")).code, 403);
-        for( const action of ["wake", "powerOff", "save", "remove", "constructor"] ) {
+        for( const action of ["wake", "powerOff", "save", "remove", "constructor", "Escape", "Tab", "Enter", "key"] ) {
             assert.strictEqual((await post(media(action))).code, 400);
         }
-        const actions = ["status", "playPause", "rewind", "forward", "previous", "next", "mute", "volumeUp", "volumeDown"];
+        const actions = ["status", "playPause", "rewind", "forward", "previous", "next", "mute", "volumeUp", "volumeDown",
+            "up", "down", "left", "right", "select"];
         for( const action of actions ) {
             const response = await viaProxy(media(action));
             assert.strictEqual(response.code, 200);
