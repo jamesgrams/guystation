@@ -88,13 +88,15 @@ async function checkBookshelfHeader(page) {
     const logo = boxes.find(box => box.id === "wordmark"), search = boxes.find(box => box.id === "search-sort");
     const near = (a, b) => Math.abs(a - b) <= 1;
     assert(inset >= 8 && inset <= 16 && near(search.left, inset), "Search and sort should align with the left shelf edge");
-    assert(near((logo.left + logo.right) / 2, width / 2), "GuyStation should be centered on the screen");
     assert(near(libraryBottomGap, 0), "The bookshelf should extend behind Cocoa to the bottom of the window");
+    assert(search.right < logo.left, "Search and sort should stay to the left of GuyStation");
+    assert(near((search.top + search.bottom) / 2, libraryTop / 2), "Search should be centered vertically");
+    assert(near((logo.top + logo.bottom) / 2, libraryTop / 2), "The logo should share the search row");
     if (width > 480) {
-        assert(search.right < logo.left, "Search and sort should stay to the left of GuyStation");
-        assert(near((search.top + search.bottom) / 2, libraryTop / 2), "Search should be centered vertically");
+        assert(near((logo.left + logo.right) / 2, width / 2), "GuyStation should be centered on the screen");
     } else {
-        assert(near(logo.top, inset) && near(libraryTop - search.bottom, inset), "Stacked header should have balanced margins");
+        assert(near(width - logo.right, inset), "The phone logo should align with the right shelf edge");
+        assert(near(libraryTop, search.bottom - search.top + 2 * inset), "The phone header should only take one row");
     }
     const time = boxes.find(box => box.id === "time"), ip = boxes.find(box => box.id === "ip");
     if (time && ip) {

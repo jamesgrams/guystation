@@ -2252,18 +2252,12 @@ body {
 }
 
 @media (max-width: 480px) {
-    .bookshelf-mode {
-        --shelf-logo-size: clamp(21px, 8vw, 27px);
-        --shelf-header-height: calc(2 * var(--shelf-inset) + 1.38 * var(--shelf-logo-size) + 47px);
-    }
-    .bookshelf-mode > h1 { top: var(--shelf-inset); transform: none; }
+    /* Share a single row on phones so the header leaves room for the shelves. */
+    .bookshelf-mode { --shelf-logo-size: 5.6vw; }
+    .bookshelf-mode > h1 { right: var(--shelf-inset); width: auto; }
     .bookshelf-mode #search-sort {
-        top: calc(var(--shelf-header-height) - var(--shelf-inset));
-        transform: translateY(-100%);
-        width: calc(100% - 2 * var(--shelf-inset));
-        max-width: none;
+        max-width: calc(100% - 2 * var(--shelf-inset) - 8.5 * var(--shelf-logo-size) - 12px);
     }
-    .bookshelf-mode #search { flex: 1; }
 }
 
 @media (max-height: 500px) {
