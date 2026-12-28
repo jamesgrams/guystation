@@ -51,6 +51,22 @@ async function checkShadowMode(page, ready, events) {
     assert.strictEqual(await page.$(".modal .shadow-cursor"), null);
     assert.strictEqual(await page.$eval(".modal video", el => getComputedStyle(el).cursor), "none",
         "The viewer must not draw a second cursor over the virtual desktop");
+    assert.strictEqual(await page.$eval(".modal .screencast-wrapper", el => getComputedStyle(el).cursor), "none",
+        "The fullscreen surface must not bring back the local pointer between frames");
+    // Touch fullscreen moves the video outside the modal. The game already
+    // draws a pointer, even if the local mouse never moved or the window blurred.
+    await page.evaluate(() => {
+        isTouch = () => true;
+        fullscreenVideo(document.querySelector(".modal .screencast-wrapper"));
+        window.dispatchEvent(new Event("blur"));
+    });
+    assert.deepStrictEqual(await page.$eval(".black-background", bg =>
+        [bg, bg.querySelector(".screencast-wrapper"), bg.querySelector("video"), bg.querySelector("#exit-button")]
+            .map(el => getComputedStyle(el).cursor)), ["none", "none", "none", "pointer"]);
+    await page.evaluate(() => {
+        click(".black-background #exit-button");
+        isTouch = () => false;
+    });
     await page.evaluate(() => notify("shadow-home"));
     await page.waitForFunction(() => !disableMenuControls);
     assert.strictEqual(await page.$eval("#shadow-launch", el => el.title), "Shadow Launch · Train & Friends");

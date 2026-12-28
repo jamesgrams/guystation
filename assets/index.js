@@ -6437,6 +6437,7 @@ function fullscreenVideo( element ) {
         var nextSibling = element.nextSibling;
         var blackBackground = document.createElement("div");
         blackBackground.classList.add("black-background");
+        if( element.closest("[data-shadow]") ) blackBackground.dataset.shadow = "";
         document.body.appendChild(blackBackground);
         blackBackground.appendChild( element );
 

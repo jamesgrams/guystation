@@ -87,9 +87,11 @@ async function checkBookshelfHeader(page) {
     assert(boxes.some(box => box.id === "wordmark") && boxes.some(box => box.id === "search-sort"));
     const logo = boxes.find(box => box.id === "wordmark"), search = boxes.find(box => box.id === "search-sort");
     const near = (a, b) => Math.abs(a - b) <= 1;
-    assert(inset >= 8 && inset <= 16 && near(logo.left, inset));
+    assert(inset >= 8 && inset <= 16 && near(search.left, inset), "Search and sort should align with the left shelf edge");
+    assert(near((logo.left + logo.right) / 2, width / 2), "GuyStation should be centered on the screen");
     assert(near(libraryBottomGap, 0), "The bookshelf should extend behind Cocoa to the bottom of the window");
-    if (width > 360) {
+    if (width > 480) {
+        assert(search.right < logo.left, "Search and sort should stay to the left of GuyStation");
         assert(near((search.top + search.bottom) / 2, libraryTop / 2), "Search should be centered vertically");
     } else {
         assert(near(logo.top, inset) && near(libraryTop - search.bottom, inset), "Stacked header should have balanced margins");
@@ -1122,7 +1124,7 @@ async function run() {
         await page.$eval("#systems", (root, value) => { root.scrollTop = value; }, initialScroll);
         assert.deepStrictEqual(await selected(), ["recent", "Echo"]);
         await page.evaluate(() => document.fonts.ready.then(() => true));
-        for (const width of [300, 320, 390, 540, 667, 835, 836, 900, 1024, 1100, 1200, 1280]) {
+        for (const width of [300, 320, 390, 480, 481, 540, 667, 835, 836, 900, 1024, 1100, 1200, 1920, 1280]) {
             await page.setViewport({width, height: 800});
             await checkBookshelfHeader(page);
         }
@@ -1371,8 +1373,15 @@ async function run() {
         assert.deepStrictEqual(await selected(), beforeArrows);
         await checkLoadingTrain(page);
         await page.click(".player-wrapper");
-        for (const [width, height] of [[390, 844], [667, 375], [1280, 800]]) {
+        for (const [width, height] of [[390, 844], [500, 375], [667, 375], [836, 500], [1280, 800]]) {
             await page.setViewport({width, height});
+            assert(await page.evaluate(() => {
+                const bounds = id => document.getElementById(id).getBoundingClientRect();
+                const logo = bounds("wordmark"), search = bounds("search-sort"), clock = bounds("time");
+                return Math.abs(logo.left + logo.right - innerWidth) <= 1 && search.left === 10 &&
+                    (search.right < logo.left || search.bottom <= logo.top) &&
+                    (!clock.width || (search.right <= clock.left && clock.right <= bounds("ip").left && clock.bottom <= logo.top));
+            }), "Classic header alignment at " + width + "px");
             classicCocoa.set(width + "x" + height, await cocoaLayout());
         }
         await settings();
