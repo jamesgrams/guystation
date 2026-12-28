@@ -150,6 +150,7 @@ function mockMenuSelection(client) {
     client.document.getElementById = id => {
         if( !buttons[id] ) buttons[id] = {
             classList: {add() {}, remove() {}},
+            setAttribute(name, value) { this[name] = value; },
             click() { if( this.onclick ) this.onclick({stopPropagation() {}}); }
         };
         return buttons[id];
@@ -348,11 +349,7 @@ function checkShadowModeControls(device) {
     assert.strictEqual(client.document.getElementById("launch-game").title, "Launch on TV");
     client.document.getElementById("launch-game").click();
     client.document.getElementById("shadow-launch").click();
-    const quick = client.document.getElementById("quick-shadow-launch");
-    assert.strictEqual(quick.hidden, false);
-    assert.strictEqual(quick.disabled, false);
-    quick.click();
-    assert.deepStrictEqual(actions.splice(0), ["TV", "moon", "moon"]);
+    assert.deepStrictEqual(actions.splice(0), ["TV", "moon"]);
     const previousScreencast = client.displayPreferredScreencast;
     client.displayPreferredScreencast = () => actions.push("cast");
     client.document.getElementById("screencast").click();

@@ -441,7 +441,6 @@ var currentAddress;
 var browserAddressHeartbeat;
 var tabsHeartbeat;
 var navigating = false;
-var sendString = "";
 var activePageId = null;
 var nonGameSystems = [];
 var nonSaveSystems = ["browser", "media","pc", "dos", "steam"];
@@ -486,6 +485,7 @@ var screencastViewerId;
 var shadowViewer = null;
 var shadowSession = null;
 var shadowSystems = null;
+var shadowPlayerCounts = {};
 var shadowLaunchLocks = {};
 var shadowGame = null;
 var touchCount = 0;
@@ -1074,11 +1074,13 @@ function load() {
         socket = io.connect( window.location.protocol+"//"+window.location.hostname+":3000");
         socket.on("switch2-controller-active", setSwitch2ScreencastActive);
         socket.on("shadow-systems", function(systems) { shadowSystems = new Set(systems); });
+        socket.on("shadow-players", function(counts) { shadowPlayerCounts = counts; });
         socket.on("shadow-locks", function(locks) { shadowLaunchLocks = locks; });
         socket.on("shadow-game", function(game) {
             if( !shadowGame && !game ) return;
             shadowGame = game;
             renderShadowGame();
+            if( !isServer ) updateShadowLaunchButton(document.querySelector(".system.selected .game.selected:not([data-status])"));
             if( !isBookshelfView() ) setMarquee();
         });
         if( !isServer ) socket.on("shadow-ended", function(reply) {
@@ -1161,13 +1163,16 @@ function enableSort() {
     sort.onclick = function() {
         var visible = sort.querySelector(":not(.hidden)");
         var index = Array.from(options).indexOf(visible);
-        index++;
-        if( index >= options.length ) index = 0;
-        visible.classList.add("hidden");
-        options[index].classList.remove("hidden");
-        window.localStorage.guystationMenuSort = options[index].getAttribute("data-sort");
-        redraw(null, null, null, null, null, null, null, true);
+        setMenuSort(options[(index + 1) % options.length].dataset.sort);
     }
+}
+
+function setMenuSort(value) {
+    for( var option of document.querySelectorAll("#sort i") ) {
+        option.classList.toggle("hidden", option.dataset.sort !== value);
+    }
+    window.localStorage.guystationMenuSort = value;
+    redraw(null, null, null, null, null, null, null, true);
 }
 
 /**
@@ -1362,18 +1367,13 @@ function enableControls() {
                 if( event.target && event.target.closest && event.target.closest("button, input, select") ) return;
                 event.preventDefault();
             }
-            // Allow enter for the browser address bar
-            if( document.querySelector(".modal #address-bar") && document.querySelector(".modal #address-bar") === document.activeElement && !navigating ) {
-                // only go on enter
-                if( event.keyCode == 13 ) document.querySelector(".modal #go-button").click();
-            }
-            else {
-                var key = screencastKeyCode(event);
-                if( buttonsUp.keyboard[key] !== false ) {
-                    sendRTCMessage( { "path": "/screencast/buttons", "body": { "down": true, "buttons": [key], "counter": screencastCounter, "timestamp": Date.now() } } );
-                    screencastCounter++;
-                    buttonsUp.keyboard[key] = false;
-                }
+            var browserControl = document.querySelector(".modal #browser-controls-form");
+            if( browserControl ) return browserControl.forwardKey(event, true);
+            var key = screencastKeyCode(event);
+            if( buttonsUp.keyboard[key] !== false ) {
+                sendRTCMessage( { "path": "/screencast/buttons", "body": { "down": true, "buttons": [key], "counter": screencastCounter, "timestamp": Date.now() } } );
+                screencastCounter++;
+                buttonsUp.keyboard[key] = false;
             }
         }
         // Prevent Ctrl + S
@@ -1461,16 +1461,15 @@ function enableControls() {
         }
         // for the video
         if( enableModalControls && document.querySelector(".modal #remote-screencast-form video, .modal #browser-controls-form video, .black-background video") ) {
-            // Allow enter for the browser address bar
-            if( !(document.querySelector(".modal #address-bar") && document.querySelector(".modal #address-bar") === document.activeElement && !navigating) ) {
-                var key = screencastKeyCode(event);
-                if( key === 44 && buttonsUp.keyboard[key] !== false ) {
-                    sendRTCMessage({ path: "/screencast/buttons", body: { down: true, buttons: [key], counter: screencastCounter++, timestamp: Date.now() } });
-                }
-                if( key === 44 || !buttonsUp.keyboard[key] ) {
-                    sendRTCMessage({ path: "/screencast/buttons", body: { down: false, buttons: [key], counter: screencastCounter++, timestamp: Date.now() } });
-                    buttonsUp.keyboard[key] = true;
-                }
+            var browserControl = document.querySelector(".modal #browser-controls-form");
+            if( browserControl ) return browserControl.forwardKey(event, false);
+            var key = screencastKeyCode(event);
+            if( key === 44 && buttonsUp.keyboard[key] !== false ) {
+                sendRTCMessage({ path: "/screencast/buttons", body: { down: true, buttons: [key], counter: screencastCounter++, timestamp: Date.now() } });
+            }
+            if( key === 44 || !buttonsUp.keyboard[key] ) {
+                sendRTCMessage({ path: "/screencast/buttons", body: { down: false, buttons: [key], counter: screencastCounter++, timestamp: Date.now() } });
+                buttonsUp.keyboard[key] = true;
             }
         }
         if( isKaiOs() ) {
@@ -2557,6 +2556,10 @@ function goToTitleFolder(event) {
     if( disableMenuControls || !link.closest(".system.selected") || link.closest(".game.above") ) return;
     var path = parentsStringToArray(link.dataset.folderPath);
     var system = path.shift();
+    selectMenuFolder(system, path);
+}
+
+function selectMenuFolder(system, path) {
     var folder = path.pop();
     var start = generateStartSystem();
     start.system = system;
@@ -4451,13 +4454,17 @@ function playNextMedia(offset, video) {
     }
 }
 
+function mediaActionForKey(key) {
+    return {ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right",
+        Enter: "select", " ": "playPause", Space: "playPause", MediaPlayPause: "playPause", m: "mute",
+        MediaTrackNext: "next", MediaTrackPrevious: "previous"}[key];
+}
+
 // Physical keys and the media remote use the same player controls. Keep native
 // keyboard operation for focused buttons and sliders inside the player.
 function handleMediaKey(event) {
     if( event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ) return false;
-    var action = {ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right",
-        Enter: "select", " ": "playPause", MediaPlayPause: "playPause", m: "mute",
-        MediaTrackNext: "next", MediaTrackPrevious: "previous"}[event.key];
+    var action = mediaActionForKey(event.key);
     if( !action ) return false;
     var video = document.querySelector(".modal #remote-media-form video");
     if( !video ) return false;
@@ -4502,7 +4509,7 @@ async function runMediaAction(video, action) {
 }
 
 // Called by the server on its own menu page, including when Home has minimized the player.
-async function controlStationMedia(action) {
+async function controlStationMedia(action, key) {
     if( !isServer ) return {active: false};
     function player() {
         return document.querySelector('.modal #remote-media-form video[data-system="media"]') ||
@@ -4510,12 +4517,12 @@ async function controlStationMedia(action) {
     }
     var video = player();
     if( !video ) return {active: false};
-    await runMediaAction(video, action);
+    await runMediaAction(video, action === "key" ? mediaActionForKey(key) : action);
     video = player();
     if( !video ) return {active: false};
     var form = video.closest("#remote-media-form");
     return {
-        active: true, title: form.querySelector(".video-title").textContent, paused: video.paused,
+        active: true, target: "media", title: form.querySelector(".video-title").textContent, paused: video.paused,
         volume: video.volume, currentTime: video.currentTime, duration: video.duration,
         canSkip: Number(form.querySelector(".max-position").textContent) > 1
     };
@@ -4606,11 +4613,49 @@ function displayBrowserControls() {
     // clear out the value in current address so it can be updated
     currentAddress = "";
 
-    sendString = "";
-    var forwardInputLabel = createInput( "", "forward-input", "Mobile Forward Input: " );
-    form.appendChild( forwardInputLabel );
+    // Compose locally so mobile keyboards, paste and the controller's draft
+    // reach the focused page field as one edit, without forwarding keystrokes.
+    var textRow = document.createElement("div");
+    textRow.className = "browser-entry";
+    var textLabel = createInput("", "forward-input", "Text");
+    var textInput = textLabel.querySelector("input");
+    textInput.placeholder = "Click a field in the preview first";
+    textInput.autocomplete = "off";
+    textInput.enterKeyHint = "send";
+    var textTimeout;
+    var sendButton = createButton("Send Text", function() {
+        var text = textInput.value;
+        if( !text || sendButton.disabled ) return;
+        if( !socket.connected ) return createToast("Wait for the Browser preview to connect.");
+        sendButton.disabled = true;
+        // Use the same ordered socket as preview clicks. Do not retry an
+        // unacknowledged edit automatically, since it may have arrived.
+        var timeout = textTimeout = setTimeout(function() {
+            finish("Check the preview before trying again. The browser did not respond.");
+        }, 8000);
+        function finish(error) {
+            if( timeout !== textTimeout || !form.closest(".modal") ) return;
+            clearTimeout(textTimeout);
+            textTimeout = null;
+            sendButton.disabled = false;
+            if( error ) {
+                if( !form.closest(".pad-active") ) textInput.focus();
+                return createToast(error);
+            }
+            if( textInput.value === text ) {
+                textInput.value = "";
+                textInput.dispatchEvent(new Event("input"));
+            }
+        }
+        socket.emit("/browser/text", text, finish);
+    }, [textInput]);
+    sendButton.id = "send-browser-text";
+    textRow.append(textLabel, sendButton);
+    form.appendChild(textRow);
 
-    form.appendChild( createInput( "", "address-bar", "Address: " ) );
+    var addressRow = document.createElement("div");
+    addressRow.className = "browser-entry";
+    addressRow.appendChild( createInput( "", "address-bar", "Address" ) );
     var endNavigation = function() { navigating = false; };
     var goButton = createButton( "Go", function() {
         navigating = true;
@@ -4618,12 +4663,13 @@ function displayBrowserControls() {
         makeRequest("POST", "/browser/navigate", {url: document.querySelector("#address-bar").value}, endNavigation, endNavigation);
     } );
     goButton.setAttribute("id", "go-button");
-    form.appendChild( goButton );
-    form.appendChild( createButton( "Refresh", function() {
+    addressRow.appendChild( goButton );
+    addressRow.appendChild( createButton( "Refresh", function() {
         navigating = true;
         currentAddress = ""; // Clear out the current address so a new one can show up
         makeRequest("GET", "/browser/refresh", {}, endNavigation, endNavigation);
     } ) );
+    form.appendChild(addressRow);
 
     var tabsDiv = document.createElement("div");
     tabsDiv.setAttribute("id", "browser-tabs");
@@ -4655,7 +4701,62 @@ function displayBrowserControls() {
     form.appendChild( backButton );
     form.appendChild( forwardButton );
 
-    launchModal( form, function() { stopConnectionToPeer(false, "server"); clearInterval(browserAddressHeartbeat); clearInterval(tabsHeartbeat); } );
+    // The preview and its local controls share one dialog. Only release keys
+    // actually sent to the host, including when focus moves into a draft.
+    var forwarded = new Set(), waitingForClick, focusGeneration = 0;
+    // Pointer events travel on Socket.IO while physical keys use WebRTC.
+    // Hold keys typed immediately after a tap until the host has clicked.
+    form.forwardClick = function(message) {
+        var batch = waitingForClick = [];
+        var generation = focusGeneration;
+        socket.emit("/screencast/pointer", message, function() {
+            if( waitingForClick === batch ) waitingForClick = null;
+            if( generation !== focusGeneration ) return;
+            for( var args of batch ) sendKey.apply(null, args);
+        });
+    };
+    function sendKey(key, down, timestamp) {
+        if( forwarded.has(key) === down ) return;
+        if( down ) forwarded.add(key);
+        else forwarded.delete(key);
+        sendRTCMessage({path: "/screencast/buttons", body: {
+            down: down, buttons: [key], counter: screencastCounter++, timestamp: timestamp
+        }});
+    }
+    function releaseKeys() {
+        focusGeneration++;
+        waitingForClick = null;
+        forwarded.forEach(function(key) { sendKey(key, false, Date.now()); });
+    }
+    form.forwardKey = function(event, down) {
+        var local = event.target.closest && event.target.closest("input, button, select, textarea");
+        if( local ) {
+            if( down && !event.repeat && !event.isComposing && event.key === "Enter" && local.tagName === "INPUT" ) {
+                event.preventDefault();
+                if( local === textInput ) sendButton.click();
+                else if( local.id === "address-bar" && !navigating ) goButton.click();
+            }
+            return;
+        }
+        event.preventDefault();
+        var key = screencastKeyCode(event);
+        if( down && event.repeat ) return;
+        var time = Date.now();
+        if( !down && key === 44 && !forwarded.has(key) ) sendKey(key, true, time);
+        if( waitingForClick ) waitingForClick.push([key, down, time]);
+        else sendKey(key, down, time);
+    };
+    launchModal(form, function() {
+        window.removeEventListener("blur", releaseKeys);
+        document.removeEventListener("focusin", releaseKeys);
+        releaseKeys();
+        clearTimeout(textTimeout);
+        stopConnectionToPeer(false, "server");
+        clearInterval(browserAddressHeartbeat);
+        clearInterval(tabsHeartbeat);
+    });
+    window.addEventListener("blur", releaseKeys);
+    document.addEventListener("focusin", releaseKeys);
     
     //video
     var video = createInteractiveScreencast();
@@ -4919,6 +5020,7 @@ function displayJoypadConfig() {
         profileOptions.unshift("");
         var profilesMenu = createMenu( "", profileOptions, "ez-profile-select", "Profiles:", loadEzProfile, true );
         var deleteProfileButton = createButton( "Delete Profile", deleteEzProfile, [profilesMenu.querySelector("select")] );
+        deleteProfileButton.id = "delete-profile";
         // the required button will change the onchange, so we have to combine the two here
         var currentOnChange = profilesMenu.querySelector("select").onchange;
         profilesMenu.querySelector("select").onchange = function() {
@@ -5556,6 +5658,13 @@ function selectsAnotherShadowGame(row) {
         JSON.stringify(shadowSession.parents) !== JSON.stringify(parentsStringToArray(row.getAttribute("data-parents") || ""));
 }
 
+function canJoinShadowGame(row) {
+    return !shadowSession && shadowGame && shadowPlayerCounts[shadowGame.system] > 1 &&
+        row && row.hasAttribute("data-game") && !row.hasAttribute("data-is-folder") && !row.hasAttribute("data-status") &&
+        gameSourceSystem(row) === shadowGame.system && decodeURIComponent(row.dataset.game) === shadowGame.game &&
+        JSON.stringify(parentsStringToArray(row.dataset.parents || "")) === JSON.stringify(shadowGame.parents);
+}
+
 function updateShadowLaunchButton(row) {
     var button = document.getElementById("shadow-launch");
     if( !button ) return;
@@ -5565,19 +5674,13 @@ function updateShadowLaunchButton(row) {
     if( enabled ) button.classList.remove("inactive");
     else button.classList.add("inactive");
     var manage = shadowSession && (!selectsAnotherShadowGame(row) || requireManualQuitBeforeSwitching());
-    button.title = manage ? "Shadow Launch · " + menuGameTitle(shadowGameEntry(shadowSession)) : "Shadow Launch";
+    button.title = manage ? "Shadow Launch · " + menuGameTitle(shadowGameEntry(shadowSession)) :
+        canJoinShadowGame(row) ? "Join Shadow Launch" : "Shadow Launch";
+    button.setAttribute("aria-label", button.title);
     button.onclick = enabled ? function(event) {
         event.stopPropagation();
         openShadowLaunch(row);
     } : null;
-    var quick = document.getElementById("quick-shadow-launch");
-    quick.hidden = false;
-    quick.disabled = !enabled;
-    quick.title = button.title;
-    quick.onclick = button.onclick;
-    quick.onkeydown = quick.onkeyup = function(e) {
-        if( !disableMenuControls && (e.key === "Enter" || e.key === " ") ) e.stopPropagation();
-    };
 }
 
 function storeShadowSession(session) {
@@ -5636,7 +5739,9 @@ function openShadowLaunch(row, automatic) {
     var notice = different && requireManualQuitBeforeSwitching() ? "Quit the current shadow game before opening another." : "";
     var previous = different && !notice ? shadowSession : null;
     var target = previous || !shadowSession ? shadowLaunchTarget(row) : shadowSession;
-    var viewer = { ready: false };
+    var guest = !!canJoinShadowGame(row);
+    if( guest ) target.join = true;
+    var viewer = { ready: false, guest: guest };
     var opened = performance.now();
     if( document.activeElement ) document.activeElement.blur();
     var form = document.createElement("div");
@@ -5659,8 +5764,8 @@ function openShadowLaunch(row, automatic) {
     form.appendChild(controls);
     var resume = createButton("Resume", function() { start(true); });
     resume.id = "shadow-resume";
-    var quit = createButton("Quit Shadow", quitShadow);
-    quit.id = "shadow-quit";
+    var quit = guest ? createButton("Leave Game", function() { closeModal(true); }) : createButton("Quit Shadow", quitShadow);
+    quit.id = guest ? "shadow-leave" : "shadow-quit";
     var cancel = createButton("Cancel", function() { closeModal(true); });
     cancel.id = "shadow-cancel";
 
@@ -5728,7 +5833,7 @@ function openShadowLaunch(row, automatic) {
         sampleHeldGameInputs = true;
         shadowViewer = null;
         if( !quitting && !detached && socket.connected ) {
-            if( starting && !shadowSession ) {
+            if( starting && !shadowSession && !guest ) {
                 storeShadowSession(null);
                 socket.emit("shadow-quit", { token: target.token });
             }
@@ -5742,7 +5847,7 @@ function openShadowLaunch(row, automatic) {
     }
     function ended(reply) {
         if( !active() ) return;
-        rememberShadowSession(null);
+        if( !guest ) rememberShadowSession(null);
         // The outgoing game ends before its quit acknowledgment. Keep the
         // dialog open, but wait for that acknowledgment to start the next one.
         if( previous && !(reply && reply.error) ) return;
@@ -5783,7 +5888,7 @@ function openShadowLaunch(row, automatic) {
         stopStream();
         if( previous ) return closeModal(true);
         if( !wrapper && !starting && !quitting ) return;
-        if( starting && !shadowSession ) rememberShadowSession(target);
+        if( starting && !shadowSession && !guest ) rememberShadowSession(target);
         status.textContent = "Reconnecting to " + title + "…";
         if( wrapper ) createToast("Reconnecting to Shadow Launch…");
     }
@@ -5805,21 +5910,25 @@ function openShadowLaunch(row, automatic) {
             controls.textContent = "";
             controls.appendChild(cancel);
         }
-        status.textContent = (resumeOnly ? "Resuming " : "Starting ") + title + "…";
+        status.textContent = (guest ? "Joining " : resumeOnly ? "Resuming " : "Starting ") + title + "…";
         var attempt = ++request;
         timeout = setTimeout(() => fail("Shadow Launch did not respond"), 45000);
         // A reload can happen before the game has a window. Store the token
         // now, but keep Cancel available until the server accepts the launch.
-        if( !resumeOnly ) storeShadowSession(target);
+        if( !resumeOnly && !guest ) storeShadowSession(target);
         socket.emit("shadow-start", Object.assign({}, target, { resumeOnly: resumeOnly }), function(reply) {
             if( !active() || request !== attempt ) return;
             starting = false;
             clearTimeout(timeout);
             if( !reply || !reply.ok ) {
-                if( !resumeOnly || (reply && reply.missing) ) rememberShadowSession(null);
+                if( !guest && (!resumeOnly || (reply && reply.missing)) ) rememberShadowSession(null);
                 return fail(reply && reply.error || "Could not start Shadow Launch");
             }
-            rememberShadowSession(target);
+            if( guest ) {
+                // A guest may rejoin this instance only. Never save an owner token for a guest.
+                target.sessionId = reply.sessionId;
+                target.previousPlayer = reply.player;
+            } else rememberShadowSession(target);
             status.textContent = "Waiting for video from " + title + "…";
             if( !wrapper ) {
                 form.id = "remote-screencast-form";
@@ -5852,7 +5961,7 @@ function openShadowLaunch(row, automatic) {
                 form.insertBefore(tools, controls);
             }
             var video = wrapper.querySelector("video");
-            stopPointer = bindScreencastPointer(video, target.system === "browser");
+            if( !guest ) stopPointer = bindScreencastPointer(video, target.system === "browser");
             timeout = setTimeout(() => fail("No video received. Reopen Shadow Launch to resume."), 30000);
             function playing() {
                 if( !active() || request !== attempt || viewer.ready ) return;
@@ -5860,7 +5969,9 @@ function openShadowLaunch(row, automatic) {
                 viewer.ready = true;
                 // Keep the emulator and playtime paused until a frame actually appears.
                 socket.emit("shadow-playing", {token: target.token});
-                status.textContent = title;
+                var player = guest ? "Player " + (reply.player + 1) : "";
+                status.textContent = guest ? title + " · " + player : title;
+                if( guest ) createToast(player, null, false, wrapper);
                 currentConnectedVirtualControllers = 1;
                 if( viewer.shown ) return;
                 viewer.shown = true;
@@ -6963,7 +7074,11 @@ function bindScreencastPointer(video, localCursor) {
         lastPosition = point;
         if( down ) heldButtons.add(button);
         else heldButtons.delete(button);
-        if( socket.connected ) emitScreencastInput("/screencast/pointer", Object.assign({ button: button, down: down }, point));
+        if( !socket.connected ) return;
+        var message = Object.assign({button: button, down: down}, point);
+        var form = video.closest && video.closest("#browser-controls-form");
+        if( form ) form.forwardClick(message);
+        else emitScreencastInput("/screencast/pointer", message);
     }
 
     // Use 100 CSS pixels or three text lines per host wheel notch.
@@ -8789,6 +8904,7 @@ function createFormTitle( title ) {
  */
 function launchModal( element, closeModalCallbackFunction, force ) {
     if( !makingRequest || force ) {
+        if( window.padNavigation ) window.padNavigation.rememberParent(element);
         closeModal(force); // Close any current modal
         if( closeModalCallbackFunction ) {
             closeModalCallback = closeModalCallbackFunction;
@@ -8803,11 +8919,13 @@ function launchModal( element, closeModalCallbackFunction, force ) {
         document.body.appendChild(modal);
         // set timeout to force draw prior
         setTimeout( function() { 
+            if( !modal.classList.contains("modal") ) return;
             modal.classList.add("modal-shown");
             document.body.classList.add("modal-open");
         }, 0 );
         modal.onclick = function(e) { e.stopPropagation(); };
         document.body.onclick = function() { closeModal(); };
+        if( window.padNavigation ) window.padNavigation.changed();
     }
 }
 
@@ -8819,6 +8937,7 @@ function closeModal(force) {
     if( !makingRequest || force ) {
         var modal = document.querySelector(".modal");
         if( modal ) {
+            var fromPad = modal.classList.contains("pad-active");
             if( modal.exitTouchFullscreen ) modal.exitTouchFullscreen();
             modal.classList.remove("modal"); // We need to do this as to not get it mixed up with another modal
             modal.classList.add("dying-modal"); // Dummy modal class for css
@@ -8830,8 +8949,7 @@ function closeModal(force) {
                 closeModalCallback();
                 closeModalCallback = null;
             }
-            // set timeout to force draw prior
-            setTimeout( function() { 
+            function removeModal() {
                 if( modal && modal.parentElement ) {
                     modal.parentElement.removeChild(modal);
                     if( !document.querySelector(".modal") ) {
@@ -8839,8 +8957,12 @@ function closeModal(force) {
                         enableModalControls = false;
                     }
                 }
-            }, 500 ); // Make sure this matches the transition time in the css
+            }
+            // A controller can back out twice or reopen a form during the fade.
+            if( fromPad ) removeModal();
+            else setTimeout(removeModal, 500);
             document.body.onclick = closeMenu;
+            if( window.padNavigation ) window.padNavigation.changed();
         }
     }
 }
@@ -8867,13 +8989,14 @@ function alertSuccess(message) {
  * @param {string} message - The message to display in the toast.
  * @param {string} [type] - The type of toast (success or failure).
  * @param {boolean} [html] - True if the message is in HTML.
+ * @param {HTMLElement} [container] - Keep the message inside a fullscreen viewer.
  */
-function createToast(message, type, html) {
+function createToast(message, type, html, container) {
     var toast = document.createElement("div");
     toast.classList.add("toast");
     if( html ) toast.innerHTML = message;
     else toast.innerText = message;
-    var appendElement = document.querySelector(".black-background");
+    var appendElement = container || document.querySelector(".black-background");
     if( !appendElement && (document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement) ) appendElement = document.querySelector(".screencast-wrapper");
     if( !appendElement ) appendElement = document.body;
     appendElement.appendChild(toast);
@@ -8882,7 +9005,7 @@ function createToast(message, type, html) {
         setTimeout( function() { // Timeout until hiding
             toast.classList.remove("toast-shown");
             setTimeout( function() { // Timeout until removing
-                toast.parentElement.removeChild(toast);
+                toast.remove();
             }, 500 ); // Make sure this matches the css
         }, 4000 )
     }, 0 ); // Set timeout to add the opacity transition
@@ -9545,7 +9668,7 @@ function releaseScreencastControllers() {
     currentConnectedVirtualControllers = 0;
 }
 
-function captureGamepadBinding(form, pad, index, now) {
+function captureGamepadBinding(form, pad, index, now, single) {
     var input = document.activeElement;
     if( !input || !form.contains(input) ) return;
     var label = input.parentElement;
@@ -9574,6 +9697,7 @@ function captureGamepadBinding(form, pad, index, now) {
     } else {
         input.value = keys.find(key => /^\d+$/.test(key)) || keys[0];
     }
+    if( single ) return true;
     var inputs = Array.from(form.querySelectorAll("input:not(#ez-profile-input):not([type='checkbox'])"));
     focusNextInput(inputs[inputs.indexOf(input) + 1]);
 }
@@ -9736,13 +9860,17 @@ function manageGamepadInput() {
     try {
         var gamepads = getClientGamepads(null);
         var focused = document.hasFocus();
-        var isScreencast = focused && document.querySelector(".screencast-wrapper");
+        // Browser Controls has a video preview, but no forwarded controller.
+        var isScreencast = focused && document.querySelector(".screencast-wrapper") &&
+            !document.querySelector(".modal #browser-controls-form");
         var isJoypadConfigForm = focused && document.querySelector("#joypad-config-form");
         var isMedia = focused && document.querySelector(".modal #remote-media-form");
         var now = performance.now();
         powerOffTvOnDisconnect(gamepads, focused && !document.hidden, now);
         gamepads = gamepads || [];
         wakeTvOnControllerPress(gamepads, now);
+        var navigation = window.padNavigation;
+        if( navigation ) navigation.poll(gamepads, focused, !gameInputActive && !isScreencast && !isMedia);
         if( pendingDpadAxis ) {
             var pendingPad = gamepads[pendingDpadAxis.index];
             if( !isJoypadConfigForm || pendingDpadAxis.input !== document.activeElement ||
@@ -9814,6 +9942,7 @@ function manageGamepadInput() {
             // Check the gamepad's buttons
             // First we will determine what buttons are pressed, then we will use those buttons
             for( var j=0; j<gp.buttons.length; j++ ) {
+                if( isScreencast && navigation && navigation.consumed(i, j) ) continue;
                 if( ( !gamepadButtonsDown[i][j] && buttonPressed(gp.buttons[j]) ) || ( gamepadButtonsDown[i][j] && !buttonPressed(gp.buttons[j]) ) ) {
                     if( !gamepadButtonsDown[i][j] ) {
                         gamepadButtonsDown[i][j] = true;
@@ -9873,6 +10002,7 @@ function manageGamepadInput() {
                 delete profileTaps[i];
                 continue;
             }
+            var menuMap = navigation && (isMenu || isMedia) ? navigation.bindings(gp) : joyMapping;
             // Handle the menu controls
             if( isMenu ) {
                 // On return, ignore only the controls carried over from the game.
@@ -9884,9 +10014,9 @@ function manageGamepadInput() {
                     for( var key of heldGameInputs[i] ) delete gamepadButtonsPressed[i][key];
                     if( !heldGameInputs[i].length ) delete heldGameInputs[i];
                 }
-                // See this helpful image for mappings: https://www.html5rocks.com/en/tutorials/doodles/gamepad/gamepad_diagram.png
+                if( navigation && navigation.handle(gp, i, now, true) ) continue;
                 // A or Start - launch a game (no need to quit a game, since they should have escape mapped to a key so they can go back to the menu)
-                var launchButtons = (joyMapping.A || []).concat(joyMapping.Start || []);
+                var launchButtons = (menuMap.A || []).concat(menuMap.Start || []);
                 if( launchButtons.some(button => gamepadButtonsPressed[i][button]) ) {
                     heldMenuLaunches[i] = activateMenuItem(i, document.querySelector(".system.selected .game.selected"), true);
                     continue;
@@ -9900,15 +10030,16 @@ function manageGamepadInput() {
                     }
                 }
                 // Double-tap R or L to cycle autoload profiles.
-                if( joyMapping["R"] && joyMapping["R"].filter(el => gamepadButtonsPressed[i][el]).length && 
-                    (!(joyMapping["Select"]) || !(joyMapping["Select"].filter(el => gamepadButtonsDown[i][el]).length)) ) {
+                if( menuMap.R && menuMap.R.some(el => gamepadButtonsPressed[i][el]) &&
+                    !(menuMap.Select && menuMap.Select.some(el => gamepadButtonsDown[i][el])) ) {
                     handleProfileTap(i, false, now);
                 }
-                else if( joyMapping["L"] && joyMapping["L"].filter(el => gamepadButtonsPressed[i][el]).length ) {
+                else if( menuMap.L && menuMap.L.some(el => gamepadButtonsPressed[i][el]) ) {
                     handleProfileTap(i, true, now);
                 }
-                moveGamepadMenu(i, now);
+                moveGamepadMenu(i, now, menuMap);
             }
+            else if( navigation && navigation.handle(gp, i, now, false) ) continue;
             else if( isJoypadConfigForm && !focusInterval ) {
                 captureGamepadBinding(isJoypadConfigForm, gp, i, now);
             }
@@ -9920,7 +10051,8 @@ function manageGamepadInput() {
                     if( !gamepadButtonsDown[i][16] ) isMedia.remoteModeHome(i, false);
                 }
                 // A or Start - will pause/play
-                if( (joyMapping["A"] && joyMapping["A"].filter(el => gamepadButtonsPressed[i][el]).length) || (joyMapping["Start"] && joyMapping["Start"].filter(el => gamepadButtonsPressed[i][el]).length) ) {
+                if( (menuMap.A && menuMap.A.some(el => gamepadButtonsPressed[i][el])) ||
+                    (menuMap.Start && menuMap.Start.some(el => gamepadButtonsPressed[i][el])) ) {
                     var video = document.querySelector(".modal #remote-media-form video");
                     if( video.paused ) {
                         video.play();
@@ -9931,13 +10063,13 @@ function manageGamepadInput() {
                 }
 
                 // Select will go full screen
-                if( joyMapping["Select"] && joyMapping["Select"].filter(el => gamepadButtonsPressed[i][el]).length ) {
+                if( menuMap.Select && menuMap.Select.some(el => gamepadButtonsPressed[i][el]) ) {
                     fullscreenRemoteMedia();
                 }
 
                 // Right trigger will go to next
-                if( joyMapping["R2"] && joyMapping["R2"].filter(el => gamepadButtonsPressed[i][el]).length ) playNextMedia(1);
-                if( joyMapping["L2"] && joyMapping["L2"].filter(el => gamepadButtonsPressed[i][el]).length ) playNextMedia(-1);
+                if( menuMap.R2 && menuMap.R2.some(el => gamepadButtonsPressed[i][el]) ) playNextMedia(1);
+                if( menuMap.L2 && menuMap.L2.some(el => gamepadButtonsPressed[i][el]) ) playNextMedia(-1);
             }
         }
         if( menuReady ) sampleHeldGameInputs = false;
@@ -9976,13 +10108,13 @@ function shouldRepeatMenuMove(state, direction, now) {
     return true;
 }
 
-function moveGamepadMenu(index, now) {
+function moveGamepadMenu(index, now, mapping = joyMapping) {
     var repeat = gamepadMenuRepeats[index];
     if( !repeat ) repeat = gamepadMenuRepeats[index] = {save: {}, move: {}};
     var down = gamepadButtonsDown[index];
     var ignored = heldGameInputs[index];
     function held(control) {
-        return joyMapping[control] && joyMapping[control].some(key => down[key] && !(ignored && ignored.includes(String(key))));
+        return mapping[control] && mapping[control].some(key => down[key] && !(ignored && ignored.includes(String(key))));
     }
 
     var save = null;
@@ -10470,6 +10602,10 @@ function emitScreencastInput(path, body, ack) {
         if( home ? body.event.value : body.down ) Promise.resolve().then(function() {
             if( shadowViewer === viewer ) closeModal(true);
         });
+        return;
+    }
+    if( viewer.guest && path !== "/screencast/gamepad" ) {
+        if( ack ) ack();
         return;
     }
     var message = { path: path, body: body };

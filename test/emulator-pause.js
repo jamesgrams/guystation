@@ -41,12 +41,12 @@ async function run() {
 
     // A game or browser title can change while a hardware Home event waits for
     // window focus, including when the menu was already visible.
-    let stopped = 0, focused = 0, keyboardsClosed = 0;
+    let stopped = 0, focused = 0;
     const inputStates = [];
     Object.assign(context, {
         currentEmulator: true, currentSystem: "browser", currentGameStart: 10, dedicatedMenuWindow: true,
         isBrowserOrClone: system => system === "browser", browsePage: null,
-        stopFullscreenChecks() {}, menuPageIsActive: async () => true, blankOnboardInstance() { keyboardsClosed++; }, syncPipWindow() {},
+        stopFullscreenChecks() {}, menuPageIsActive: async () => true, syncPipWindow() {},
         menuPage: {isClosed: () => false, bringToFront: async () => { focused++; },
             evaluate: async (fn, active) => inputStates.push(active)},
         pauseRemoteMedia() {}, stopUpdatePlaytime() { stopped++; context.recordCurrentPlaytime = null; },
@@ -64,9 +64,9 @@ async function run() {
     await context.goHome();
     assert.strictEqual(context.currentGameStart, null);
     assert.strictEqual(stopped, 1);
-    assert.strictEqual(keyboardsClosed, 1);
+    assert.strictEqual(focused, 1);
 
-    // A queued final write may finish after the next game opens its keyboard.
+    // A queued final write may finish after the next game takes focus.
     context.recordCurrentPlaytime = () => {};
     context.stopUpdatePlaytime = async () => {
         context.currentEmulator = original;
@@ -75,7 +75,7 @@ async function run() {
     };
     assert.strictEqual((await context.goHome()).didPause, false);
     assert.strictEqual(context.currentGameStart, 30);
-    assert.strictEqual(keyboardsClosed, 1);
+    assert.strictEqual(focused, 2);
 
     // Escape during DOSBox startup can reach Home before the game takes focus.
     const dos = { pid: 84, menuRequested: false };

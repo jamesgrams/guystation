@@ -553,19 +553,32 @@ async function checkSharedRemotes(page, roku, lg) {
     }
 }
 
+async function tapRemote(page, selector, command) {
+    const response = page.waitForResponse(res => res.url().endsWith("/tv-remote") &&
+        JSON.parse(res.request().postData()).action === command.action);
+    await page.tap(selector);
+    const result = await response;
+    assert(result.ok(), await result.text());
+    assert.deepStrictEqual(JSON.parse(result.request().postData()), command);
+    return result.json();
+}
+
+const keyboardButton = '.tv-toolbar [aria-label="Keyboard"]';
+const keyboardKey = key => '#pad-keyboard [data-key="' + key + '"]';
+async function openRemoteKeyboard(page, target) {
+    await page.waitForSelector(keyboardButton + ":enabled");
+    await page.tap(keyboardButton);
+    await page.waitForSelector(keyboardKey("Done"), {visible: true});
+    assert(await page.$eval("#pad-keyboard", el => el.scrollWidth <= el.clientWidth && el.offsetWidth <= innerWidth),
+        "The live keyboard should fit the phone");
+    return key => tapRemote(page, keyboardKey(key), {id: "guystation", action: "key", key, target});
+}
+
 async function checkTvRemotes(page, station, host) {
     await page.setViewport({width: 390, height: 844, isMobile: true, hasTouch: true});
     await page.reload();
     await page.waitForSelector(".player-wrapper");
-    async function press(action, id) {
-        const response = page.waitForResponse(res => res.url().endsWith("/tv-remote") &&
-            JSON.parse(res.request().postData()).action === action);
-        await page.tap('[data-command="' + action + '"]');
-        const result = await response;
-        assert(result.ok());
-        assert.deepStrictEqual(JSON.parse(result.request().postData()), {action, id});
-        return result.json();
-    }
+    const press = (action, id) => tapRemote(page, '[data-command="' + action + '"]', {action, id});
     await page.tap(".player-wrapper");
     await page.waitForFunction(() => document.querySelector("#functions").getBoundingClientRect().right <= innerWidth);
     await page.tap("#tv-remotes");
@@ -575,6 +588,7 @@ async function checkTvRemotes(page, station, host) {
     assert.deepStrictEqual(await page.evaluate(() => tvRemotes.list()), []);
     assert.strictEqual(await page.$('[aria-label="Edit Remote"]'), null);
     assert(await page.$('[data-command="playPause"]:disabled'));
+    assert(await page.$(keyboardButton + ":disabled"));
     assert.strictEqual(await page.$$eval(".tv-pad button:disabled", buttons => buttons.length), 5);
     assert(await page.$eval(".modal", el => el.scrollWidth === el.clientWidth));
     await page.tap('[aria-label="Add Remote"]');
@@ -618,6 +632,18 @@ async function checkTvRemotes(page, station, host) {
     await station.keyboard.press("ArrowUp");
     await station.keyboard.press("Enter");
     assert.strictEqual((await media("playPause")).paused, true);
+    const key = await openRemoteKeyboard(page, "media");
+    assert.strictEqual(await page.$(keyboardKey("Text")), null, "Only Browser has a text field to type into");
+    assert.strictEqual((await key("m")).volume, 0);
+    assert.strictEqual(await station.$eval("#remote-media-form video", video => video.volume), 0);
+    assert.strictEqual((await key("m")).volume, 1);
+    assert.strictEqual((await key("ArrowDown")).volume, 0.95);
+    assert.strictEqual((await key("ArrowUp")).volume, 1);
+    assert.strictEqual((await key("Space")).paused, false);
+    assert.strictEqual((await key("Enter")).paused, true);
+    await page.tap(keyboardKey("Done"));
+    await page.waitForSelector("#pad-keyboard", {hidden: true});
+    assert.strictEqual(await selectedRemote(), "guystation");
     assert.strictEqual((await media("next")).title, "Second");
     assert.strictEqual((await media("previous")).title, "First");
     await station.evaluate(() => minimizeRemoteMedia());
@@ -626,7 +652,7 @@ async function checkTvRemotes(page, station, host) {
     const initial = await selected();
     assert.strictEqual((await media("up")).volume, 0.05);
     assert.strictEqual(await selected(), initial);
-    await checkBrowserMediaRemote(station, host, media);
+    await checkBrowserMediaRemote(page, station, host, media);
     await page.evaluate(() => tvRemotes.refresh());
     assert.strictEqual(await page.evaluate(() => localStorage.guystationLastRemote), "guystation");
     await page.tap('[aria-label="Add Remote"]');
@@ -638,6 +664,7 @@ async function checkTvRemotes(page, station, host) {
     await page.waitForSelector(".tv-toolbar");
     const roku = await page.evaluate(() => tvRemotes.list().find(r => r.type === "roku"));
     assert.strictEqual(roku.name, "Den");
+    assert.strictEqual(await page.$(keyboardButton), null);
     await press("volumeUp", roku.id);
     await page.tap('[aria-label="Add Remote"]');
     await page.select("#tv-type", "webos");
@@ -648,6 +675,7 @@ async function checkTvRemotes(page, station, host) {
     assert.strictEqual(await page.$eval(".tv-numbers", el => el.offsetHeight), 0);
     const lg = await page.evaluate(() => tvRemotes.list().find(r => r.type === "webos"));
     assert.strictEqual(lg.mac, "10:20:30:40:50:60");
+    assert.strictEqual(await page.$(keyboardButton), null);
     await press("select", lg.id);
     await page.select(".tv-toolbar select", roku.id);
     assert(await page.$('[data-command="playPause"]'));
@@ -691,7 +719,7 @@ async function checkTvRemotes(page, station, host) {
     await checkSharedRemotes(page, roku, lg);
 }
 
-async function checkBrowserMediaRemote(station, host, media) {
+async function checkBrowserMediaRemote(page, station, host, media) {
     const tab = await station.browserContext().newPage();
     try {
         await tab.setContent("<button>Watch</button>");
@@ -714,6 +742,40 @@ async function checkBrowserMediaRemote(station, host, media) {
         }
         assert.deepStrictEqual(await tab.evaluate(() => window.keys), events);
         assert.strictEqual(await tab.$eval("button", button => button.textContent), "Watching");
+        await tab.evaluate(() => {
+            document.body.appendChild(document.createElement("input")).type = "search";
+            document.querySelector("button").focus();
+        });
+        const target = "browser:10";
+        const key = await openRemoteKeyboard(page, target);
+        const text = () => tab.$eval("input", input => input.value);
+        await key("Tab");
+        await key("m");
+        await page.tap(keyboardKey("Shift"));
+        await key("M");
+        await page.tap(keyboardKey("#+="));
+        await key("!");
+        assert.strictEqual(await text(), "mM!");
+        await key("Backspace");
+        await key("Space");
+        for (const code of ["Tab", "KeyM", "KeyM", "Digit1", "Backspace", "Space"]) {
+            events.push(["keydown", code], ["keyup", code]);
+        }
+        assert.deepStrictEqual(await tab.evaluate(() => window.keys), events);
+        assert.strictEqual(await text(), "mM ");
+        await page.tap(keyboardKey("Text"));
+        await page.waitForSelector("#pad-keyboard-draft", {visible: true});
+        await page.tap(keyboardKey("a"));
+        await page.tap(keyboardKey("Space"));
+        await page.focus("#pad-keyboard-draft");
+        await page.keyboard.sendCharacter("Café 🎬");
+        const draft = "a Café 🎬";
+        assert.strictEqual(await page.$eval("#pad-keyboard-draft", el => el.value), draft);
+        assert.strictEqual(await text(), "mM ", "Draft edits must stay on the phone until Send");
+        await tapRemote(page, keyboardKey("Send"), {id: "guystation", action: "text", text: draft, target});
+        await page.waitForSelector("#pad-keyboard", {hidden: true});
+        assert.strictEqual(await text(), "mM " + draft);
+        assert.strictEqual(await station.$eval("#remote-media-placeholder video", video => video.volume), 0.05);
         host.pendingGameLaunches = 1;
         assert.strictEqual((await media("left")).active, false);
         host.pendingGameLaunches = 0;
@@ -722,6 +784,18 @@ async function checkBrowserMediaRemote(station, host, media) {
         await host.sendMediaCommand("right");
         assert.deepStrictEqual(await tab.evaluate(() => window.keys), events);
         host.currentGameStart = 11;
+        // A delayed tap or draft from the previous Browser session must
+        // never reach the next game, even if the same tab was reused.
+        for (const payload of [{action: "key", key: "m"}, {action: "text", text: "stale"}]) {
+            const stale = await page.evaluate(async body => {
+                const response = await fetch("/tv-remote", {method: "POST", headers: {"Content-Type": "application/json"},
+                    body: JSON.stringify(body)});
+                return {code: response.status, data: await response.json()};
+            }, {id: "guystation", target, ...payload});
+            assert.strictEqual(stale.code, 502);
+            assert.match(stale.data.error, /player changed/i);
+        }
+        assert.strictEqual(await text(), "mM " + draft);
 
         // An iframe can own the video even if the site disables picture-in-picture.
         await tab.setContent(`<iframe srcdoc='<video controls disablepictureinpicture
@@ -771,7 +845,7 @@ async function run() {
         browseTabs: async () => [station, host.tab], isActivePage: async page => page === host.tab
     });
     const source = fs.readFileSync(path.join(__dirname, "../src/index.js"), "utf8");
-    for (const name of ["sendMediaCommand", "isBrowserOrClone", "gameHasInput"]) {
+    for (const name of ["sendMediaCommand", "isBrowserOrClone", "gameHasInput", "sendBrowserText", "browserTextTarget"]) {
         vm.runInContext(source.match(new RegExp("^(?:async )?function " + name + "\\([^]*?^\\}", "m"))[0], host);
     }
     // Use the real shared list and notification path, substituting only the TVs.

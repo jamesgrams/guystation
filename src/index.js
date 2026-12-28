@@ -314,8 +314,11 @@ const ENSURE_MUTE_TIMEOUT_TIME = 6000;
 const LEFT = "left";
 const RIGHT = "right";
 const BROWSER_GAMEPAD_PATH = "browser-gamepad.json";
-const LAUNCH_ONBOARD_COMMAND = "onboard";
-const ENSURE_FLOAT_ONBOARD_COMMAND = "gsettings set org.onboard.window docking-enabled false";
+// Pass the menu's keyboard straight to Puppeteer. Browser games don't need
+// to fetch GuyStation assets or allow external scripts in their page policy.
+const browserGamepadScript = `(${startBrowserGamepadCursor})(${require("../assets/pad-keyboard")},
+    ${JSON.stringify(fs.readFileSync(path.join(__dirname, "../assets/pad-keyboard.css"), "utf8"))},
+    ${browserTextTarget}, ${JSON.stringify(GOOGLE_SEARCH_URL)})`;
 const SIGTERM = 'SIGTERM';
 const INSTALLSHIELD = "InstallShield Installation Information";
 const COMMON_FILES = "Common Files";
@@ -515,7 +518,6 @@ let needToRefocusPip = false;
 let browserControlsCache = null;
 const browserGamepadBindings = new WeakMap();
 const browserMouseButtonOwners = new Map();
-let onboardInstance = null;
 let currentTwitchRequest = 0;
 let expressStatic = null;
 let expressDynamic = null;
@@ -1883,21 +1885,46 @@ async function getUrl() {
     return Promise.resolve(browsePage.url());
 }
 
-/**
- * Blank the Onboard keyboard instance.
- * @returns {Promise} A promise containing false.
- */
-async function blankOnboardInstance() {
-    if( onboardInstance ) {
-        try {
-            await execPromise(KILL_COMMAND + onboardInstance.pid);
-            onboardInstance = null;
-        }
-        catch(err) {
-            console.log(err);
-        }
+// Runs in Chrome. Follow focus through web components and same-origin frames.
+function browserTextTarget(checkOnly = false) {
+    // The keyboard deliberately keeps its draft inside a closed shadow root.
+    // Check focus without exposing the draft or its contents to the page.
+    if( checkOnly && typeof document.guystationDraftFocused === "function" && document.guystationDraftFocused() ) {
+        return document.hasFocus();
     }
-    Promise.resolve(false);
+    let target = document.activeElement;
+    while( target ) {
+        const child = target.shadowRoot || (target.tagName === "IFRAME" && target.contentDocument);
+        if( !child || !child.activeElement ) break;
+        target = child.activeElement;
+    }
+    if( !target || target.disabled || target.readOnly || !(target.isContentEditable ||
+        target.tagName === "TEXTAREA" || (target.tagName === "INPUT" &&
+        /^(text|search|email|url|tel|password|number)$/.test(target.type))) ) target = null;
+    return checkOnly ? !!target && document.hasFocus() : target;
+}
+
+// Send one Unicode edit to the focused page. Never type into an OS window,
+// another game, a paused Browser session or a Shadow Launch tab.
+async function sendBrowserText(text, stillViewing = () => true) {
+    if( typeof text !== "string" || !text.length || text.length > 16384 ) return "Enter between 1 and 16,384 characters.";
+    const started = currentGameStart;
+    const active = () => stillViewing() && !pendingGameLaunches && currentGameStart === started && isBrowserOrClone(currentSystem) && gameHasInput();
+    if( !active() ) return "Open a Browser game first.";
+    try {
+        for( const page of await browseTabs() ) {
+            if( !await isActivePage(page) ) continue;
+            for( const frame of page.frames() ) {
+                if( !await frame.evaluate(browserTextTarget, true).catch(() => false) ) continue;
+                if( !await isActivePage(page) || !active() ) break;
+                await page.keyboard.sendCharacter(text);
+                return false;
+            }
+        }
+    } catch(err) {
+        return "Could not send text. Select the field again.";
+    }
+    return "Select a text field on the web page first.";
 }
 
 /**
@@ -1918,7 +1945,7 @@ async function addGamepadControls( page ) {
         browserGamepadBindings.set(page, bindings);
     }
     await bindings;
-    await page.evaluate(startBrowserGamepadCursor);
+    await page.evaluate(browserGamepadScript);
 
     async function bindActions() {
         let mouseGeneration = 0;
@@ -1976,19 +2003,10 @@ async function addGamepadControls( page ) {
             return Promise.resolve(false);
         });
 
-        // toggle keyboard
-        await page.exposeFunction( "guystationToggleKeyboard", async () => {
-            if( onboardInstance ) {
-                await blankOnboardInstance();
-            }
-            else {
-                onboardInstance = proc.spawn( LAUNCH_ONBOARD_COMMAND, {detached: true, stdio: 'ignore'} );
-                onboardInstance.on('exit', blankOnboardInstance);
-                await execPromise(ENSURE_FLOAT_ONBOARD_COMMAND);
-            }
-
-            return Promise.resolve(false);
-        } );
+        // Some searches listen for a real Enter key instead of a form submission.
+        await page.exposeFunction("guystationBrowserEnter", async () => {
+            if( !page.isClosed() && await page.evaluate(browserTextTarget, true) ) await page.keyboard.press("Enter");
+        });
 
         // switch tabs
         await page.exposeFunction( "guystationSwitchTab", async (forward) => {
@@ -2009,21 +2027,22 @@ async function addGamepadControls( page ) {
         await page.exposeFunction( "guystationGetJoyMapping", () => {
             return browserControlsCache;
         } );
-        await page.evaluateOnNewDocument(startBrowserGamepadCursor);
+        await page.evaluateOnNewDocument(browserGamepadScript);
     }
 
 }
 
 // Runs in each Browser game's main document.
-async function startBrowserGamepadCursor() {
+async function startBrowserGamepadCursor(createKeyboard, styles, textTarget, searchUrl) {
     if( window !== window.top || document.guystationSetBrowserMapping ) return;
     const previousButtons = new Map();
     const streamShoulders = new Map();
     const cursorMotion = new Map();
     const scrollMotion = new Map();
     let forwardingToSwitch = false;
-    let joyMapping;
+    let joyMapping, keyboard, typing;
     function resetInput() {
+        if( keyboard ) keyboard.cancel();
         previousButtons.clear();
         streamShoulders.clear();
         cursorMotion.clear();
@@ -2041,8 +2060,96 @@ async function startBrowserGamepadCursor() {
         delete document.guystationSetBrowserMapping;
         throw err;
     }
+    keyboard = createKeyboard(styles);
+    document.guystationDraftFocused = keyboard.draftFocused;
     window.addEventListener("blur", resetInput);
-    window.addEventListener("gamepaddisconnected", resetInput);
+    window.addEventListener("gamepaddisconnected", event => {
+        if( typing && event && event.gamepad && event.gamepad.index !== typing.index ) return;
+        return resetInput();
+    });
+
+    function openKeyboard(pad, index) {
+        const target = textTarget();
+        const rich = target && target.isContentEditable;
+        const selection = rich && target.ownerDocument.getSelection();
+        const range = selection && selection.rangeCount && target.contains(selection.anchorNode) &&
+            target.contains(selection.focusNode) && selection.getRangeAt(0).cloneRange();
+        const field = rich ? document.createElement("textarea") : target || document.createElement("input");
+        const options = {target};
+        if( !target ) {
+            options.title = "Search or enter a web address";
+            options.done = "Go";
+        } else if( rich ) {
+            // Insert at the original caret. Replacing the editor's entire
+            // textContent would discard its formatting, links and mentions.
+            field.value = range ? range.toString() : "";
+            options.title = "Insert text";
+        } else {
+            options.enter = true;
+        }
+        options.apply = (value, enter, start, end) => {
+            if( !target ) {
+                const query = value.trim();
+                if( !query ) return;
+                let url;
+                try {
+                    if( /^https?:\/\//i.test(query) ) url = new URL(query);
+                    else if( /^(?:localhost|[\w-]+(?:\.[\w-]+)+)(?::\d+)?(?:[/?#]|$)/i.test(query) ) {
+                        url = new URL("https://" + query);
+                    }
+                } catch(err) { /* Treat an incomplete address as a search. */ }
+                location.assign(url ? url.href : searchUrl + encodeURIComponent(query));
+                return;
+            }
+            if( !target.isConnected || target.disabled || target.readOnly ) return;
+            target.focus({preventScroll: true});
+            if( textTarget() !== target ) return;
+            if( rich ) {
+                if( range ) {
+                    if( range.toString() === value ) return;
+                    selection.removeAllRanges();
+                    selection.addRange(range);
+                }
+                target.ownerDocument.execCommand("insertText", false, value);
+                return;
+            }
+            if( target.value !== value ) {
+                // Web frameworks can install a value setter on the instance.
+                // Use Chrome's own setter so the following edit is observed.
+                const view = target.ownerDocument.defaultView;
+                const type = target.tagName === "TEXTAREA" ? view.HTMLTextAreaElement : view.HTMLInputElement;
+                Object.getOwnPropertyDescriptor(type.prototype, "value").set.call(target, value);
+                target.dispatchEvent(new view.InputEvent("input", {bubbles: true, composed: true, inputType: "insertReplacementText"}));
+                target.dispatchEvent(new view.Event("change", {bubbles: true}));
+            }
+            if( target.selectionStart != null ) target.setSelectionRange(start, end);
+            if( enter && textTarget() === target ) guystationBrowserEnter().catch(() => {});
+        };
+        if( keyboard.open(field, () => {
+            typing = null;
+            previousButtons.clear();
+        }, options) ) {
+            typing = {index, map: keyboard.bindings(pad, joyMapping)};
+            cursorMotion.clear();
+            scrollMotion.clear();
+            streamShoulders.clear();
+            return guystationReleaseMouse();
+        }
+    }
+
+    function typeWithPad(current, previous) {
+        const held = (key, state) => (typing.map[key] || []).some(button => state.has(String(button)));
+        const action = ["A", "B", "X", "Y", "Start", "L", "R"].find(key => held(key, current) && !held(key, previous));
+        if( action ) return keyboard.press(action);
+        const axes = {Left: "Axis X-", Right: "Axis X+", Up: "Axis Y-", Down: "Axis Y+"};
+        const direction = Object.keys(axes).find(key => held(key, current) || held(axes[key], current));
+        const now = performance.now();
+        if( direction && (direction !== typing.direction || now >= typing.repeat) ) {
+            keyboard.press(direction);
+            typing.repeat = now + (direction === typing.direction ? 95 : 300);
+        }
+        typing.direction = direction;
+    }
 
     function heldButtons(pad) {
         const held = new Set();
@@ -2092,6 +2199,12 @@ async function startBrowserGamepadCursor() {
 
     async function handlePad(pad, index) {
         const current = heldButtons(pad);
+        if( typing ) {
+            if( typing.index !== index ) return;
+            const previous = previousButtons.get(index) || current;
+            previousButtons.set(index, current);
+            return typeWithPad(current, previous);
+        }
         // EZ Config can bind either buttons or signed axes to any direction.
         function strength(...keys) {
             let value = 0;
@@ -2125,7 +2238,7 @@ async function startBrowserGamepadCursor() {
 
         if( pressed("R") || pressed("L") ) return guystationSwitchTab(pressed("R"));
         if( pressed("R2") || pressed("L2") ) return guystationNavigate(pressed("R2"));
-        if( pressed("X") ) return guystationToggleKeyboard();
+        if( pressed("X") ) return openKeyboard(pad, index);
 
         const [scrollX, scrollY] = motionDelta(scrollMotion, index,
             strength("Axis X2+") - strength("Axis X2-"), strength("Axis Y2+") - strength("Axis Y2-"), 1600);
@@ -2151,6 +2264,7 @@ async function startBrowserGamepadCursor() {
             }
             const getPads = navigator.getGamepads || navigator.webkitGetGamepads;
             const pads = !forwardingToSwitch && getPads && document.hasFocus() ? getPads.call(navigator) : [];
+            if( typing && !pads[typing.index] ) await resetInput();
             for( let i = 0; i < pads.length; i++ ) {
                 if( !pads[i] || !pads[i].buttons ) {
                     previousButtons.delete(i);
@@ -3565,7 +3679,6 @@ async function quitGame(keepMediaPlayer = false) {
         }
         else if( browsePage && !browsePage.isClosed() ) {
             await closeBrowseTabs(); // this will call blankCurrentGame unlike for media and non-browser games
-            // that's why we don't need close onboard instance in quit game
         }
         currentEmulator = null;
         currentGame = null;
@@ -3607,7 +3720,6 @@ async function blankCurrentGame() {
     await stopUpdatePlaytime();
     await syncMenuInput();
 
-    await blankOnboardInstance();
     await disableQuitMotionDetectGameOnIdle();
     updateTwitchStream();
     await ensureProperResolution(); // need this here in case we quit the game without calling quitGame
@@ -5291,22 +5403,32 @@ async function resumeGame() {
 // on the host device when launched either locally or remotely. As such, we manipulate the menuPage JavaScript
 // to pull up the remote media function on the host device.
 
-async function sendMediaCommand(action) {
+async function sendMediaCommand(action, value, target) {
     if( !menuPage || menuPage.isClosed() ) throw new Error(ERROR_MESSAGES.menuPageClosed);
+    const started = currentGameStart;
+    const inBrowser = isBrowserOrClone(currentSystem) && gameHasInput();
+    const player = inBrowser ? "browser:" + started : "media";
+    if( target !== undefined && target !== player ) throw new Error("The player changed. Reopen the keyboard.");
+    if( action === "text" ) {
+        const error = await sendBrowserText(value);
+        if( error ) throw new Error(error);
+        return {sent: true};
+    }
     try {
         if( pendingGameLaunches ) return {active: false};
-        if( isBrowserOrClone(currentSystem) && gameHasInput() ) {
-            const started = currentGameStart;
+        if( inBrowser ) {
             for( const page of await browseTabs() ) {
                 if( !await isActivePage(page) ) continue;
-                return await controlBrowserMedia(page, currentGame, action, () =>
+                const state = await controlBrowserMedia(page, currentGame, action, () =>
                     !pendingGameLaunches && currentGameStart === started && isBrowserOrClone(currentSystem) &&
-                    gameHasInput() && isActivePage(page));
+                    gameHasInput() && isActivePage(page), value);
+                if( state.active ) state.target = player;
+                return state;
             }
             return {active: false};
         }
         // Minimized media still accepts controls without routing keys to the menu.
-        return await menuPage.evaluate(command => controlStationMedia(command), action);
+        return await menuPage.evaluate((command, key) => controlStationMedia(command, key), action, value);
     } catch(err) {
         throw new Error("Could not control the GuyStation media player. Try again.");
     }
@@ -5530,7 +5652,6 @@ async function goHome(temporary = false) {
     await stopUpdatePlaytime();
     if( emulator !== currentEmulator || recordCurrentPlaytime !== null ) return { didPause: false };
     if( !temporary ) await syncMenuInput();
-    await blankOnboardInstance();
     await syncPipWindow();
 
     return Promise.resolve( { "didPause": needsPause } );
@@ -6709,6 +6830,7 @@ let feedStream = false;
 io.on('connection', function(socket) {
     shadowLaunch.attach(socket);
     socket.emit("shadow-systems", shadowLaunch.supportedSystems);
+    socket.emit("shadow-players", shadowLaunch.playerCounts);
     socket.emit("shadow-locks", shadowLaunch.locks());
     socket.emit("shadow-game", shadowLaunch.currentGame());
     socket.emit("switch2-controller-active", switch2Stream.isActive());
@@ -6802,6 +6924,17 @@ io.on('connection', function(socket) {
         pointer.pending = pointer.pending.then(() => applyScreencastPointer(socket.id, pointer, event))
             .catch(err => console.log(err.message));
         if( ack ) pointer.pending.then(() => ack());
+    });
+    // Order a draft with its viewer's clicks. A separate HTTP request could
+    // otherwise insert the draft into the field selected before the last tap.
+    socket.on("/browser/text", function(text, ack) {
+        if( typeof ack !== "function" ) return;
+        const pointer = screencastPointers.get(socket.id);
+        if( !pointer ) return ack("Wait for the Browser preview to connect.");
+        const started = currentGameStart;
+        const stillViewing = () => screencastPointers.get(socket.id) === pointer && currentGameStart === started;
+        pointer.pending = pointer.pending.then(() => sendBrowserText(text, stillViewing))
+            .then(ack, () => ack("Could not send text to the browser."));
     });
     socket.on("disconnect", () => {
         stopScreencastPointer(socket.id);

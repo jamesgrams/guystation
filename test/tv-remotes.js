@@ -18,11 +18,12 @@ async function run() {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "guystation-tvs-"));
     const file = path.join(dir, "remotes.json");
     let changes = 0;
-    const mediaCalls = [];
+    const mediaCalls = [], mediaInputs = [];
     const mediaState = {title: "Film", paused: true, volume: 0.6};
     let mediaError;
-    const launch = () => createTvRemoteRouter(file, () => { changes++; }, undefined, async action => {
+    const launch = () => createTvRemoteRouter(file, () => { changes++; }, undefined, async (action, value) => {
         mediaCalls.push(action);
+        if( action === "key" || action === "text" ) mediaInputs.push([action, value]);
         if( mediaError ) throw mediaError;
         return mediaState;
     });
@@ -142,6 +143,29 @@ async function run() {
             assert.deepStrictEqual(JSON.parse(response.text), mediaState);
         }
         assert.deepStrictEqual(mediaCalls, actions);
+        const keyboard = (action, value) => ({...media(action), [action]: value});
+        assert.strictEqual((await post(keyboard("key", "m"), "https://example.org")).code, 403);
+        for( const key of [undefined, null, false, 77, ["m"], {}, "", " ", "\r", "m\n", "é", "Escape", "Control",
+            "Meta", "F11", "Control+w", "constructor", "__proto__", "not a key"] ) {
+            assert.strictEqual((await post(keyboard("key", key))).code, 400, "Invalid remote key " + JSON.stringify(key));
+        }
+        for( const text of [undefined, null, 1, ["abc"], "", "a\tb", "a\nb", "a\rb", "\0", "a\x7f", "\x80", "a\x85b",
+            "\x9f", "a\u2028b", "a\u2029b", "x".repeat(511) + "🐾"] ) {
+            assert.strictEqual((await post(keyboard("text", text))).code, 400, "Invalid remote text " + JSON.stringify(text));
+        }
+        assert.deepStrictEqual(mediaCalls, actions, "rejected input must never reach the station");
+        const printable = Array.from({length: 94}, (_, i) => String.fromCharCode(33 + i));
+        const keys = [...printable, "Space", "Enter", "Tab", "Backspace", "Delete", "Home", "End", "PageUp", "PageDown",
+            "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"];
+        const texts = ["m", "  Café 🎬  ", "x".repeat(510) + "🐾"];
+        for( const [action, values] of [["key", keys], ["text", texts]] ) {
+            for( const value of values ) {
+                const reply = await viaProxy(keyboard(action, value));
+                assert.strictEqual(reply.code, 200, "Remote " + action + " " + JSON.stringify(value));
+                assert.deepStrictEqual(JSON.parse(reply.text), mediaState);
+            }
+        }
+        assert.deepStrictEqual(mediaInputs, [...keys.map(key => ["key", key]), ...texts.map(text => ["text", text])]);
         assert.deepStrictEqual(JSON.parse((await post({action: "list"})).text), {remotes: []});
         assert.strictEqual(fs.existsSync(file), false);
         assert.strictEqual(changes, 0);
@@ -177,6 +201,8 @@ async function run() {
         assert.strictEqual(initial.code, 200);
         const {id} = JSON.parse(initial.text);
         assert(id && id !== tv.id);
+        assert.strictEqual((await post({id, action: "key", key: "m"})).code, 400);
+        assert.strictEqual((await post({id, action: "text", text: "hello"})).code, 400);
         assert(!initial.text.includes(tv.key));
         assert.strictEqual(changes, 1);
         const duplicate = await post({...tv, name: "Another LG", key: "other-key"});

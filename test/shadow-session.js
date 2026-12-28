@@ -200,6 +200,177 @@ function targetWithoutToken() {
     return item;
 }
 
+async function multiplayer() {
+    const workers = [], launches = [], times = [];
+    const manager = createShadowSession({
+        tvSystem: () => "gba", busy: () => false, resolve: async item => item,
+        recordLaunch: async item => launches.push(item), recordTime: async item => times.push(item),
+        guestTimeout: 100,
+        worker() {
+            const child = Object.assign(new EventEmitter(), {connected: true, messages: []});
+            child.send = message => {
+                child.messages.push(message);
+                if (message.type === "launch") setImmediate(() => child.emit("message", {type: "ready"}));
+                if (message.type === "quit") setImmediate(() => child.emit("exit", 0));
+            };
+            workers.push(child);
+            return child;
+        }
+    });
+    const owner = connect(manager), two = connect(manager), three = connect(manager), four = connect(manager), five = connect(manager);
+    const join = (client, n, options) => client.request("shadow-start", {...target, join: true, token: token + n, ...options});
+    function watch(client, n) {
+        client.send("shadow-watch", {token: token + n, waitForVideo: true});
+        client.send("shadow-playing", {token: token + n});
+    }
+    const packet = (controllerNum, code = 0x130) => ({
+        path: "/screencast/gamepad", body: {controllerNum, event: {code, type: 1, value: 1}}
+    });
+    try {
+        assert.strictEqual(manager.playerCounts.wii, 4);
+        assert((await join(two, 2)).missing);
+        assert(!manager.running());
+        assert((await owner.request("shadow-start", target)).ok);
+        owner.send("shadow-watch", {token, waitForVideo: true});
+        assert((await join(two, 2)).missing, "no guests before the first frame");
+        owner.send("shadow-playing", {token});
+        for (const change of [{game: "Other"}, {parents: []}, {system: "snes"}, {token}, {token: "short"}]) {
+            assert((await join(two, 2, change)).error);
+        }
+        assert((await join(owner, 2)).error);
+        const child = workers[0];
+        const sent = type => child.messages.filter(m => m.type === type).map(m => m.data);
+        const second = await join(two, 2, {previousPlayer: 3, player: 3});
+        const {sessionId} = second;
+        assert(sessionId && sessionId !== token);
+        assert.deepStrictEqual(second, {ok: true, player: 1, sessionId});
+        assert.deepStrictEqual(await join(two, 2), second);
+        assert((await join(two, 3)).error, "one pad per device");
+        assert((await join(three, 2)).error, "an active guest token cannot occupy multiple slots");
+        assert.strictEqual((await join(three, 3)).player, 2);
+        assert.strictEqual((await join(four, 4)).player, 3);
+        assert((await join(five, 5)).error);
+        assert.strictEqual(workers.length, 1);
+        assert.strictEqual(launches.length, 1);
+        assert.deepStrictEqual(manager.currentGame(), {system: "wii", game: "Game", parents: ["Folder"]});
+
+        two.send("shadow-watch", {token});
+        two.send("shadow-playing", {token: token + 2});
+        two.send("shadow-signal", {candidate: "early"});
+        two.send("shadow-input", packet(0));
+        assert.strictEqual(sent("watch").length, 1);
+        assert.strictEqual(sent("signal").length, 0);
+        two.send("shadow-watch", {token: token + 2});
+        two.send("shadow-input", packet(0));
+        watch(two, 2);
+        watch(three, 3);
+        watch(four, 4);
+        assert.deepStrictEqual(sent("watch").map(data => data.player), [undefined, 1, 2, 3]);
+        assert.strictEqual(sent("play").length, 1);
+        assert.strictEqual(sent("input").length, 0);
+        const {player, generation} = sent("watch")[1];
+        assert(generation);
+        const peer = {player, generation};
+        owner.send("shadow-signal", {...peer, candidate: "owner"});
+        two.send("shadow-signal", {player: 0, generation: 22, description: "answer"});
+        assert.deepStrictEqual(sent("signal"), [{candidate: "owner"}, {...peer, description: "answer"}]);
+        child.emit("message", {type: "signal", data: {...peer, description: "offer"}});
+        assert.deepStrictEqual(two.events, [["shadow-signal", {description: "offer"}]]);
+        assert(!owner.events.length && !three.events.length);
+
+        // The same device must never become owner, even if it sends the
+        // owner's token in a second request while joined as a guest.
+        assert((await two.request("shadow-start", target)).error);
+        assert((await two.request("shadow-rejoin", {token})).missing);
+        assert((await two.request("shadow-quit", {token})).missing);
+        assert((await two.request("shadow-quit", {token: token + 2})).missing);
+        two.send("shadow-home", {token});
+        two.send("shadow-input", packet(0, 0x13c));
+        two.send("shadow-input", packet(0, "316"));
+        two.send("shadow-input", packet(0, 187));
+        two.send("shadow-input", {path: "/screencast/buttons", body: {buttons: [27, 187], down: true}});
+        await two.request("shadow-input", {path: "/screencast/pointer", body: {button: "left", down: true}});
+        assert.strictEqual(sent("input").length, 0);
+        owner.send("shadow-input", packet(3));
+        for (const guest of [two, three, four]) guest.send("shadow-input", packet(0));
+        assert.deepStrictEqual(sent("input"), [packet(0), packet(1), packet(2), packet(3)]);
+
+        two.send("shadow-home", {token: token + 2});
+        two.send("shadow-input", packet(0));
+        assert.strictEqual(sent("input").length, 4);
+        assert.deepStrictEqual(sent("unwatch"), [peer]);
+        three.send("disconnect");
+        const resume = {resumeOnly: true, sessionId, previousPlayer: 2};
+        assert((await join(three, 3, {...resume, sessionId: "old"})).missing);
+        assert.strictEqual((await join(three, 3, resume)).player, 2, "reconnect keeps the original pad when available");
+        watch(three, 3);
+        assert.strictEqual((await join(five, 5, resume)).player, 1, "otherwise use the next free pad");
+        watch(five, 5);
+        const replacement = sent("watch").slice(-1)[0];
+        assert.notStrictEqual(replacement.generation, generation);
+        child.emit("message", {type: "signal", data: {...peer, description: "stale"}});
+        child.emit("message", {type: "peer-error", data: {...peer, error: "stale"}});
+        assert(!five.events.length);
+        child.emit("message", {type: "peer-error", data: {...replacement, error: "failed"}});
+        assert.deepStrictEqual(five.events, [["shadow-ended", {error: "failed"}]]);
+        assert(!owner.events.length && !times.length && !sent("home").length && !sent("quit").length);
+
+        // An abandoned join and a missing first frame both free their pad.
+        assert.strictEqual((await join(two, 2)).player, 1);
+        four.send("disconnect");
+        assert.strictEqual((await join(four, 4)).player, 3);
+        four.send("shadow-watch", {token: token + 4});
+        await wait(130);
+        assert.match(two.events.slice(-1)[0][1].error, /timed out/);
+        assert.match(four.events.slice(-1)[0][1].error, /timed out/);
+        assert(!three.events.length);
+        assert.strictEqual((await join(two, 2)).player, 1);
+        watch(two, 2);
+        owner.send("shadow-home", {token});
+        assert.deepStrictEqual(three.events, [["shadow-ended", {}]]);
+        assert.deepStrictEqual(two.events.slice(-1)[0], ["shadow-ended", {}]);
+        assert.strictEqual(times.length, 1);
+        assert((await join(four, 4)).missing);
+        owner.send("shadow-watch", {token});
+        assert((await join(four, 4)).ok);
+        watch(four, 4);
+        owner.send("disconnect");
+        assert.deepStrictEqual(four.events.slice(-1)[0], ["shadow-ended", {}]);
+        assert((await owner.request("shadow-start", {token, resumeOnly: true})).ok);
+        owner.send("shadow-watch", {token});
+        assert((await join(five, 5)).ok);
+        assert((await owner.request("shadow-quit", {token})).ok);
+        assert.deepStrictEqual(five.events.slice(-1)[0], ["shadow-ended", {}]);
+        assert((await owner.request("shadow-start", target)).ok);
+        owner.send("shadow-watch", {token});
+        assert((await join(three, 3, resume)).missing, "an old reconnect must not join a new playthrough");
+        const rejoined = await join(three, 3);
+        assert(rejoined.ok);
+        watch(three, 3);
+        // A reconnect can beat the old connection's disconnect event.
+        const fresh = connect(manager);
+        assert.deepStrictEqual(await join(fresh, 3, {...resume, sessionId: rejoined.sessionId, previousPlayer: 1}), rejoined);
+        watch(fresh, 3);
+        three.send("shadow-input", packet(0));
+        three.send("disconnect");
+        fresh.send("shadow-input", packet(0));
+        assert.deepStrictEqual(workers[1].messages.filter(m => m.type === "input").map(m => m.data), [packet(1)]);
+        workers[1].emit("exit", 1);
+        await manager.shutdown();
+        assert.match(fresh.events.slice(-1)[0][1].error, /unexpectedly/);
+
+        for (const system of ["ps1", "nds"]) {
+            assert((await owner.request("shadow-start", {...target, system})).ok);
+            owner.send("shadow-watch", {token});
+            assert.strictEqual(!!(await join(two, 2, {system})).ok, system === "ps1");
+            assert((await join(three, 3, {system})).error);
+            assert((await owner.request("shadow-quit", {token})).ok);
+        }
+    } finally {
+        await manager.shutdown();
+    }
+}
+
 async function switchGames() {
     const next = {token: token + "-next", system: "ngc", game: "Other", parents: []};
     const workers = [], markers = [], launches = [];
@@ -338,7 +509,7 @@ async function resolveCatalog() {
     }
 }
 
-sessions().then(switchGames).then(resolveCatalog).then(() => console.log("Shadow session checks passed")).catch(error => {
+sessions().then(multiplayer).then(switchGames).then(resolveCatalog).then(() => console.log("Shadow session checks passed")).catch(error => {
     console.error(error);
     process.exitCode = 1;
 });

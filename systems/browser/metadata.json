@@ -8,7 +8,13 @@
         "keys": ["Right Click"]
       },
       "X": {
-        "keys": ["Toggle Keyboard"]
+        "keys": ["Open Keyboard"]
+      },
+      "Y": {
+        "keys": ["Keyboard Space"]
+      },
+      "Start": {
+        "keys": ["Keyboard Done"]
       },
       "L": {
         "keys": ["Previous Tab"]

@@ -5,11 +5,14 @@
         <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
         <script src="/assets/socket.io.js"></script>
         <script src="/assets/index.js"></script>
+        <script src="/assets/pad-keyboard.js"></script>
+        <script src="/assets/pad-navigation.js"></script>
         <script src="/assets/tv-remotes.js"></script>
         <script src="/assets/demapper.js"></script>
         <script src="/assets/dog.js"></script>
         <link rel="stylesheet" type="text/css" href="/assets/index.css">
         <link rel="stylesheet" type="text/css" href="/assets/dog.css">
+        <link rel="stylesheet" type="text/css" href="/assets/pad-keyboard.css">
 
         <link rel="apple-touch-icon" sizes="57x57" href="/assets/icons/apple-icon-57x57.png">
         <link rel="apple-touch-icon" sizes="60x60" href="/assets/icons/apple-icon-60x60.png">
@@ -39,7 +42,6 @@
                 <i data-sort="mostRecentPlaytime" class="fas fa-sort-amount-down-alt hidden"></i>
             </div>
             <input tabindex="-1" type="search" id="search" placeholder="Search"/>
-            <button type="button" id="quick-shadow-launch" hidden title="Shadow Launch" aria-label="Shadow Launch"><i class="fas fa-moon" aria-hidden="true"></i></button>
         </div>
         <div id="systems"></div>
         <div id="ip"></div>
@@ -73,9 +75,9 @@
                 <div class="function-title">More</div>
                 <div class="function-row">
                     <button id="joypad-config" title="Configure joypad controls"><i class="fas fa-gamepad"></i></button>
+                    <button id="tv-remotes" title="Remotes" aria-label="Remotes"><i class="tv-remote-icon" aria-hidden="true"></i></button>
                     <button id="browser-controls" title="Control the web browser"><i class="fas fa-globe"></i></button>
                     <button id="messaging" title="Send messages within your network"><i class="fas fa-envelope"></i></button>
-                    <button id="tv-remotes" title="Remotes" aria-label="Remotes"><i class="tv-remote-icon" aria-hidden="true"></i></button>
                 </div>
                 <div class="function-row">
                     <button id="remote-media" title="Access screenshots, video, or audio remotely"><i class="fas fa-compact-disc"></i></button>

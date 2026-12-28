@@ -53,9 +53,7 @@ async function checkShadowMode(page, ready, events) {
         "The viewer must not draw a second cursor over the virtual desktop");
     await page.evaluate(() => notify("shadow-home"));
     await page.waitForFunction(() => !disableMenuControls);
-    for (const id of ["#shadow-launch", "#quick-shadow-launch"]) {
-        assert.strictEqual(await page.$eval(id, el => el.title), "Shadow Launch · Train & Friends");
-    }
+    assert.strictEqual(await page.$eval("#shadow-launch", el => el.title), "Shadow Launch · Train & Friends");
 
     // The second click on the underlying shelf must not dismiss the conflict,
     // resume the wrong game, or fall through to the TV.
@@ -257,6 +255,85 @@ async function checkShadowSwitches(page, ready, events) {
     assert.strictEqual(await page.evaluate(() => sessionStorage.guystationShadow), undefined);
 }
 
+async function checkGuest(page, ready, events) {
+    const first = (await events()).length;
+    await page.evaluate(() => {
+        shadowPlayerCounts = {n64: 4};
+        shadowGame = {system: "n64", game: "Party", parents: ["Group"]};
+        row.dataset.sourceSystem = "n64";
+        row.dataset.game = "Party";
+        row.dataset.parents = parentsArrayToString(["Other"]);
+        updateShadowLaunchButton(row);
+    });
+    assert.strictEqual(await page.$eval("#shadow-launch", button => button.title), "Shadow Launch");
+    await page.evaluate(() => {
+        row.dataset.parents = parentsArrayToString(["Group"]);
+        updateShadowLaunchButton(row);
+        launch();
+    });
+    assert.strictEqual(await page.$eval("#shadow-launch", button => button.title), "Join Shadow Launch");
+    await checkDialog(page, "Joining Party…", ["Cancel"]);
+    const [name, request] = (await events()).pop();
+    assert.strictEqual(name, "shadow-start");
+    assert.deepStrictEqual(request, {system: "n64", game: "Party", parents: ["Group"], token: request.token,
+        join: true, resumeOnly: false});
+    assert.strictEqual(await page.evaluate(() => sessionStorage.guystationShadow), undefined);
+    await page.evaluate(() => started({ok: true, player: 3, sessionId: "match"}));
+    await ready();
+    assert.strictEqual(await page.$eval(".modal #shadow-status", el => el.textContent), "Party · Player 4");
+    assert.strictEqual(await page.$(".modal #shadow-quit"), null);
+    assert(await page.$(".modal #shadow-leave"));
+    await page.keyboard.press("x");
+    await page.evaluate(() => {
+        emitScreencastInput("/screencast/pointer", {x: .2, y: .3});
+        pads.push({id: "guest", mapping: "standard", buttons: [{pressed: true}], axes: []});
+        manageGamepadInput();
+        pads.length = 0;
+        socket.connected = false;
+        notify("disconnect");
+        socket.connected = true;
+        notify("connect");
+    });
+    const inputs = (await events()).slice(first).filter(([event]) => event === "shadow-input").map(([, data]) => data);
+    assert(inputs.some(({body}) => body.event.code === 0x131 && body.controllerNum === 0));
+    assert(inputs.every(data => data.path === "/screencast/gamepad"));
+    assert.deepStrictEqual((await events()).pop(), ["shadow-start",
+        {...request, resumeOnly: true, previousPlayer: 3, sessionId: "match"}]);
+    await page.evaluate(() => started({ok: true, player: 2, sessionId: "match"}));
+    await ready();
+    assert.strictEqual(await page.$eval(".modal #shadow-status", el => el.textContent), "Party · Player 3");
+    await page.evaluate(() => click(".modal #shadow-leave"));
+    assert.deepStrictEqual((await events()).pop(), ["shadow-home", {token: request.token}]);
+    await page.evaluate(() => {
+        openShadowLaunch(row, true);
+        started({error: "All shadow players are connected."});
+    });
+    assert.strictEqual(await page.$(".modal"), null);
+    assert.strictEqual((await events()).pop()[1].join, true);
+    await page.evaluate(() => {
+        launch();
+        click(".modal #shadow-cancel");
+        started({ok: true, player: 1, sessionId: "match"});
+    });
+    assert.strictEqual((await events()).pop()[0], "shadow-home");
+    await page.evaluate(() => {
+        launch();
+        started({ok: true, player: 1, sessionId: "match"});
+    });
+    await ready();
+    await page.evaluate(() => notify("shadow-ended", {}));
+    assert.strictEqual(await page.$(".modal"), null);
+    assert.strictEqual(await page.evaluate(() => shadowSession), null);
+    assert.strictEqual(await page.evaluate(() => sessionStorage.guystationShadow), undefined);
+    assert(!(await events()).slice(first).some(([event]) => event === "shadow-quit"));
+    await page.evaluate(() => {
+        shadowGame = null;
+        row.dataset.game = "Example";
+        row.dataset.parents = "";
+        updateShadowLaunchButton(row);
+    });
+}
+
 // Exercise the menu, touch controls and real WebRTC playback in an isolated browser.
 // No TV, emulator, gamepad or running GuyStation instance is used.
 async function checkClient() {
@@ -354,22 +431,22 @@ async function checkClient() {
         });
         const ready = () => page.waitForFunction(() => shadowViewer && shadowViewer.ready);
         const events = () => page.evaluate(() => window.events);
-        // Both moons should ignore plain folders when no shadow game is paused.
+        assert.strictEqual(await page.$("#quick-shadow-launch, #quick-screencast"), null);
+        // Cocoa's moon should ignore plain folders when no shadow game is paused.
         await page.evaluate(() => {
             row.dataset.isFolder = "true";
             updateShadowLaunchButton(row);
             launch();
-            click("#quick-shadow-launch");
         });
-        assert(await page.$eval("#search + #quick-shadow-launch", button =>
-            !button.hidden && button.disabled && !!button.querySelector(".fa-moon")));
+        assert(await page.$eval("#game-functions #shadow-launch", button =>
+            !button.hidden && button.classList.contains("inactive") && !!button.querySelector(".fa-moon")));
         assert.deepStrictEqual(await events(), []);
         assert.strictEqual(await page.$(".modal"), null);
         await page.evaluate(() => {
             delete row.dataset.isFolder;
             updateShadowLaunchButton(row);
+            launch();
         });
-        await page.click("#quick-shadow-launch");
         assert.strictEqual(await page.$(".modal video"), null);
         const result = await events();
         assert.strictEqual(result.length, 1);
@@ -390,7 +467,7 @@ async function checkClient() {
         const stored = await page.evaluate(() => JSON.parse(sessionStorage.guystationShadow));
         assert.notStrictEqual(stored.token, token);
         assert.deepStrictEqual({...stored, token, resumeOnly: false}, data,
-            "The search shortcut and Cocoa should launch the same game with the same controller profile");
+            "Retrying should keep the same game and controller profile");
         assert.deepStrictEqual((await events()).filter(([name]) => ["shadow-watch", "shadow-playing"].includes(name)), [
             ["shadow-watch", {token: stored.token, waitForVideo: true}],
             ["shadow-playing", {token: stored.token}]
@@ -498,9 +575,8 @@ async function checkClient() {
             isTouch = () => true;
             row.dataset.isFolder = "true";
             updateShadowLaunchButton(row);
+            launch();
         });
-        await page.focus("#quick-shadow-launch");
-        await page.keyboard.press("Space");
         await checkDialog(page, "Example & Test", ["Resume", "Quit Shadow"]);
         await page.evaluate(() => {
             click(".modal #shadow-resume");
@@ -550,17 +626,19 @@ async function checkClient() {
         assert.strictEqual(await page.$(".black-background"), null);
         assert.strictEqual((await events()).filter(([name]) => name === "shadow-home").length, 1);
         await page.evaluate(() => {
-            click("#quick-shadow-launch");
+            launch();
             click(".modal #shadow-quit");
         });
         assert.strictEqual(await page.evaluate(() => sessionStorage.guystationShadow), undefined);
         assert.deepStrictEqual((await events()).pop(), ["shadow-quit", {token: stored.token}]);
-        assert(await page.$eval("#quick-shadow-launch", button => button.disabled && button.title === "Shadow Launch"));
+        assert(await page.$eval("#shadow-launch", button =>
+            button.classList.contains("inactive") && button.title === "Shadow Launch"));
         await page.evaluate(() => {
             delete row.dataset.isFolder;
             updateShadowLaunchButton(row);
         });
         await checkShadowMode(page, ready, events);
+        await checkGuest(page, ready, events);
         // Cancelling during startup drops a late success and consumes the click behind the modal.
         const watched = async () => (await events()).filter(([name]) => name === "shadow-watch").length;
         const before = await watched();

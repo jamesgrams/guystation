@@ -5,8 +5,49 @@ const {EventEmitter} = require("events");
 const fs = require("fs-extra");
 const os = require("os");
 const path = require("path");
+const vm = require("vm");
 const {readEzNativeIni, readBlastemConfig} = require("../src/lib/ez-config-files");
-const {prepareShadowControls, createShadowControls} = require("../src/lib/shadow-controls");
+const {translateEzKey} = require("../src/lib/ez-bindings");
+const {inputNames} = require("../src/lib/x11map");
+const {prepareShadowControls, createShadowControls, shadowPadKeys, shadowPlayerCounts} = require("../src/lib/shadow-controls");
+
+async function dolphinProfiles(root) {
+    const worker = await fs.readFile(require.resolve("../src/lib/shadow-worker"), "utf8");
+    const prepare = vm.runInNewContext("(" + worker.slice(worker.indexOf("async function prepareDolphin("),
+        worker.indexOf("async function launchSteam(")) + ")", {
+        fs, path, shadowPadKeys, translateEzKey, run: async () => ({stdout: "/title/00010000/01234567/data"})
+    });
+    for (const extension of [undefined, "Classic", "Nunchuk", "None"]) {
+        const system = extension ? "wii" : "ngc";
+        const home = path.join(root, extension || "gc");
+        const metadata = require("../systems/" + system + "/metadata.json");
+        await prepare({system, metadata, extension, rom: "/test/game"},
+            {HOME: home, XDG_CONFIG_HOME: path.join(home, "config"), XDG_DATA_HOME: path.join(home, "data")});
+        const read = file => readEzNativeIni(fs.readFileSync(path.join(home, "config/dolphin-emu", file + ".ini"), "utf8"),
+            false, " = ").values;
+        const pads = read(extension ? "WiimoteNew" : "GCPadNew");
+        assert.strictEqual(read("Hotkeys").Hotkeys["General/Take Screenshot"], "equal");
+        const used = new Set();
+        for (let i = 0; i < 4; i++) {
+            const pad = pads[metadata.config.controllers[i]];
+            assert.strictEqual(pad.Device, "XInput2/0/Virtual core pointer");
+            if (extension) {
+                assert.strictEqual(pad.Source, "1");
+                assert.strictEqual(pad.Extension, extension);
+                assert.strictEqual(!!pad["Nunchuk/Buttons/C"], extension === "Nunchuk");
+                assert.strictEqual(!!pad["Classic/Buttons/A"], extension === "Classic");
+                assert.strictEqual(!!pad["IR/Left"], extension !== "Classic");
+            } else assert.strictEqual(read("Dolphin").Core["SIDevice" + i], "6");
+            for (const [name, key] of Object.entries(pad)) {
+                if (!name.includes("/")) continue;
+                assert(key && key !== "equal" && !used.has(key), "duplicate or missing " + name + " on " + system);
+                used.add(key);
+            }
+        }
+        if (extension === "Classic") assert.strictEqual(used.size, 88);
+        if (!extension) assert.strictEqual(used.size, 80);
+    }
+}
 
 async function profiles() {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "gs-test-shadow-controls-"));
@@ -46,12 +87,27 @@ async function profiles() {
         assert.deepStrictEqual([gba.A, gba.B, gba.L, gba.R, gba.Speed, gba.Start, gba.Capture],
             ["X", "Z", "C", "V", "W", "ENTER", "61:0"]);
         const snes = ini("snes9x/snes9x.conf");
+        assert.strictEqual(snes.Input.ControllerPort1, "multitap");
+        for (const [index, pad] of shadowPadKeys("snes").entries()) {
+            const joypad = snes["Joypad " + index];
+            assert.strictEqual(joypad.A, "Keyboard " + translateEzKey("snes", pad.A));
+            assert.strictEqual(joypad.Up, "Keyboard " + translateEzKey("snes", pad.Up));
+            assert.strictEqual(Object.keys(joypad).length, 12);
+        }
         assert.strictEqual(snes["Joypad 0"].Up, "Keyboard Up");
         assert.strictEqual(snes["Joypad 0"].B, "Keyboard z");
         assert.strictEqual(snes.Shortcuts.Screenshot, "Keyboard equal");
         assert.strictEqual(snes.Sound.AutomaticInputRate, "false");
         assert.strictEqual(snes.Sound.InputRate, "31950");
         const nes = readEzNativeIni(read(".fceux/fceux.cfg"), true, " = ").values;
+        assert.strictEqual(nes["SDL.FourScore"], "1");
+        assert(read(".config/fceux-guystation/fceux.cfg").includes("SDL.FourScore = 1"));
+        for (const [index, pad] of shadowPadKeys("nes").entries()) {
+            const prefix = "SDL.Input.GamePad." + index;
+            assert.strictEqual(nes[prefix + "DeviceType"], "Keyboard");
+            assert.strictEqual(nes[prefix + "A"], String(translateEzKey("nes", pad.A)));
+            assert.strictEqual(nes[prefix + "Up"], String(translateEzKey("nes", pad.Up)));
+        }
         assert.strictEqual(nes["SDL.Input.GamePad.0DeviceType"], "Keyboard");
         assert.strictEqual(nes["SDL.Input.GamePad.0A"], "120");
         assert.strictEqual(nes["SDL.Input.GamePad.0B"], "122");
@@ -70,9 +126,19 @@ async function profiles() {
         assert.strictEqual(n64["Input-SDL-Control1"]["X Axis"], "key(106,108)");
         assert.strictEqual(n64["Input-SDL-Control1"]["C Button L"], "key(102)");
         assert.strictEqual(n64.CoreEvents["Kbd Mapping Fast Forward"], "0");
-        assert.strictEqual(n64["Input-SDL-Control2"].plugged, "False");
+        assert.strictEqual(n64.CoreEvents["Kbd Mapping Pause"], "0");
+        for (const [index, pad] of shadowPadKeys("n64").entries()) {
+            const controller = n64["Input-SDL-Control" + (index + 1)];
+            const key = name => translateEzKey("n64", pad[name]);
+            assert.strictEqual(controller.plugged, "True");
+            assert.strictEqual(controller["A Button"], "key(" + key("A") + ")");
+            assert.strictEqual(controller["X Axis"], "key(" + key("Axis X-") + "," + key("Axis X+") + ")");
+        }
         const sg = readBlastemConfig(read(".config/blastem/blastem.cfg")).values;
         assert.strictEqual(sg.bindings.keys.w, "gamepads.1.c");
+        assert.strictEqual(sg.bindings.keys.space, "gamepads.1.mode");
+        assert.strictEqual(sg.bindings.keys[translateEzKey("sg", shadowPadKeys("sg")[1].Select)], "gamepads.2.mode");
+        assert.strictEqual(Object.values(sg.bindings.keys).filter(value => value.startsWith("gamepads.2.")).length, 12);
         assert.strictEqual(sg.bindings.keys["="], "ui.screenshot");
         assert(!sg.bindings.pads);
         assert.strictEqual(sg.video.width, "640");
@@ -92,6 +158,8 @@ async function profiles() {
         assert.strictEqual(pad.PAD1.Cross, "122,0,0");
         assert.strictEqual(pad.PAD1.R3, "101,0,0");
         assert.strictEqual(pad.PAD1.DevNum, "-1");
+        assert.strictEqual(pad.PAD2.DevNum, "-1");
+        assert.strictEqual(pad.PAD2.Cross, translateEzKey("ps1", shadowPadKeys("ps1")[1].B) + ",0,0");
         assert.strictEqual(pad.EMU.EMU_SCREENSHOT, "61,0,0");
         const citra = ini("citra-emu/qt-config.ini");
         assert.strictEqual(citra.Controls["profiles\\1\\button_a"], '"code:88,engine:keyboard"');
@@ -106,7 +174,10 @@ async function profiles() {
         assert.strictEqual(keys[6], "uid[1] = 0");
         assert(keys.includes("PAD 0:KEYSYM 0x7a = 6"));
         assert(keys.includes("PAD 0:KEYSYM 0x65 = 10"));
+        assert(keys.includes("PAD 1:KEYSYM " + translateEzKey("ps2", shadowPadKeys("ps2")[1].B) + " = 6"));
+        assert.strictEqual(keys.filter(line => line.startsWith("PAD 1:KEYSYM")).length, 24);
         assert.strictEqual(read("pcsx2/bin/inis/PCSX2_keys.ini"), "Sys_TakeSnapshot = =\n");
+        await dolphinProfiles(root);
     } finally {
         await fs.remove(root);
     }
@@ -158,7 +229,9 @@ async function inputs() {
     key("88\nkey Return", true);
     key(9999, true);
     input("pointer", {button: "left\nkey Return", down: true, wheelY: "5\nkey z"});
-    input("gamepad", {controllerNum: 1, event: {type: 1, code: 0x131, value: 1}});
+    for (const controllerNum of [4, -1, 1.5, "1", null]) {
+        input("gamepad", {controllerNum, event: {type: 1, code: 0x131, value: 1}});
+    }
     assert.deepStrictEqual(commands, []);
     input("pointer", {button: "left", down: true, xPercent: 1, yPercent: 0.5});
     input("mouse", {wheelY: -20, wheelX: 2});
@@ -167,6 +240,70 @@ async function inputs() {
         "click --delay 1 --repeat 2 7", "click --delay 1 --repeat 8 4", "mouseup 1"]);
     controls.close();
     key(90, true);
+    // Four identical simultaneous presses must reach distinct emulator
+    // controls. Releasing one viewer leaves all the other inputs held.
+    assert.deepStrictEqual(shadowPlayerCounts, {nes: 4, snes: 4, n64: 4, ngc: 4, wii: 4, sg: 2, ps1: 2, ps2: 2});
+    for (const [system, count] of Object.entries(shadowPlayerCounts)) {
+        controls = open(system);
+        const pads = shadowPadKeys(system);
+        const ownerHome = homes;
+        for (const down of [true, false]) {
+            const buttons = pads.slice(1).flatMap(pad => Object.values(pad));
+            input("buttons", {buttons: buttons.concat(pads[0].A, 187, 27), down});
+        }
+        assert.strictEqual(homes, ownerHome + 1);
+        assert.deepStrictEqual(commands.splice(0), ["keydown --delay 0 x", "keydown --delay 0 equal",
+            "keyup --delay 0 x", "keyup --delay 0 equal"]);
+        const used = new Set(), native = new Set();
+        const press = (controllerNum, code, value = 1, type = 1) =>
+            input("gamepad", {controllerNum, event: {type, code, value}});
+        for (let i = 0; i < count; i++) {
+            for (const key of Object.values(pads[i])) {
+                const translated = translateEzKey(system, key);
+                assert(inputNames[key] && key !== 187 && !used.has(inputNames[key]));
+                if (system === "n64") assert(![192, 222].includes(key), "Mupen cannot translate these keysyms");
+                assert(translated && !native.has(translated), system + " duplicate emulator key " + translated);
+                used.add(inputNames[key]);
+                native.add(translated);
+            }
+            press(i, 0x130);
+            press(i, 0x130);
+            if (i) press(i, 0x13c);
+        }
+        press(count, 0x130);
+        assert.strictEqual(homes, ownerHome + 1);
+        const held = pads.map(pad => inputNames[pad.A]);
+        assert.deepStrictEqual(commands.splice(0), held.map(key => "keydown --delay 0 " + key));
+        controls.release(1);
+        controls.release(1);
+        assert.deepStrictEqual(commands.splice(0), ["keyup --delay 0 " + held[1]]);
+        press(1, 0x130);
+        assert.deepStrictEqual(commands.splice(0), ["keydown --delay 0 " + held[1]]);
+        controls.close();
+        assert.deepStrictEqual(commands.splice(0).sort(), held.map(key => "keyup --delay 0 " + key).sort());
+    }
+    controls = open("snes");
+    const fourth = shadowPadKeys("snes")[3];
+    const guest = (code, type, value) => input("gamepad", {controllerNum: 3, event: {code, type, value}});
+    pad(0, 128, 3);
+    guest(0, 3, 128);
+    guest(0x223, 1, 1);
+    guest(0, 3, -128);
+    controls.release(3);
+    pad(0, 0, 3);
+    assert.deepStrictEqual(commands.splice(0), ["keydown --delay 0 Right", "keydown --delay 0 " + inputNames[fourth.Right],
+        "keydown --delay 0 " + inputNames[fourth.Left], "keyup --delay 0 " + inputNames[fourth.Right],
+        "keyup --delay 0 " + inputNames[fourth.Left], "keyup --delay 0 Right"]);
+    controls.close();
+    for (const system of ["gba", "nds", "3ds", "psp", "browser", "media", "scummvm", "undertale"]) {
+        controls = open(system);
+        input("gamepad", {controllerNum: 1, event: {type: 1, code: 0x130, value: 1}});
+        key(66, true);
+        key(66, false);
+        controls.close();
+        assert.deepStrictEqual(commands.splice(0), ["keydown --delay 0 b", "keyup --delay 0 b"]);
+    }
+    assert.deepStrictEqual(commands, []);
     controls = open("ps2");
     pad(0x13e, 1);
     pad(0x13e, 0);

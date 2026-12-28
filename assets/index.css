@@ -294,21 +294,6 @@ h1 {
     min-width: 0;
 }
 
-#quick-shadow-launch {
-    background: transparent;
-    border: 0;
-    color: inherit;
-    font-size: inherit;
-    padding: 8px;
-    margin-left: 4px;
-    cursor: pointer;
-}
-
-#quick-shadow-launch:disabled {
-    cursor: default;
-    opacity: 0.5;
-}
-
 #sort {
     display: inline-block;
     margin-right: 10px;
@@ -726,6 +711,80 @@ h1 {
     transform: translateX(0);
 }
 
+/* Visible only while a controller is navigating the menu. */
+#functions.open.pad-active {
+    max-height: calc(100% - 76px);
+}
+
+.modal.pad-active {
+    max-height: min(80%, calc(100% - 124px));
+}
+
+.pad-active .pad-focus {
+    outline: 3px solid white;
+    outline-offset: 3px;
+    border-radius: 5px;
+}
+
+#functions button.pad-focus {
+    color: #191919;
+    background: white;
+    outline-offset: 2px;
+}
+
+.modal label:has(.pad-focus) {
+    background-color: #333;
+    border-radius: 7px;
+}
+
+#pad-hints:not([hidden]) {
+    position: fixed;
+    z-index: 999;
+    left: 50%;
+    bottom: 12px;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 1em;
+    box-sizing: border-box;
+    width: max-content;
+    max-width: calc(100% - 32px);
+    padding: .37em .8em;
+    background-color: #101010f5;
+    box-shadow: 0 2px 12px #0006;
+    border: 1px solid #555;
+    border-radius: 2em;
+    font-size: clamp(15px, 1.6vw, 24px);
+    white-space: nowrap;
+    pointer-events: none;
+}
+
+#pad-hints strong {
+    overflow: hidden;
+    font-weight: normal;
+    text-overflow: ellipsis;
+    padding-right: 1em;
+    border-right: 1px solid #666;
+}
+
+#pad-hints strong:only-child { border: none; padding: 0; }
+#pad-hints span { display: inline-flex; align-items: center; gap: .35em; color: #ddd; }
+#pad-hints kbd {
+    font: bold .82em/1.45 blinker, sans-serif;
+    min-width: 1.45em;
+    padding: 0 .15em;
+    box-sizing: border-box;
+    text-align: center;
+    background: white;
+    color: #191919;
+    border-radius: 1em;
+}
+
+@media (max-width: 560px) {
+    #pad-hints:not([hidden]) { gap: .6em; max-width: calc(100% - 12px); }
+    #pad-hints strong ~ span:last-child:not(:nth-child(3)) { display: none; }
+}
+
 body {
     --controls-width: 1060px;
 }
@@ -757,7 +816,35 @@ body {
 
 #browser-controls-form {
     position: relative;
-    min-width: 900px;
+    width: 900px;
+    max-width: calc(100vw - 64px);
+}
+
+#browser-controls-form .browser-entry {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 3em 5em;
+    gap: 10px;
+    align-items: center;
+}
+
+#browser-controls-form .browser-entry label {
+    display: grid;
+    grid-template-columns: 4em minmax(0, 1fr);
+    align-items: center;
+}
+
+#browser-controls-form .browser-entry input {
+    box-sizing: border-box;
+    min-width: 0;
+}
+
+#browser-controls-form .browser-entry button {
+    margin: 0;
+    width: 100%;
+}
+
+#browser-controls-form #send-browser-text {
+    grid-column: 2 / -1;
 }
 
 #browser-controls-form video {
@@ -802,8 +889,40 @@ body {
     bottom: 301px;
 }
 
-#browser-controls-form #address-bar {
-    min-width: calc( 100% - 205px );
+@media (max-width: 960px) {
+    #browser-controls-form {
+        font-size: 22px;
+    }
+    #browser-controls-form video {
+        width: 100%;
+        height: auto;
+        aspect-ratio: 16 / 9;
+    }
+    #browser-controls-form #scroll-up, #browser-controls-form #scroll-down,
+    #browser-controls-form #go-back, #browser-controls-form #go-forward {
+        position: static;
+        transform: none;
+        float: none;
+        margin: 0 1%;
+        width: 23%;
+        height: 44px;
+    }
+}
+
+@media (max-width: 720px) {
+    #browser-controls-form .browser-entry {
+        grid-template-columns: 1fr 1fr;
+        gap: 0 10px;
+    }
+    #browser-controls-form .browser-entry label, #browser-controls-form #send-browser-text {
+        grid-column: 1 / -1;
+    }
+    #browser-controls-form .browser-entry label {
+        grid-template-columns: minmax(0, 1fr);
+    }
+    #browser-controls-form .browser-entry input {
+        font-size: 18px;
+    }
 }
 
 #browser-controls-form #browser-tabs {
@@ -981,6 +1100,7 @@ body {
 .modal .screencast-wrapper:has(.shadow-cursor) { position: relative; }
 /* A stationary mouse can already be over the video when the viewer opens. */
 .modal [data-shadow] video { cursor: none; }
+.screencast-wrapper > .toast { pointer-events: none; }
 .shadow-cursor {
     position: absolute;
     z-index: 1;

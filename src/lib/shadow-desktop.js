@@ -44,33 +44,48 @@ async function captureShadow(tabHandle) {
     stream.getVideoTracks()[0].contentHint = "detail";
     for (const track of stream.getTracks()) track.onended = () => window.captureEnded();
 
-    let peer, pendingIce;
-    window.unwatch = () => {
-        if (peer) peer.close();
-        peer = null;
+    // One capture, one independent WebRTC connection and ICE queue per
+    // player. Closing a connection must never stop the shared tracks.
+    const peers = new Map();
+    window.unwatch = (player = null) => {
+        for (const [slot, state] of peers) {
+            if (player !== null && player !== slot) continue;
+            peers.delete(slot);
+            state.peer.onicecandidate = null;
+            state.peer.close();
+        }
     };
-    window.watch = async () => {
-        window.unwatch();
-        const next = new RTCPeerConnection({iceServers: [{urls: "stun:stun.l.google.com:19302"}]});
-        peer = next;
-        pendingIce = [];
-        next.onicecandidate = ({candidate}) => {
-            if (peer === next && candidate) window.sendSignal({candidate: candidate.toJSON()});
+    window.watch = async (player = 0, generation) => {
+        if (!Number.isInteger(player) || player < 0 || player > 3) return;
+        window.unwatch(player);
+        const peer = new RTCPeerConnection({iceServers: [{urls: "stun:stun.l.google.com:19302"}]});
+        const state = {peer, generation, pendingIce: []};
+        peers.set(player, state);
+        const signal = message => {
+            if (peers.get(player) !== state) return;
+            if (player) message.player = player;
+            if (generation !== undefined) message.generation = generation;
+            return window.sendSignal(message);
         };
-        for (const track of stream.getTracks()) next.addTrack(track, stream);
-        await next.setLocalDescription(await next.createOffer());
-        if (peer === next) await window.sendSignal({description: next.localDescription.toJSON()});
+        peer.onicecandidate = ({candidate}) => {
+            if (candidate) signal({candidate: candidate.toJSON()});
+        };
+        for (const track of stream.getTracks()) peer.addTrack(track, stream);
+        await peer.setLocalDescription(await peer.createOffer());
+        await signal({description: peer.localDescription.toJSON()});
     };
-    window.receiveSignal = async ({description, candidate}) => {
-        const current = peer;
-        if (!current) return;
+    window.receiveSignal = async ({player = 0, generation, description, candidate}) => {
+        const state = peers.get(player);
+        if (!state || state.generation !== generation) return;
+        const {peer, pendingIce} = state;
         if (description && description.type === "answer") {
-            await current.setRemoteDescription(description);
-            if (current !== peer) return;
-            for (const ice of pendingIce.splice(0)) await current.addIceCandidate(ice);
+            if (peer.signalingState !== "have-local-offer") return;
+            await peer.setRemoteDescription(description);
+            if (peers.get(player) !== state) return;
+            for (const ice of pendingIce.splice(0)) await peer.addIceCandidate(ice);
         } else if (candidate) {
-            if (current.remoteDescription) await current.addIceCandidate(candidate);
-            else pendingIce.push(candidate);
+            if (peer.remoteDescription) await peer.addIceCandidate(candidate);
+            else if (pendingIce.length < 128) pendingIce.push(candidate);
         }
     };
 }
@@ -158,9 +173,9 @@ async function createShadowDesktop({onSignal, onExit}) {
         ready = true;
         return {
             env, browser, close,
-            watch: () => capture.evaluate(() => window.watch()),
+            watch: (player, generation) => capture.evaluate((id, gen) => window.watch(id, gen), player, generation),
             signal: message => capture.evaluate(data => window.receiveSignal(data), message),
-            unwatch: () => capture.evaluate(() => window.unwatch())
+            unwatch: player => capture.evaluate(id => window.unwatch(id), player)
         };
     } catch (err) {
         await close();

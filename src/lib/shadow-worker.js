@@ -8,7 +8,7 @@ const {pathToFileURL} = require("url");
 const {spawn, execFile} = require("child_process");
 const {promisify} = require("util");
 const {createShadowDesktop} = require("./shadow-desktop");
-const {prepareShadowControls, createShadowControls, shadowKeys} = require("./shadow-controls");
+const {prepareShadowControls, createShadowControls, shadowPadKeys} = require("./shadow-controls");
 const {translateEzKey} = require("./ez-bindings");
 const run = promisify(execFile);
 const wait = promisify(setTimeout);
@@ -46,9 +46,8 @@ async function prepareDolphin({system, extension = "Classic", metadata, rom}, en
     const wii = system === "wii";
     const config = path.join(env.XDG_CONFIG_HOME, "dolphin-emu");
     const device = "Device = XInput2/0/Virtual core pointer";
-    const pad = [wii ? "[Wiimote1]" : "[GCPad1]", device];
+    const pad = [], ports = ["[Core]"];
     if (wii) {
-        pad.push("Source = 1", "Extension = " + extension);
         const tool = path.join(path.dirname(metadata.command), "dolphin-emu-nogui");
         const {stdout} = await run(tool, ["--save-path=" + rom], {env, timeout: 10000});
         const nand = stdout.trim();
@@ -59,15 +58,24 @@ async function prepareDolphin({system, extension = "Classic", metadata, rom}, en
         await fs.ensureDir(path.dirname(target));
         await fs.symlink(path.join(env.HOME, "nand-data"), target, "dir");
     }
-    for (const [control, binding] of Object.entries(metadata.config.controls)) {
-        if (control === "Screenshot" || !shadowKeys[control]) continue;
-        const keys = wii && extension !== "Classic" ? binding.nunchukKeys : binding.keys;
-        if (!keys || (extension === "None" && keys[1].startsWith("Nunchuk/"))) continue;
-        pad.push(keys[1] + " = " + translateEzKey(system, shadowKeys[control], false));
+    for (const [index, buttons] of shadowPadKeys(system, metadata).entries()) {
+        pad.push("[" + metadata.config.controllers[index] + "]", device);
+        if (wii) pad.push("Source = 1", "Extension = " + extension);
+        else ports.push("SIDevice" + index + " = 6"); // standard GameCube controller
+        for (const [control, binding] of Object.entries(metadata.config.controls)) {
+            if (!buttons[control]) continue;
+            const keys = wii && extension !== "Classic" ? binding.nunchukKeys : binding.keys;
+            if (!keys || (extension === "None" && keys[1].startsWith("Nunchuk/"))) continue;
+            // Dolphin uses XKeysymToString's canonical names for page keys.
+            const code = buttons[control];
+            const name = code === 33 ? "Prior" : code === 34 ? "Next" : translateEzKey(system, code, false);
+            pad.push(keys[1] + " = " + name);
+        }
     }
     await fs.outputFile(path.join(config, wii ? "WiimoteNew.ini" : "GCPadNew.ini"), pad.join("\n") + "\n");
     await fs.outputFile(path.join(config, "Hotkeys.ini"), "[Hotkeys]\n" + device + "\nGeneral/Take Screenshot = equal\n");
-    await fs.outputFile(path.join(config, "Dolphin.ini"), "[Interface]\nConfirmStop = False\n[Analytics]\nPermissionAsked = True\nEnabled = False\n");
+    await fs.outputFile(path.join(config, "Dolphin.ini"), ports.join("\n") +
+        "\n[Interface]\nConfirmStop = False\n[Analytics]\nPermissionAsked = True\nEnabled = False\n");
 }
 
 async function launchSteam({engine, directory, runtime}, env) {
@@ -188,7 +196,7 @@ async function launch(spec) {
     desktop = await createShadowDesktop({onSignal: data => send("signal", data), onExit: close});
     if (closing) return;
     controls = createShadowControls({
-        system: spec.engine || spec.system, env: desktop.env, onHome: () => send("home"), onError: close
+        system: spec.engine || spec.system, metadata: spec.metadata, env: desktop.env, onHome: () => send("home"), onError: close
     });
     if (spec.system === "media") await launchMedia(spec);
     else {
@@ -221,8 +229,39 @@ async function setPaused(value) {
     }, value);
 }
 
+// The owner controls the emulator's lifecycle. Guests can only join or
+// leave their own stream. A late packet must not affect a reused slot.
+const guests = new Map();
+async function handleGuest(type, data) {
+    const {player, generation} = data;
+    if (!watching || !Number.isInteger(player) || player < 1 || player > 3) return;
+    if (type === "watch" && guests.get(player) >= generation) return;
+    if (type !== "watch" && (!guests.has(player) || guests.get(player) !== generation)) return;
+    try {
+        if (type === "watch") {
+            if (guests.has(player)) controls.release(player);
+            guests.set(player, generation);
+            await desktop.watch(player, generation);
+        } else if (type === "signal") {
+            await desktop.signal(data);
+        } else if (type === "unwatch") {
+            guests.delete(player);
+            controls.release(player);
+            await desktop.unwatch(player);
+        }
+    } catch (err) {
+        // A bad SDP answer from one viewer must not quit everyone else's game.
+        guests.delete(player);
+        controls.release(player);
+        await desktop.unwatch(player).catch(() => {});
+        send("peer-error", {player, generation, error: "Could not connect to the shadow game. Try joining again."});
+    }
+}
+
 async function handle({type, data}) {
     if (closing) return;
+    if (data && data.player !== undefined && data.player !== 0 &&
+        (type === "watch" || type === "unwatch" || type === "signal")) return handleGuest(type, data);
     if (type === "launch") await launch(data);
     else if (type === "watch") {
         watching = true;
@@ -230,13 +269,17 @@ async function handle({type, data}) {
         await desktop.watch();
     } else if (watching && type === "play") {
         await setPaused(false);
-    } else if (type === "home") {
+    } else if (type === "home" || type === "unwatch") {
         watching = false;
+        guests.clear();
         controls.release();
         await setPaused(true);
         await desktop.unwatch();
     } else if (watching && type === "signal") await desktop.signal(data);
-    else if (watching && type === "input") controls.input(data);
+    else if (watching && type === "input") {
+        const player = data && data.body && data.body.controllerNum;
+        if (!player || guests.has(player)) controls.input(data);
+    }
 }
 
 // Preserve the ordering of pause, resume and ICE negotiation. Quit can

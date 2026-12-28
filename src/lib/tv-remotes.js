@@ -16,15 +16,16 @@ const commands = new Map([["roku", rokuCommand], ["webos", webosCommand], ["brav
 const browserKeys = new Map([["up", "ArrowUp"], ["left", "ArrowLeft"], ["select", "Enter"],
     ["right", "ArrowRight"], ["down", "ArrowDown"], ["playPause", "Space"]]);
 const mediaCommands = new Set([...browserKeys.keys(), "status", "previous", "next", "rewind", "forward", "volumeDown", "mute", "volumeUp"]);
+const remoteKeys = new Set([...browserKeys.values(), "Tab", "Backspace", "Delete", "Home", "End", "PageUp", "PageDown"]);
 
 // A streaming site can use keyboard navigation even before it creates a video.
 // Keep keys scoped to the active tab. Never use system-wide media key events.
-async function controlBrowserMedia(page, title, action, stillActive) {
+async function controlBrowserMedia(page, title, action, stillActive, remoteKey) {
     const state = {active: true, title: title || "Browser"};
     const player = await findVideo(page, Date.now() + 300);
     try {
         if( !await stillActive() ) return {active: false};
-        const key = browserKeys.get(action);
+        const key = action === "key" ? remoteKey : browserKeys.get(action);
         if( key ) {
             // Native controls need focus. Leave a site's own focused controls
             // alone so Enter and the arrows can navigate its menus.
@@ -233,10 +234,24 @@ function createTvRemoteRouter(file, onChange = () => {}, send = sendCommand, sen
         if( typeof action !== "string" || action === "pair" ) invalid("Invalid TV remote command.");
         // The station player is always available, independent of the saved TVs.
         if( id === "guystation" ) {
-            if( !mediaCommands.has(action) ) invalid("Invalid media command.");
             if( !sendMedia ) invalid("The GuyStation player is unavailable.", 503);
+            if( action === "key" ) {
+                if( typeof body.key !== "string" || (!remoteKeys.has(body.key) && !/^[!-~]$/.test(body.key)) ) {
+                    invalid("Invalid keyboard key.");
+                }
+                return sendMedia(action, body.key, body.target);
+            }
+            if( action === "text" ) {
+                if( typeof body.text !== "string" || !body.text.length || body.text.length > 512 ||
+                    /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(body.text) ) {
+                    invalid("Enter up to 512 characters on one line.");
+                }
+                return sendMedia(action, body.text, body.target);
+            }
+            if( !mediaCommands.has(action) ) invalid("Invalid media command.");
             return sendMedia(action);
         }
+        if( action === "key" || action === "text" ) invalid("Keyboard input is only available on GuyStation Media.");
         load();
         if( action === "list" ) return {remotes: list()};
         const importing = action === "import";

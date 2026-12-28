@@ -1,0 +1,173 @@
+#pad-keyboard {
+    --key-gap: clamp(5px, 1vmin, 12px);
+    --key-height: clamp(22px, min(9.5vh, 12vw), 78px);
+    position: fixed;
+    top: 50%;
+    bottom: auto;
+    transform: translateY(-50%);
+    z-index: 1001;
+    box-sizing: border-box;
+    width: min(96vw, 104vh, 980px);
+    max-width: none;
+    max-height: 98vh;
+    padding: calc(2 * var(--key-gap));
+    border: 1px solid #616161;
+    border-radius: clamp(12px, 3vmin, 25px);
+    margin: 0 auto;
+    color: white;
+    background: #191919;
+    box-shadow: 0 12px 56px #0009;
+    font: clamp(14px, min(3vw, 3.4vh), 32px)/1.15 blinker, sans-serif;
+}
+
+#pad-keyboard::backdrop { background: #000b; }
+#pad-keyboard.pad-number { max-width: 520px; }
+
+#pad-keyboard header {
+    display: flex;
+    align-items: center;
+    gap: 1em;
+    white-space: nowrap;
+}
+
+#pad-keyboard-title {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+#pad-keyboard header span {
+    color: #ccc;
+    font-size: .75em;
+}
+
+#pad-keyboard kbd {
+    display: inline-block;
+    box-sizing: border-box;
+    min-width: 1.4em;
+    padding: 0 .2em;
+    border: 1px solid;
+    border-radius: .35em;
+    font: inherit;
+    font-size: .9em;
+    line-height: 1.25;
+    text-align: center;
+}
+
+#pad-keyboard-draft {
+    display: block;
+    box-sizing: border-box;
+    width: 100%;
+    margin: calc(1.5 * var(--key-gap)) 0 calc(2 * var(--key-gap));
+    padding: .35em .5em;
+    background: black;
+    font: inherit;
+    color: white;
+    border-radius: 6px;
+    border: 1px solid #888;
+    resize: none;
+}
+
+#pad-keyboard-draft:focus {
+    outline: none;
+    border-color: white;
+}
+
+#pad-keyboard.pad-live #pad-keyboard-draft { display: none; }
+#pad-keyboard.pad-live header { margin-bottom: calc(2 * var(--key-gap)); }
+#pad-keyboard.pad-live .pad-actions:last-child button { font-size: .85em; }
+
+#pad-keyboard .pad-keys,
+#pad-keyboard .pad-keys > div {
+    display: grid;
+    gap: var(--key-gap);
+}
+
+#pad-keyboard .pad-keys > div {
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+    height: var(--key-height);
+}
+
+#pad-keyboard button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: .4em;
+    padding: 0;
+    border: 1px solid #555;
+    border-radius: var(--key-gap);
+    font: inherit;
+    color: white;
+    background: #373737;
+    cursor: pointer;
+    touch-action: manipulation;
+    user-select: none;
+}
+
+#pad-keyboard .pad-actions button {
+    background: #252525;
+    font-size: .85em;
+}
+
+#pad-keyboard button[data-key="Done"],
+#pad-keyboard button[data-key="Go"],
+#pad-keyboard button[aria-pressed="true"] {
+    border-color: #ccc;
+    background: #474747;
+}
+
+#pad-keyboard button:hover { border-color: white; }
+
+#pad-keyboard .pad-keys button.pad-selected {
+    outline: 2px solid white;
+    outline-offset: 2px;
+    border-color: white;
+    background: white;
+    color: #191919;
+}
+
+#pad-keyboard button:active { transform: scale(.95); }
+
+@media (max-width: 420px), (max-height: 360px) {
+    #pad-keyboard {
+        width: min(98vw, 156vh);
+        padding: 6px;
+        --key-gap: 4px;
+        --key-height: clamp(19px, min(10vh, calc((100vh - 112px) / 6)), 44px);
+    }
+    #pad-keyboard .pad-keys button.pad-selected { outline-offset: 1px; }
+    #pad-keyboard header { gap: .5em; }
+    #pad-keyboard button { gap: .2em; }
+}
+
+@media (max-width: 340px) {
+    #pad-keyboard button kbd { display: none; }
+    #pad-keyboard.pad-live .pad-actions:last-child button { font-size: .75em; }
+}
+
+/* The Chromium bundled with Puppeteer predates min() and clamp(). */
+@supports not (width: clamp(1px, 2vw, 3px)) {
+    #pad-keyboard {
+        --key-gap: 4px;
+        --key-height: 9vh;
+        width: 96vw;
+        max-width: 900px;
+        font: 14px/1.15 blinker, sans-serif;
+        border-radius: 12px;
+    }
+    @media (min-width: 600px) and (min-height: 440px) {
+        #pad-keyboard { font-size: 3.2vmin; }
+    }
+    @media (max-height: 260px) {
+        #pad-keyboard { --key-height: 8vh; }
+    }
+}
+
+/* On a Browser page only the shadow host is exposed to the site's CSS. */
+:host {
+    all: initial !important;
+    display: block !important;
+    position: fixed !important;
+    direction: ltr !important;
+}

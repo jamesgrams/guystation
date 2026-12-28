@@ -229,8 +229,7 @@ window.tvRemotes = (() => {
                 const manage = document.createElement("div");
                 manage.className = "tv-row tv-manage";
                 if( previous.type === "webos" ) manage.appendChild(createButton("Pair Again", () => store(true)));
-                const remove = createButton("Remove", async () => {
-                    if( submit.disabled || !confirm("Remove " + previous.name + " from this GuyStation for everyone?") ) return;
+                async function removeRemote() {
                     submit.disabled = true;
                     try {
                         const result = await request({action: "remove", id: previous.id}, signal);
@@ -240,6 +239,12 @@ window.tvRemotes = (() => {
                     } catch(err) {
                         if( !signal.aborted ) notify(err.message);
                     } finally { submit.disabled = false; }
+                }
+                const remove = createButton("Remove", () => {
+                    if( submit.disabled ) return;
+                    const question = "Remove " + previous.name + " from this GuyStation for everyone?";
+                    if( remove.classList.contains("pad-focus") ) return window.padNavigation.confirmAction(question, removeRemote);
+                    if( confirm(question) ) removeRemote();
                 });
                 manage.appendChild(remove);
                 panel.appendChild(manage);
@@ -279,17 +284,21 @@ window.tvRemotes = (() => {
             if( remote !== mediaRemote ) toolbar.appendChild(iconButton("edit", "Edit Remote", () => editor(remote)));
 
             // Preserve rapid navigation taps in order, discarding stale presses on disconnect.
-            let queue = [], busy = false, updateMedia;
-            async function press(action) {
-                if( queue.length >= 12 ) return;
-                queue.push(action);
+            let queue = [], busy = false, updateMedia, draft;
+            async function press(action, data) {
+                if( queue.length >= 32 ) return notify("Waiting for GuyStation. Try again in a moment.");
+                queue.push({id: remote.id, action, ...data});
+                if( action !== "status" ) status.textContent = "";
                 if( busy ) return;
                 busy = true;
-                status.textContent = "";
                 try {
                     while( queue.length && !signal.aborted ) {
-                        const result = await request({id: remote.id, action: queue.shift()}, signal);
-                        if( updateMedia && !signal.aborted ) updateMedia(result);
+                        const command = queue.shift();
+                        const result = await request(command, signal);
+                        if( signal.aborted ) return;
+                        if( command.action === "text" && result.sent ) {
+                            if( draft.value === command.text ) draft.value = "";
+                        } else if( updateMedia ) updateMedia(result);
                     }
                 } catch(err) {
                     queue = [];
@@ -315,6 +324,26 @@ window.tvRemotes = (() => {
                 return pad;
             }
             if( remote === mediaRemote ) {
+                // Keep unsent text only for the life of this remote. The regular
+                // keyboard editor can then retry a failed send without retyping.
+                draft = document.createElement("input");
+                draft.hidden = true;
+                draft.maxLength = 512;
+                panel.appendChild(draft);
+                let target, keyboardOpen = false;
+                const keyboard = iconButton("keyboard", "Keyboard", () => {
+                    const destination = target;
+                    keyboardOpen = padKeyboard.open(draft, () => { keyboardOpen = false; }, {
+                        title: "Keyboard", done: "Send",
+                        onKey: key => press("key", {key, target: destination}),
+                        apply: destination === "media" ? null : text => {
+                            if( !text ) return;
+                            draft.value = text;
+                            press("text", {text, target: destination});
+                        }
+                    });
+                });
+                toolbar.appendChild(keyboard);
                 const info = document.createElement("div");
                 info.className = "tv-media-info";
                 const name = document.createElement("strong");
@@ -338,6 +367,12 @@ window.tvRemotes = (() => {
                     button.firstElementChild.className = "fas fa-" + icon;
                 }
                 updateMedia = state => {
+                    if( target !== state.target ) {
+                        if( keyboardOpen ) padKeyboard.cancel();
+                        draft.value = "";
+                        target = state.target;
+                    }
+                    keyboard.disabled = !state.active || !target;
                     name.textContent = state.active ? state.title : "No Media Playing";
                     const canSeek = state.active && Number.isFinite(state.duration) && state.duration > 0;
                     const canAdjust = state.active && Number.isFinite(state.volume);

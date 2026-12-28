@@ -44,6 +44,7 @@ function addDog() {
             functions.setAttribute("inert", "");
         }
         if( event.detail ) wrapper.blur();
+        if( window.padNavigation ) window.padNavigation.changed();
         event.stopPropagation();
     };
 

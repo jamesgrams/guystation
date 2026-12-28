@@ -21,6 +21,46 @@ const shadowKeys = {
 };
 const directions = {"Axis X-": "Left", "Axis X+": "Right", "Axis Y-": "Up", "Axis Y+": "Down"};
 const digital = new Set(["gba", "snes", "nes", "sg", "nds", "undertale"]);
+const shadowPlayerCounts = Object.freeze({nes: 4, snes: 4, n64: 4, ngc: 4, wii: 4, sg: 2, ps1: 2, ps2: 2});
+// Only use keys that can be held together without synthesizing modifiers.
+// The Wii Classic Controller uses all 88 (22 per player). Leave the function
+// keys until last so only Dolphin, with its own Hotkeys.ini, ever uses them.
+const playerKeys = [
+    ...Array.from("ABCDEFGHIJKLMNOPQRSTUVWXYZ", c => c.charCodeAt(0)),
+    35, 36, 45, 46, 8, 33, 34, 37, 38, 39, 40, 13, 32,
+    ...Array.from("0123456789", c => c.charCodeAt(0)),
+    186, 188, 189, 190, 191, 219, 220, 221, 9,
+    96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 109, 110, 111, 1000,
+    192, 222, // Mupen's SDL converter drops grave and apostrophe
+    112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123
+];
+
+function shadowPadKeys(system, metadata) {
+    if (!Object.prototype.hasOwnProperty.call(shadowPlayerCounts, system)) return [shadowKeys];
+    const {controls} = (metadata || require("../../systems/" + system + "/metadata.json")).config;
+    const names = new Set(Object.keys(controls).map(name => digital.has(system) && directions[name] || name));
+    names.delete("Screenshot");
+    if (system === "sg") names.add("Select"); // six-button Mode
+    // Only bind buttons present on this console. Otherwise an unused button
+    // on the first pad could press a key allocated to another player.
+    const first = {};
+    for (const name of names) first[name] = shadowKeys[name];
+    const reserved = new Set(Object.values(first));
+    if (system === "nes") [73, 80, 81].forEach(key => reserved.add(key)); // Qt save/load/movie shortcuts
+    if (system === "sg") reserved.add(70); // BlastEm's EZ map aliases F to G
+    const available = playerKeys.filter(key => !reserved.has(key));
+    const pads = [first];
+    for (let i = 1; i < shadowPlayerCounts[system]; i++) {
+        const pad = {};
+        for (const name of names) {
+            if (!available.length) throw new Error("Too many Shadow Launch controller bindings.");
+            pad[name] = available.shift();
+        }
+        pads.push(pad);
+    }
+    return pads;
+}
+
 const configFiles = {
     gba: ".config/visualboyadvance-m/vbam.ini", snes: ".config/snes9x/snes9x.conf",
     nes: ".fceux/fceux.cfg", n64: ".config/mupen64plus/mupen64plus.cfg", sg: ".config/blastem/blastem.cfg",
@@ -114,9 +154,7 @@ async function prepareCitra({home, sourceHome, env, save, rom, metadata}, settin
     }
 }
 
-async function preparePcsxr({home, sourceHome, save}, settings, controls, keys) {
-    setPcsxrControls(settings, controls, keys, 0);
-    settings.PAD2 = {DevNum: -1};
+async function preparePcsxr({home, sourceHome, save}, settings) {
     // Honor the selected BIOS without touching the installed profile, memory
     // cards or plugin settings. The worker mounts sourceHome read-only.
     const source = path.join(sourceHome, ".pcsxr");
@@ -160,8 +198,10 @@ async function preparePcsx2({home, sourceHome, metadata}) {
     const pad = readEzNativeIni("", true, " = ");
     Object.assign(pad.values, {first_time_wizard: 0, log: 0, options: 0, mouse_sensibility: 100,
         ff_intensity: 32767, "uid[0]": 0, "uid[1]": 0});
-    for (const [control, binding] of Object.entries(metadata.config.controls)) {
-        if (binding.values) pad.values["PAD 0:KEYSYM " + translateEzKey("ps2", shadowKeys[control])] = binding.values[0];
+    for (const [index, keys] of shadowPadKeys("ps2", metadata).entries()) {
+        for (const [control, binding] of Object.entries(metadata.config.controls)) {
+            if (binding.values) pad.values["PAD " + index + ":KEYSYM " + translateEzKey("ps2", keys[control])] = binding.values[0];
+        }
     }
     await write("inis/OnePAD2.ini", pad.stringify());
     await write("inis/PCSX2_keys.ini", "Sys_TakeSnapshot = " + translateEzKey("ps2", shadowKeys.Screenshot, true) + "\n");
@@ -186,14 +226,23 @@ async function prepareShadowControls(spec) {
         readBlastemConfig(await fs.readFile(path.join(path.dirname(metadata.command), "default.cfg"), "utf8")) :
         readEzNativeIni("", system === "nes", system === "nes" || system === "n64" ? " = " : "=");
     const settings = config.values;
+    const pads = shadowPadKeys(system, metadata);
     if (["nds", "ps1", "3ds"].includes(system)) {
-        const keys = {};
-        for (const control of Object.keys(metadata.config.controls)) {
-            const name = system === "nds" && directions[control] || control;
-            keys[control] = [{type: "key", button: shadowKeys[name]}];
-        }
+        const inputs = pad => {
+            const keys = {};
+            for (const control of Object.keys(metadata.config.controls)) {
+                const name = system === "nds" && directions[control] || control;
+                keys[control] = [{type: "key", button: name === "Screenshot" ? shadowKeys.Screenshot : pad[name]}];
+            }
+            return keys;
+        };
+        const keys = inputs(pads[0]);
         if (system === "3ds") await prepareCitra(spec, settings, keys);
-        else if (system === "ps1") await preparePcsxr(spec, settings, metadata.config.controls, keys);
+        else if (system === "ps1") {
+            setPcsxrControls(settings, metadata.config.controls, keys, 0);
+            setPcsxrControls(settings, metadata.config.controls, inputs(pads[1]), 1);
+            await preparePcsxr(spec, settings);
+        }
         else {
             settings.JOYKEYS = {Debug: 0xffff, Lid: 0xffff};
             setDesmumeControls(settings, metadata.config.controls, keys);
@@ -211,7 +260,7 @@ async function prepareShadowControls(spec) {
         settings.ui = {allowJoystickBackgroundInput: 0};
         settings.Sound = {AudioAPI: "sdl_audio"};
     } else if (system === "snes") {
-        settings.Input = {ControllerPort0: "joypad"};
+        settings.Input = {ControllerPort0: "joypad", ControllerPort1: "multitap"};
         settings.Emulation = {SaveSRAMEveryNSeconds: 2};
         // Xvfb has no usable monitor refresh rate for automatic audio timing.
         settings.Sound = {AutomaticInputRate: "false", InputRate: 31950};
@@ -227,26 +276,38 @@ async function prepareShadowControls(spec) {
             }
         }
         settings["SDL.Fullscreen"] = 1;
+        settings["SDL.FourScore"] = 1;
         settings["SDL.Input.0"] = "GamePad.0";
+        settings["SDL.Input.1"] = "GamePad.1";
         settings["SDL.Hotkeys.IncreaseSpeed"] = 0; // "=" takes a screenshot.
-        for (let i = 0; i < 4; i++) {
+        // The Qt fork reads keyboard bindings from the legacy file, but
+        // hardware options from its separate configuration directory.
+        await fsExtra.outputFile(path.join(home, ".config/fceux-guystation/fceux.cfg"),
+            "SDL.FourScore = 1\nSDL.Hotkeys.IncreaseSpeed = \n", {flag: "wx"});
+        for (let i = 0; i < pads.length; i++) {
             const prefix = "SDL.Input.GamePad." + i;
-            settings[prefix + "DeviceType"] = i ? "None" : "Keyboard";
+            settings[prefix + "DeviceType"] = "Keyboard";
             settings[prefix + "DeviceNum"] = 0;
             settings[prefix + "TurboA"] = settings[prefix + "TurboB"] = 0;
         }
     } else if (system === "n64") {
         settings["Video-General"] = {Fullscreen: "True", ScreenWidth: 1280, ScreenHeight: 720};
-        // Mupen's default F and G shortcuts clash with the C-stick bindings.
-        settings.CoreEvents = {Version: "1.000000", "Kbd Mapping Fast Forward": 0, "Kbd Mapping Gameshark": 0};
-        for (let i = 1; i <= 4; i++) {
+        // Mupen's letter, punctuation and number shortcuts overlap pad keys.
+        settings.CoreEvents = {Version: "1.000000"};
+        for (const name of ["Fast Forward", "Gameshark", "Pause", "Mute", "Increase Volume", "Decrease Volume",
+            "Speed Limiter Toggle", "Frame Advance"]) settings.CoreEvents["Kbd Mapping " + name] = 0;
+        for (let i = 0; i < 10; i++) settings.CoreEvents["Kbd Mapping Slot " + i] = 0;
+        for (let i = 1; i <= pads.length; i++) {
             settings["Input-SDL-Control" + i] = {
                 version: "2.000000", mode: 0, device: -1, name: '"Keyboard"', plugin: 2,
-                plugged: i === 1 ? "True" : "False", mouse: "False"
+                plugged: "True", mouse: "False"
             };
         }
     } else if (system === "sg") {
-        settings.bindings = {keys: {space: "gamepads.1.mode"}};
+        settings.bindings = {keys: {}};
+        for (const [index, pad] of pads.entries()) {
+            settings.bindings.keys[translateEzKey(system, pad.Select)] = "gamepads." + (index + 1) + ".mode";
+        }
     } else if (system === "psp") {
         await fs.symlink(save, path.join(directory, "../SAVEDATA"), "dir");
         // Apply GuyStation's audio buffer default to the new private profile.
@@ -255,26 +316,32 @@ async function prepareShadowControls(spec) {
     }
     // Follow each system's existing EZ Config mapping, including which
     // shoulder is turbo, which triggers are L/R, and how N64 axes are paired.
-    for (const [control, binding] of Object.entries(metadata.config.controls)) {
-        const name = digital.has(system) && directions[control] || control;
-        const key = translateEzKey(system, shadowKeys[name], name === "Screenshot");
-        if (key === "") continue;
-        if (system === "sg") {
-            settings.bindings.keys[key] = binding.values[0].replace("gamepads.n.", "gamepads.1.");
-        } else if (system === "nes") {
-            settings[binding.keys[0]] = key;
-        } else {
-            const [section, field] = binding.keys;
-            if (!settings[section]) settings[section] = {};
-            const values = settings[section];
-            if (system === "gba") {
-                releaseVbamShortcut(settings, key);
-                values[field] = name === "Screenshot" ? "61:0" : key;
-            } else if (system === "snes") values[field] = "Keyboard " + key;
-            else if (system === "psp") values[field] = "1-" + key;
-            else if (name === "Screenshot") values[field] = key;
-            else if (binding.type === "axis") values[field] = setMupenDirection(values[field], binding.selfPosition, "key", key);
-            else values[field] = "key(" + key + ")";
+    for (const [index, pad] of pads.entries()) {
+        const {controllers, controls} = metadata.config;
+        for (const [control, binding] of Object.entries(controls)) {
+            const name = digital.has(system) && directions[control] || control;
+            const screenshot = name === "Screenshot";
+            if (screenshot && index) continue;
+            const key = translateEzKey(system, screenshot ? shadowKeys.Screenshot : pad[name], screenshot);
+            if (key === "") continue;
+            if (system === "sg") {
+                settings.bindings.keys[key] = binding.values[0].replace("gamepads.n.", "gamepads." + (index + 1) + ".");
+            } else if (system === "nes") {
+                settings[binding.keys[0].replace(controllers[0], controllers[index])] = key;
+            } else {
+                const [base, field] = binding.keys;
+                const section = index ? controllers[index] : base;
+                if (!settings[section]) settings[section] = {};
+                const values = settings[section];
+                if (system === "gba") {
+                    releaseVbamShortcut(settings, key);
+                    values[field] = screenshot ? "61:0" : key;
+                } else if (system === "snes") values[field] = "Keyboard " + key;
+                else if (system === "psp") values[field] = "1-" + key;
+                else if (screenshot) values[field] = key;
+                else if (binding.type === "axis") values[field] = setMupenDirection(values[field], binding.selfPosition, "key", key);
+                else values[field] = "key(" + key + ")";
+            }
         }
     }
     await fs.writeFile(file, config.stringify(), {flag: "wx"});
@@ -292,7 +359,7 @@ const mediaKeys = {A: 32, B: 32, Start: 32, X: 70, Y: 77, L: 37, R: 39, Left: 37
 const browserKeys = {A: "mouse1", B: "mouse3", Start: 32, Select: 9, X: 13, Y: 70,
     L: 33, R: 34, Left: 37, Right: 39, Up: 38, Down: 40};
 
-function createShadowControls({system, env, onHome, onError, onScroll, spawn = childProcess.spawn}) {
+function createShadowControls({system, metadata, env, onHome, onError, onScroll, spawn = childProcess.spawn}) {
     if (!env || !/^:\d+$/.test(env.DISPLAY) || Number(env.DISPLAY.slice(1)) < 191 ||
         !env.XAUTHORITY || !path.isAbsolute(env.XAUTHORITY)) {
         throw new Error("Shadow inputs require a private display.");
@@ -313,7 +380,7 @@ function createShadowControls({system, env, onHome, onError, onScroll, spawn = c
     function write(command) {
         if (!closed) child.stdin.write(command + "\n");
     }
-    const controls = createShadowBindings({system, onHome, onScroll,
+    const controls = createShadowBindings({system, metadata, onHome, onScroll,
         send(key, down) {
             if (typeof key === "string") write((down ? "mousedown " : "mouseup ") + key.slice(-1));
             else write((down ? "keydown" : "keyup") + " --delay 0 " + inputNames[key]);
@@ -337,7 +404,7 @@ function createShadowControls({system, env, onHome, onError, onScroll, spawn = c
 
 // Decode the same viewer packets for the private X display and a captured
 // Chrome tab. Each destination supplies its own input transport.
-function createShadowBindings({system, onHome, onScroll, send, move, wheel}) {
+function createShadowBindings({system, metadata, onHome, onScroll, send, move, wheel}) {
     const held = new Map();
     let closed = false, motion, scrolling = false;
     const velocity = [0, 0], scroll = [0, 0];
@@ -381,21 +448,28 @@ function createShadowBindings({system, onHome, onScroll, send, move, wheel}) {
             motion = setInterval(moveBrowser, 16);
         }
     }
-    const keys = system === "browser" ? browserKeys : system === "media" ? mediaKeys :
+    const singlePad = system === "browser" ? browserKeys : system === "media" ? mediaKeys :
         system === "scummvm" ? {...browserKeys, Start: 116, Select: 27, Y: 32, L: 76, R: 83} :
-        system === "undertale" ? {...shadowKeys, A: 90, B: 88, X: 67, Start: 67} : shadowKeys;
+        system === "undertale" ? {...shadowKeys, A: 90, B: 88, X: 67, Start: 67} : null;
+    const pads = singlePad ? [singlePad] : shadowPadKeys(system, metadata);
+    // Guest keys exist in the emulator profile even before anyone joins.
+    // Typing them on the owner's keyboard must never drive those ports.
+    const guestKeys = new Set(pads.slice(1).flatMap(pad => Object.values(pad)));
     function gamepad({controllerNum = 0, event}) {
-        if (controllerNum !== 0 || !event || !Number.isInteger(event.code)) return;
+        if (!Number.isInteger(controllerNum) || !pads[controllerNum] || !event || !Number.isInteger(event.code)) return;
+        const keys = pads[controllerNum];
+        const source = controllerNum + ":";
         const {type, code, value} = event;
         if (type === 1 && padButtons[code] && [0, 1, true, false].includes(value)) {
             const control = padButtons[code];
-            bind("pad" + code, value ? (control === "Home" ? "Home" : keys[control]) : undefined);
+            if (controllerNum && control === "Home") return;
+            bind(source + "pad" + code, value ? (control === "Home" ? "Home" : keys[control]) : undefined);
         } else if (type === 3 && axes[code] && Number.isFinite(value)) {
             if (system === "browser" || (system === "scummvm" && code < 2)) return browserStick(code, value);
             const control = axes[code] + (value < 0 ? "-" : "+");
             const name = digital.has(system) || system === "media" ? directions[control] : control;
             // Both mobile and gamepad axes have a full deflection of 128.
-            bind("axis" + code, Math.abs(value) >= 51 ? keys[name] : undefined);
+            bind(source + "axis" + code, Math.abs(value) >= 51 ? keys[name] : undefined);
         }
     }
     function pointer({xPercent, yPercent, button, down, wheelX, wheelY}) {
@@ -416,11 +490,19 @@ function createShadowBindings({system, onHome, onScroll, send, move, wheel}) {
         else if (path === "/screencast/pointer" || path === "/screencast/mouse") pointer(body);
         else if (path === "/screencast/buttons" && Array.isArray(body.buttons) && typeof body.down === "boolean") {
             for (const key of body.buttons) {
-                if (Number.isInteger(key) && inputNames[key]) bind("key" + key, body.down ? (key === 27 ? "Home" : key) : undefined);
+                if (!Number.isInteger(key) || !inputNames[key] || guestKeys.has(key)) continue;
+                bind("key" + key, body.down ? (key === 27 ? "Home" : key) : undefined);
             }
         }
     }
-    function release() {
+    function release(player) {
+        if (player !== undefined) {
+            if (!Number.isInteger(player) || !pads[player]) return;
+            for (const source of held.keys()) {
+                if (source.startsWith(player + ":")) bind(source, undefined);
+            }
+            return;
+        }
         clearInterval(motion);
         motion = null;
         velocity.fill(0);
@@ -436,4 +518,4 @@ function createShadowBindings({system, onHome, onScroll, send, move, wheel}) {
     return {input, release, close};
 }
 
-module.exports = {prepareShadowControls, createShadowControls, createShadowBindings, shadowKeys};
+module.exports = {prepareShadowControls, createShadowControls, createShadowBindings, shadowKeys, shadowPadKeys, shadowPlayerCounts};

@@ -103,7 +103,7 @@ async function run() {
         startLaunchCover() { covered = true; covers++; }, stopLaunchCover() { covered = false; },
         stopFullscreenChecks: noop, saveCurrentResolution: noop, ensurePipNotFullscreen: noop, updateTwitchStream: noop, updateMute: noop,
         syncPipWindow: noop, disableQuitMotionDetectGameOnIdle: noop, ensureProperResolution: noop,
-        blankOnboardInstance: noop, pauseRemoteMedia: noop,
+        pauseRemoteMedia: noop,
         console: {log: noop, warn: noop, error: console.error}
     });
     let server;

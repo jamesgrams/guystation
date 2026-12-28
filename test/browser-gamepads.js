@@ -35,8 +35,9 @@ async function checkInput() {
     load(context, "startBrowserGamepadCursor");
     await assert.rejects(context.startBrowserGamepadCursor(), /binding not ready/);
     ready = true;
-    await context.startBrowserGamepadCursor();
-    await context.startBrowserGamepadCursor();
+    const createKeyboard = () => ({cancel() {}});
+    await context.startBrowserGamepadCursor(createKeyboard);
+    await context.startBrowserGamepadCursor(createKeyboard);
     async function poll(ms = 10) {
         assert.strictEqual(timers.length, 1);
         now += ms;
@@ -187,7 +188,7 @@ async function checkBindings() {
         evaluate: async () => { polls++; }
     };
     const context = vm.createContext({
-        browserGamepadBindings: new WeakMap(), browserMouseButtonOwners: new Map(), browserControlsCache: {A: [1]},
+        browserGamepadScript: "cursor", browserGamepadBindings: new WeakMap(), browserMouseButtonOwners: new Map(), browserControlsCache: {A: [1]},
         robot: {
             getMousePos: () => cursor, getScreenSize: () => ({width: 64, height: 32}),
             moveMouse(x, y) { cursor = {x, y}; }, mouseToggle: (edge, button) => clicks.push([edge, button])
