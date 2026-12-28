@@ -1,7 +1,6 @@
 "use strict";
 
-// Inspect the actual outgoing video on a disposable X screen. A hidden cursor
-// on the X server can still appear in the frames Chrome sends to the player.
+// Inspect the actual outgoing tracks on a disposable Shadow desktop.
 const assert = require("assert");
 const fs = require("fs-extra");
 const os = require("os");
@@ -9,6 +8,36 @@ const path = require("path");
 const {promisify} = require("util");
 const {createShadowDesktop, timeout} = require("../src/lib/shadow-desktop");
 const run = promisify(require("child_process").execFile), wait = promisify(setTimeout);
+
+// A live track and increasing RTP byte counts can still be seconds behind
+// the game. Send a short sound through the actual private playback device.
+async function checkAudio(game, capture) {
+    const heard = capture.evaluate(async () => {
+        const reader = new MediaStreamTrackProcessor({track: window.shadowAudio}).readable.getReader();
+        try {
+            while (true) {
+                const {value, done} = await reader.read();
+                if (done) throw new Error("Shadow audio stopped");
+                const samples = new Float32Array(value.numberOfFrames);
+                value.copyTo(samples, {planeIndex: 0, format: "f32-planar"});
+                value.close();
+                if (samples.some(sample => Math.abs(sample) > 0.05)) return;
+            }
+        } finally {
+            await reader.cancel();
+        }
+    });
+    const play = game.evaluate(async () => {
+        const audio = new AudioContext();
+        const tone = audio.createOscillator();
+        tone.connect(audio.destination);
+        tone.start();
+        tone.stop(audio.currentTime + 0.15);
+        await new Promise(resolve => { tone.onended = resolve; });
+        await audio.close();
+    });
+    await timeout(Promise.all([heard, play]), 750, "Shadow audio was silent or delayed");
+}
 
 async function check({env, browser, watch}) {
     const capture = (await browser.pages()).find(page => page.url() === "http://localhost/shadow-capture");
@@ -18,6 +47,7 @@ async function check({env, browser, watch}) {
             constructor() { super(); }
             addTrack(track, ...streams) {
                 if (track.kind === "video") window.shadowFrames = new ImageCapture(track);
+                if (track.kind === "audio") window.shadowAudio = track;
                 return super.addTrack(track, ...streams);
             }
         };
@@ -26,6 +56,7 @@ async function check({env, browser, watch}) {
     const game = await browser.newPage();
     await game.bringToFront();
     await game.waitForFunction(() => document.hasFocus());
+    await checkAudio(game, capture);
     await game.evaluate(() => {
         document.body.style.background = "#808080";
         window.addEventListener("blur", () => { window.blurred = true; });
@@ -76,6 +107,7 @@ async function check({env, browser, watch}) {
     await wait(150);
     assert.deepStrictEqual(await game.evaluate(() => [window.dragged, window.released]), [840, 840]);
     assert(await game.evaluate(() => document.hasFocus() && !window.blurred), "The game lost focus");
+    await checkAudio(game, capture);
 }
 
 async function main() {
@@ -84,14 +116,14 @@ async function main() {
     let desktop;
     try {
         desktop = await createShadowDesktop({onSignal() {}, onExit() {}});
-        await timeout(check(desktop), 30000, "Cursor capture timed out");
+        await timeout(check(desktop), 30000, "Desktop capture timed out");
     } finally {
         if (desktop) await desktop.close();
         await fs.remove(home);
     }
 }
 
-main().then(() => console.log("Shadow cursor checks passed")).catch(error => {
+main().then(() => console.log("Shadow cursor and audio checks passed")).catch(error => {
     console.error(error);
     process.exitCode = 1;
 });

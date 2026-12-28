@@ -196,7 +196,8 @@ async function launch(spec) {
     desktop = await createShadowDesktop({onSignal: data => send("signal", data), onExit: close});
     if (closing) return;
     controls = createShadowControls({
-        system: spec.engine || spec.system, metadata: spec.metadata, env: desktop.env, onHome: () => send("home"), onError: close
+        system: spec.engine || spec.system, metadata: spec.metadata, keyboardProfile: spec.keyboardProfile,
+        env: desktop.env, onHome: () => send("home"), onError: close
     });
     if (spec.system === "media") await launchMedia(spec);
     else {

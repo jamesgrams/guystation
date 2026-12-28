@@ -311,8 +311,10 @@ async function checkGuest(page, ready, events) {
         notify("connect");
     });
     const inputs = (await events()).slice(first).filter(([event]) => event === "shadow-input").map(([, data]) => data);
-    assert(inputs.some(({body}) => body.event.code === 0x131 && body.controllerNum === 0));
-    assert(inputs.every(data => data.path === "/screencast/gamepad"));
+    assert(inputs.some(({body}) => body.event && body.event.code === 0x131 && body.controllerNum === 0));
+    assert.deepStrictEqual(inputs.filter(data => data.path !== "/screencast/gamepad")
+        .map(({path, body}) => [path, body.buttons, body.down]),
+        [["/screencast/buttons", [88], true], ["/screencast/buttons", [88], false]]);
     assert.deepStrictEqual((await events()).pop(), ["shadow-start",
         {...request, resumeOnly: true, previousPlayer: 3, sessionId: "match"}]);
     await page.evaluate(() => started({ok: true, player: 2, sessionId: "match"}));

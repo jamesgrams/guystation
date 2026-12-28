@@ -142,6 +142,15 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
     }
     function input(session, guest, message) {
         if (!message) return;
+        const controllerNum = guest ? guest.peer.player : 0;
+        if (message.path === "/screencast/buttons") {
+            const {buttons, down} = message.body || {};
+            if (!Array.isArray(buttons) || typeof down !== "boolean") return;
+            const keys = buttons.filter(key => Number.isInteger(key) &&
+                !(guest && (key === 27 || key === shadowKeys.Screenshot)));
+            if (keys.length) send(session, "input", {path: message.path, body: {controllerNum, buttons: keys, down}});
+            return;
+        }
         if (message.path !== "/screencast/gamepad") {
             if (!guest) send(session, "input", message);
             return;
@@ -151,7 +160,6 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
         const event = message.body && message.body.event;
         if (!event || !Number.isInteger(event.code)) return;
         if (guest && (event.code === 0x13c || event.code === shadowKeys.Screenshot)) return;
-        const controllerNum = guest ? guest.peer.player : 0;
         send(session, "input", {path: message.path, body: {controllerNum, event}});
     }
     function stopClock(session) {

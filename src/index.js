@@ -10,7 +10,7 @@ const proc = require( 'child_process' );
 const fs = require('fs');
 const fsExtra = require('fs-extra');
 const { findLaunchRom, selectSaveLink, readMetadataFile, updateMetadataFile, emulatorArguments,
-    restoreCitraMetadata } = require("./lib/game-files");
+    restoreCitraMetadata, ensureVbamSaveOverrides } = require("./lib/game-files");
 const { createShadowSession } = require("./lib/shadow-session");
 const {startShadowBrowser, isShadowTarget, tabCaptureFlag, createStationPage} = require("./lib/shadow-browser");
 const {createMediaPreviews} = require("./lib/media-previews");
@@ -3250,7 +3250,10 @@ async function resolveShadowGame({system, game, parents, extension}) {
     }
     const args = emulatorArguments(metadata, launchRom, generateGameDir(system, game, parents),
         save, path.join(save, SCREENSHOTS_DIR));
-    return {system, rom, metadata, save, args, extension, sourceHome: desktopHome};
+    // Snapshot this station's saved keyboard layout for the whole session.
+    const profiles = await fsExtra.readJson(EZ_CONTROL_PATH).catch(() => null);
+    const keyboardProfile = profiles && profiles["Virtual Keyboard"];
+    return {system, rom, metadata, save, args, extension, keyboardProfile, sourceHome: desktopHome};
 }
 
 // Only wait for the menu snapshot, never for the transition to finish. The
@@ -3469,6 +3472,11 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
                 env.GUYSTATION_PS1_SAVE = generateSaveDir(system, game, CURRENT_SAVE_DIR, parents);
                 if( ps1Discs.length > 1 ) env.GUYSTATION_PS1_DISCS = ps1Discs.join("\n");
             }
+        }
+        if( system === SYSTEM_GBA ) {
+            // A custom, read-only override file should not block other games.
+            await ensureVbamSaveOverrides(path.join(desktopHome, ".config/visualboyadvance-m"))
+                .catch(err => console.warn("Could not update VBA-M save overrides:", err.message));
         }
         if( system === SYSTEM_NES && path.basename(command) === "fceux" ) {
             const library = "libguystation-fceux.so";

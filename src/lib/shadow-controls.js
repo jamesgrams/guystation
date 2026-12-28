@@ -6,7 +6,7 @@ const path = require("path");
 const childProcess = require("child_process");
 const execFile = require("util").promisify(childProcess.execFile);
 const {inputNames} = require("./x11map");
-const {citraSaveMetadataPath} = require("./game-files");
+const {citraSaveMetadataPath, ensureVbamSaveOverrides} = require("./game-files");
 const {readEzNativeIni, readBlastemConfig} = require("./ez-config-files");
 const {translateEzKey, releaseVbamShortcut, setMupenDirection, setDesmumeControls,
     setPcsxrControls, updateCitraStick} = require("./ez-bindings");
@@ -21,6 +21,31 @@ const shadowKeys = {
 };
 const directions = {"Axis X-": "Left", "Axis X+": "Right", "Axis Y-": "Up", "Axis Y+": "Down"};
 const digital = new Set(["gba", "snes", "nes", "sg", "nds", "undertale"]);
+// The keys players type are independent of the private keys allocated to
+// each emulator port. Match EZ Config's Virtual Keyboard on a fresh station.
+const virtualKeyboard = {
+    ...shadowKeys, L2: 49, R2: 50, L3: 192, R3: 51,
+    Up: 73, Down: 75, Left: 74, Right: 76,
+    "Axis X-": 37, "Axis X+": 39, "Axis Y-": 38, "Axis Y+": 40
+};
+
+function shadowKeyboard(system, profile) {
+    const bindings = new Map();
+    const action = control => digital.has(system) && directions[control] || control;
+    for (const [control, fallback] of Object.entries(virtualKeyboard)) {
+        if (!profile || typeof profile[control] !== "string") bindings.set(fallback, action(control));
+    }
+    // Explicit bindings win over defaults in a partial EZ Config profile.
+    for (const [control, binding] of Object.entries(profile || {})) {
+        if (!Object.prototype.hasOwnProperty.call(virtualKeyboard, control) || typeof binding !== "string") continue;
+        for (const part of binding.split(",")) {
+            const match = /^key\((\d+)\)$/.exec(part.trim());
+            if (match && inputNames[Number(match[1])]) bindings.set(Number(match[1]), action(control));
+        }
+    }
+    return bindings;
+}
+
 const shadowPlayerCounts = Object.freeze({nes: 4, snes: 4, n64: 4, ngc: 4, wii: 4, sg: 2, ps1: 2, ps2: 2});
 // Only use keys that can be held together without synthesizing modifiers.
 // The Wii Classic Controller uses all 88 (22 per player). Leave the function
@@ -255,6 +280,7 @@ async function prepareShadowControls(spec) {
         return fs.writeFile(file, config.stringify(), {flag: "wx"});
     }
     if (system === "gba") {
+        await ensureVbamSaveOverrides(directory);
         settings.General = {IniVersion: 2};
         settings.Joypad = {Default: 1, SDLGameControllerMode: 0};
         settings.ui = {allowJoystickBackgroundInput: 0};
@@ -359,7 +385,7 @@ const mediaKeys = {A: 32, B: 32, Start: 32, X: 70, Y: 77, L: 37, R: 39, Left: 37
 const browserKeys = {A: "mouse1", B: "mouse3", Start: 32, Select: 9, X: 13, Y: 70,
     L: 33, R: 34, Left: 37, Right: 39, Up: 38, Down: 40};
 
-function createShadowControls({system, metadata, env, onHome, onError, onScroll, spawn = childProcess.spawn}) {
+function createShadowControls({system, metadata, keyboardProfile, env, onHome, onError, onScroll, spawn = childProcess.spawn}) {
     if (!env || !/^:\d+$/.test(env.DISPLAY) || Number(env.DISPLAY.slice(1)) < 191 ||
         !env.XAUTHORITY || !path.isAbsolute(env.XAUTHORITY)) {
         throw new Error("Shadow inputs require a private display.");
@@ -380,7 +406,7 @@ function createShadowControls({system, metadata, env, onHome, onError, onScroll,
     function write(command) {
         if (!closed) child.stdin.write(command + "\n");
     }
-    const controls = createShadowBindings({system, metadata, onHome, onScroll,
+    const controls = createShadowBindings({system, metadata, keyboardProfile, onHome, onScroll,
         send(key, down) {
             if (typeof key === "string") write((down ? "mousedown " : "mouseup ") + key.slice(-1));
             else write((down ? "keydown" : "keyup") + " --delay 0 " + inputNames[key]);
@@ -404,7 +430,7 @@ function createShadowControls({system, metadata, env, onHome, onError, onScroll,
 
 // Decode the same viewer packets for the private X display and a captured
 // Chrome tab. Each destination supplies its own input transport.
-function createShadowBindings({system, metadata, onHome, onScroll, send, move, wheel}) {
+function createShadowBindings({system, metadata, keyboardProfile, onHome, onScroll, send, move, wheel}) {
     const held = new Map();
     let closed = false, motion, scrolling = false;
     const velocity = [0, 0], scroll = [0, 0];
@@ -452,9 +478,32 @@ function createShadowBindings({system, metadata, onHome, onScroll, send, move, w
         system === "scummvm" ? {...browserKeys, Start: 116, Select: 27, Y: 32, L: 76, R: 83} :
         system === "undertale" ? {...shadowKeys, A: 90, B: 88, X: 67, Start: 67} : null;
     const pads = singlePad ? [singlePad] : shadowPadKeys(system, metadata);
-    // Guest keys exist in the emulator profile even before anyone joins.
-    // Typing them on the owner's keyboard must never drive those ports.
-    const guestKeys = new Set(pads.slice(1).flatMap(pad => Object.values(pad)));
+    const keyboard = singlePad ? null : shadowKeyboard(system, keyboardProfile);
+    const privateKeys = new Set(pads.flatMap(pad => Object.values(pad)));
+    privateKeys.add(shadowKeys.Screenshot);
+    function keyboardInput({controllerNum = 0, buttons, down}) {
+        if (!Number.isInteger(controllerNum) || !pads[controllerNum] || !Array.isArray(buttons) || typeof down !== "boolean") return;
+        for (const key of buttons) {
+            if (!Number.isInteger(key) || !inputNames[key]) continue;
+            const action = keyboard && keyboard.get(key);
+            let target;
+            if (key === 27) {
+                if (controllerNum) continue;
+                target = "Home";
+            } else if (action === "Screenshot") {
+                if (controllerNum) continue;
+                target = shadowKeys.Screenshot;
+            } else if (action) {
+                target = pads[controllerNum][action];
+            } else {
+                // Guests can only operate their own pad. Never let a raw key
+                // trigger an internal binding on another player's port.
+                if (controllerNum || (keyboard && privateKeys.has(key))) continue;
+                target = key;
+            }
+            if (target) bind(controllerNum + ":key" + key, down ? target : undefined);
+        }
+    }
     function gamepad({controllerNum = 0, event}) {
         if (!Number.isInteger(controllerNum) || !pads[controllerNum] || !event || !Number.isInteger(event.code)) return;
         const keys = pads[controllerNum];
@@ -488,12 +537,7 @@ function createShadowBindings({system, metadata, onHome, onScroll, send, move, w
         const {path, body} = message;
         if (path === "/screencast/gamepad") gamepad(body);
         else if (path === "/screencast/pointer" || path === "/screencast/mouse") pointer(body);
-        else if (path === "/screencast/buttons" && Array.isArray(body.buttons) && typeof body.down === "boolean") {
-            for (const key of body.buttons) {
-                if (!Number.isInteger(key) || !inputNames[key] || guestKeys.has(key)) continue;
-                bind("key" + key, body.down ? (key === 27 ? "Home" : key) : undefined);
-            }
-        }
+        else if (path === "/screencast/buttons") keyboardInput(body);
     }
     function release(player) {
         if (player !== undefined) {

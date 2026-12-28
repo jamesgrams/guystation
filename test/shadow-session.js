@@ -295,9 +295,14 @@ async function multiplayer() {
         for (const guest of [two, three, four]) guest.send("shadow-input", packet(0));
         assert.deepStrictEqual(sent("input"), [packet(0), packet(1), packet(2), packet(3)]);
 
+        const keyboard = (controllerNum, buttons) => ({path: "/screencast/buttons", body: {controllerNum, buttons, down: true}});
+        owner.send("shadow-input", keyboard(3, [37]));
+        two.send("shadow-input", keyboard(0, [37, "88", 27, 187]));
+        assert.deepStrictEqual(sent("input").slice(4), [keyboard(0, [37]), keyboard(1, [37])]);
         two.send("shadow-home", {token: token + 2});
         two.send("shadow-input", packet(0));
-        assert.strictEqual(sent("input").length, 4);
+        two.send("shadow-input", keyboard(0, [37]));
+        assert.strictEqual(sent("input").length, 6);
         assert.deepStrictEqual(sent("unwatch"), [peer]);
         three.send("disconnect");
         const resume = {resumeOnly: true, sessionId, previousPlayer: 2};
@@ -471,7 +476,7 @@ async function resolveCatalog() {
         browser: {games: {Site: {siteUrl: "https://example.org/"}, Stream: {siteUrl: "http://localhost/assets/stream.html"}}}
     };
     const state = vm.createContext({
-        URL, path, fsExtra: fs, fs, systemsDict: entries, desktopHome: root,
+        URL, path, fsExtra: fs, fs, systemsDict: entries, desktopHome: root, EZ_CONTROL_PATH: path.join(root, "profiles.json"),
         sambaOn: false, MEDIA: "media", BROWSER: "browser", CURRENT_SAVE_DIR: "current",
         SCREENSHOTS_DIR: "screenshots", STATUS_DOWNLOADING: "downloading", STATUS_ROM_FAILED: "failed",
         ERROR_MESSAGES: {noGame: "Missing game", noRomFile: "Missing ROM"},
@@ -492,6 +497,10 @@ async function resolveCatalog() {
         await fs.symlink("Slot 2", selected);
         const request = {system: "snes", game: "Game", parents: [], command: "untrusted", save: "/tmp"};
         const spec = await state.resolveShadowGame(request);
+        assert(!spec.keyboardProfile);
+        const profile = {A: "key(66)", Up: "key(73)"};
+        await fs.writeJson(state.EZ_CONTROL_PATH, {"Virtual Keyboard": profile, Other: {A: "key(65)"}});
+        assert.deepStrictEqual((await state.resolveShadowGame({...request, keyboardProfile: {A: "key(90)"}})).keyboardProfile, profile);
         assert.strictEqual(spec.metadata.command, process.execPath);
         assert.strictEqual(spec.save, save);
         assert.deepStrictEqual(spec.args, ["-sramdir", save, "-sshotdir", save + "/screenshots/", "-fullscreen", spec.rom]);

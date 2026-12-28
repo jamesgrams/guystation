@@ -5,7 +5,27 @@ const fs = require("fs-extra");
 const os = require("os");
 const path = require("path");
 const {prepareShadowControls} = require("../src/lib/shadow-controls");
-const {citraSaveMetadataPath} = require("../src/lib/game-files");
+const {citraSaveMetadataPath, ensureVbamSaveOverrides} = require("../src/lib/game-files");
+
+async function checkVbam(root) {
+    const home = path.join(root, "gba");
+    const config = path.join(home, ".config/visualboyadvance-m");
+    const file = path.join(config, "vba-over.ini");
+    await prepareShadowControls({system: "gba", home, metadata: require("../systems/gba/metadata.json")});
+    const overrides = await fs.readFile(file, "utf8");
+    for (const id of ["ALUE", "ALUP"]) {
+        assert(overrides.includes("[" + id + "]\nsaveType=1\ncoreOptions.saveType=1\nmirroringEnabled=0"));
+    }
+    assert(!/saveType=/i.test(await fs.readFile(path.join(config, "vbam.ini"), "utf8")));
+    const custom = "# Custom settings\n[TEST]\nrtcEnabled=1\n[ALUE]\nsaveType=3";
+    await fs.writeFile(file, custom);
+    await ensureVbamSaveOverrides(config);
+    const merged = await fs.readFile(file, "utf8");
+    assert(merged.startsWith(custom + "\n"));
+    assert.deepStrictEqual(merged.match(/\[ALU[EP]\]/g), ["[ALUE]", "[ALUP]"]);
+    await ensureVbamSaveOverrides(config);
+    assert.strictEqual(await fs.readFile(file, "utf8"), merged);
+}
 
 async function check() {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "gs-shadow-saves-"));
@@ -24,6 +44,7 @@ async function check() {
         return target + ".metadata";
     }
     try {
+        await checkVbam(root);
         await fs.writeFile(path.join(root, "citra"), '#!/bin/sh\necho "$TEST_TITLE"\n', {mode: 0o700});
         const existing = path.join(root, "existing");
         await fs.outputFile(path.join(existing, "folder", "progress.bin"), "save");

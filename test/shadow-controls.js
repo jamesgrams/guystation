@@ -197,7 +197,7 @@ async function inputs() {
         child.stdin.end = () => child.emit("exit", 0);
         return child;
     }
-    const open = system => createShadowControls({system, env, spawn, onHome: () => homes++});
+    const open = (system, keyboardProfile) => createShadowControls({system, keyboardProfile, env, spawn, onHome: () => homes++});
     assert.throws(() => createShadowControls({env: {...env, DISPLAY: ":0"}, spawn}), /private display/);
     assert.throws(() => createShadowControls({env: {DISPLAY: ":207"}, spawn}), /private display/);
     let controls = open("snes");
@@ -247,13 +247,27 @@ async function inputs() {
         controls = open(system);
         const pads = shadowPadKeys(system);
         const ownerHome = homes;
+        const guestKeys = pads.slice(1).flatMap(pad => Object.values(pad));
         for (const down of [true, false]) {
-            const buttons = pads.slice(1).flatMap(pad => Object.values(pad));
-            input("buttons", {buttons: buttons.concat(pads[0].A, 187, 27), down});
+            input("buttons", {buttons: guestKeys, down});
+        }
+        // Incoming keys such as 1/2 may be assigned to other ports inside
+        // the emulator. They must only ever activate the owner's buttons.
+        const reserved = new Set(guestKeys.map(key => inputNames[key]));
+        for (const command of commands.splice(0)) assert(!reserved.has(command.split(" ").pop()));
+        for (const down of [true, false]) {
+            input("buttons", {buttons: [88, 187, 27], down});
         }
         assert.strictEqual(homes, ownerHome + 1);
         assert.deepStrictEqual(commands.splice(0), ["keydown --delay 0 x", "keydown --delay 0 equal",
             "keyup --delay 0 x", "keyup --delay 0 equal"]);
+        for (let i = 0; i < count; i++) {
+            input("buttons", {controllerNum: i, buttons: i ? [88, 27, 187, 115] : [88], down: true});
+        }
+        assert.deepStrictEqual(commands.splice(0), pads.map(pad => "keydown --delay 0 " + inputNames[pad.A]));
+        for (let i = 0; i < count; i++) controls.release(i);
+        assert.deepStrictEqual(commands.splice(0), pads.map(pad => "keyup --delay 0 " + inputNames[pad.A]));
+        assert.strictEqual(homes, ownerHome + 1);
         const used = new Set(), native = new Set();
         const press = (controllerNum, code, value = 1, type = 1) =>
             input("gamepad", {controllerNum, event: {type, code, value}});
@@ -281,6 +295,40 @@ async function inputs() {
         assert.deepStrictEqual(commands.splice(0), ["keydown --delay 0 " + held[1]]);
         controls.close();
         assert.deepStrictEqual(commands.splice(0).sort(), held.map(key => "keyup --delay 0 " + key).sort());
+    }
+    function checkKeys(keys, names) {
+        for (const down of [true, false]) input("buttons", {buttons: keys, down});
+        assert.deepStrictEqual(commands.splice(0), ["keydown", "keyup"].flatMap(event =>
+            names.map(name => event + " --delay 0 " + name)));
+    }
+    for (const system of ["gba", "nds", "nes", "snes", "sg"]) {
+        controls = open(system);
+        // The D-pad, arrow keys and real controller can hold one direction together.
+        key(74, true);
+        key(37, true);
+        pad(0x222, 1);
+        key(74, false);
+        key(37, false);
+        assert.deepStrictEqual(commands.splice(0), ["keydown --delay 0 Left"]);
+        pad(0x222, 0);
+        assert.deepStrictEqual(commands.splice(0), ["keyup --delay 0 Left"]);
+        if (system !== "nes" && system !== "sg") checkKeys([49, 50], ["c", "v"]);
+        controls.close();
+    }
+    for (const system of ["3ds", "n64", "ngc", "wii", "psp", "ps1", "ps2"]) {
+        controls = open(system);
+        checkKeys([37, 38, 39, 40, 74, 73, 76, 75, 49, 50], ["j", "i", "l", "k", "Left", "Up", "Right", "Down", "c", "v"]);
+        if (system === "ps1" || system === "ps2") checkKeys([192, 51], ["d", "e"]);
+        controls.close();
+    }
+    controls = open("snes", {A: "key(66),key(49)", Screenshot: "key(44)"});
+    checkKeys([66, 49, 44], ["x", "equal"]);
+    checkKeys([88, 187], []);
+    controls.close();
+    for (const system of ["browser", "media", "scummvm", "undertale"]) {
+        controls = open(system);
+        checkKeys([37, 74, 49], ["Left", "j", "1"]);
+        controls.close();
     }
     controls = open("snes");
     const fourth = shadowPadKeys("snes")[3];

@@ -137,8 +137,12 @@ async function createShadowDesktop({onSignal, onExit}) {
                 try { resolve(JSON.parse(line)); } catch (err) { reject(err); }
             });
         }), 15000, "Timed out starting the Shadow Launch desktop.");
+        // Chrome needs the remapped microphone to enumerate an input, but
+        // recording through it queues seconds of audio. Read the private
+        // playback monitor directly, leaving the game's environment alone.
         browser = await puppeteer.launch({
-            executablePath: "/usr/bin/google-chrome", env, headless: false, defaultViewport: null, pipe: true,
+            executablePath: "/usr/bin/google-chrome", env: {...env, PULSE_SOURCE: env.PULSE_SINK + ".monitor"},
+            headless: false, defaultViewport: null, pipe: true,
             userDataDir: path.join(env.HOME, "chrome"), handleSIGTERM: false, handleSIGINT: false,
             args: ["--no-sandbox", "--disable-gpu", "--start-fullscreen", "--autoplay-policy=no-user-gesture-required",
                 "--force-fieldtrials=WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/",
@@ -163,6 +167,12 @@ async function createShadowDesktop({onSignal, onExit}) {
         await capture.exposeFunction("captureEnded", lost);
         await capture.bringToFront();
         await timeout(capture.evaluate(captureShadow), 15000, "Could not capture the Shadow Launch display.");
+        // The idle null sink can already have up to two seconds of silence
+        // queued. Restart its clock once Chrome has requested short buffers,
+        // before any game is running or any viewer can join.
+        for (const suspended of ["1", "0"]) {
+            await run("pactl", ["suspend-sink", env.PULSE_SINK, suspended], {env, timeout: 2000});
+        }
         // Openbox has no compositor. Minimize the separate capture window
         // and the sharing indicator before the game is opened.
         const hide = pattern => run("xdotool", ["search", "--onlyvisible", "--name", pattern, "windowminimize", "%@"],

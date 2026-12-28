@@ -10605,7 +10605,7 @@ function emitScreencastInput(path, body, ack) {
         });
         return;
     }
-    if( viewer.guest && path !== "/screencast/gamepad" ) {
+    if( viewer.guest && path !== "/screencast/gamepad" && path !== "/screencast/buttons" ) {
         if( ack ) ack();
         return;
     }

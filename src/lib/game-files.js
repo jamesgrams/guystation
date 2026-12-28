@@ -162,6 +162,25 @@ async function restoreCitraMetadata(save, target) {
     }
 }
 
+// Super Monkey Ball Jr. includes signatures for three save chips. VBA-M
+// picks SRAM even though both cartridges use EEPROM. Let the emulator match
+// the cartridge ID, including for renamed ROMs and existing blank SRAM files.
+async function ensureVbamSaveOverrides(directory) {
+    await fs.ensureDir(directory);
+    const {O_APPEND, O_CREAT, O_NOFOLLOW, O_RDWR} = fs.constants;
+    const file = await fs.promises.open(path.join(directory, "vba-over.ini"), O_APPEND | O_CREAT | O_NOFOLLOW | O_RDWR);
+    try {
+        const existing = await file.readFile("utf8");
+        const sections = ["ALUE", "ALUP"].filter(id => !new RegExp("^\\s*\\[" + id + "\\]", "m").test(existing));
+        // The wx frontend reads coreOptions.saveType, while its editor and
+        // older versions use saveType. Preserve any user-defined sections.
+        if (sections.length) await file.appendFile((existing ? "\n" : "") + sections.map(id =>
+            "# Super Monkey Ball Jr.\n[" + id + "]\nsaveType=1\ncoreOptions.saveType=1\nmirroringEnabled=0\n").join("\n"));
+    } finally {
+        await file.close();
+    }
+}
+
 // Use the same fork-specific flags for normal and private launches. Only the
 // selected save and screenshot destinations differ between desktops.
 function emulatorArguments(metadata, launchRom, gameDir, saveDir, screenshotsDir) {
@@ -184,5 +203,5 @@ function emulatorArguments(metadata, launchRom, gameDir, saveDir, screenshotsDir
     return args;
 }
 
-module.exports = { findLaunchRom, selectSaveLink, readMetadataFile, updateMetadataFile, emulatorArguments,
+module.exports = { findLaunchRom, selectSaveLink, readMetadataFile, updateMetadataFile, emulatorArguments, ensureVbamSaveOverrides,
     citraSaveMetadataPath, restoreCitraMetadata };
