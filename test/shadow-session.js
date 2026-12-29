@@ -299,6 +299,17 @@ async function multiplayer() {
         assert.deepStrictEqual(two.events, [["shadow-signal", {description: "offer"}]]);
         assert(!owner.events.length && !three.events.length);
 
+        const status = {shadow: true, available: true, generation: "this-game", active: false, label: "1×"};
+        child.emit("message", {type: "speed", data: status});
+        assert.deepStrictEqual(owner.events.pop(), ["screencast-speed", status]);
+        assert.strictEqual(two.events.length, 1);
+        const speed = {path: "/screencast/speed", body: {generation: "this-game", key: "Escape"}};
+        two.send("shadow-input", speed);
+        owner.send("shadow-input", {...speed, body: {generation: "previous"}});
+        assert.deepStrictEqual(sent("speed"), []);
+        owner.send("shadow-input", speed);
+        assert.deepStrictEqual(sent("speed"), ["this-game"]);
+
         // The same device must never become owner, even if it sends the
         // owner's token in a second request while joined as a guest.
         assert((await two.request("shadow-start", target)).error);
@@ -482,6 +493,95 @@ async function singlePlayerHandoff(manager, workers) {
     assert((await reconnect.request("shadow-quit", {token: finalClaim.token})).ok);
     assert((await phone.request("shadow-start", claim)).error);
     assert(!manager.running());
+}
+
+async function playerOwnership() {
+    const alice = {playerDevice: "tablet", playerId: "alice"};
+    const bob = {playerDevice: "phone", playerId: "bob"};
+    const stale = {...bob, playerId: "alice"};
+    const resolutions = [], specs = [], launches = [], times = [];
+    const selected = {tablet: "alice", phone: "bob", restricted: "child"};
+    let finishAuthorization;
+    async function authorize(request, system) {
+        if (request.delay) await new Promise(done => { finishAuthorization = done; });
+        const id = selected[request.playerDevice];
+        if (!id || (request.playerId && request.playerId !== id)) throw new Error("Stale device");
+        if (id === "child" && system === "wii") throw new Error("Blocked system");
+        return id;
+    }
+    const manager = createShadowSession({
+        tvSystem: () => "gba", busy: () => false, authorize,
+        async resolve(item) {
+            resolutions.push({...item});
+            item.playerId = await authorize(item, item.system);
+            if (item.game === "Changed") selected.phone = "alice";
+            return {...item};
+        },
+        recordLaunch: async item => launches.push({...item}),
+        recordTime: async item => times.push({...item}),
+        worker() {
+            const child = Object.assign(new EventEmitter(), {connected: true});
+            child.send = ({type, data}) => {
+                if (type === "launch") {
+                    specs.push(data);
+                    setImmediate(() => child.emit("message", {type: "ready"}));
+                }
+                if (type === "quit") setImmediate(() => child.emit("exit", 0));
+            };
+            return child;
+        }
+    });
+    const owner = connect(manager), guest = connect(manager), other = connect(manager);
+    const second = {...target, ...bob, token: token + "-bob"};
+    const restricted = {playerDevice: "restricted", playerId: "child"};
+    try {
+        assert.match((await owner.request("shadow-start", {...target, ...stale})).error, /Stale device/);
+        assert.deepStrictEqual(await owner.request("shadow-start", {...target, playerDevice: alice.playerDevice}), {ok: true});
+        assert.deepStrictEqual(specs, [targetWithoutToken()], "the worker receives no player or device identifiers");
+        owner.send("shadow-watch", {token});
+        assert.match((await guest.request("shadow-start", {...second, ...stale, join: true})).error, /Stale device/);
+        assert.match((await guest.request("shadow-start", {...second, ...restricted, join: true})).error, /Blocked/);
+        assert.strictEqual((await guest.request("shadow-start", {...second, join: true})).player, 1);
+        owner.send("shadow-home", {token});
+        owner.send("disconnect");
+        const offer = availableGame(manager, target);
+        assert.match((await other.request("shadow-rejoin", {token, ...stale})).error, /Stale device/);
+        assert((await owner.request("shadow-rejoin", {token, ...alice})).ok);
+        assert.match((await other.request("shadow-start", {token, ...restricted, system: "gba", resumeOnly: true})).error, /Blocked/);
+        const claim = {...second, sessionId: offer.sessionId, claim: true, resumeOnly: true};
+        assert.match((await guest.request("shadow-start", {...claim, ...restricted})).error, /Blocked/);
+        assert.deepStrictEqual(manager.currentGame(), offer);
+        const racing = other.request("shadow-start", {...claim, ...alice, delay: true, token: token + "-late"});
+        assert((await guest.request("shadow-start", claim)).ok);
+        finishAuthorization();
+        assert((await racing).missing, "a delayed authorization cannot displace the new viewer");
+        guest.send("shadow-watch", {token: second.token});
+        guest.send("shadow-home", {token: second.token});
+        assert((await guest.request("shadow-start", {...second, resumeOnly: true})).ok);
+        guest.send("shadow-watch", {token: second.token});
+        guest.send("shadow-home", {token: second.token});
+        assert.strictEqual(resolutions.length, 2, "resuming and joining never resolve a different save");
+        const next = {...second, game: "Other", token: token + "-other"};
+        const replace = next => guest.request("shadow-quit", {token: second.token, next});
+        assert.match((await replace({...next, ...stale})).error, /Stale device/);
+        assert.match((await replace({...next, game: "Changed", playerId: undefined})).error, /Stale device/,
+            "a player switch during preflight must leave the old game running");
+        selected.phone = "bob";
+        assert(manager.running());
+        assert((await replace(next)).ok);
+        assert((await guest.request("shadow-start", next)).ok);
+        const replacement = {...targetWithoutToken(), game: next.game};
+        assert.deepStrictEqual(resolutions.slice(-2), [
+            {system: next.system, game: next.game, parents: next.parents, ...bob}, {...replacement, ...bob}
+        ], "both replacement preflight and startup use the requesting device");
+        guest.send("shadow-watch", {token: next.token});
+        assert((await guest.request("shadow-quit", {token: next.token})).ok);
+        const original = {...targetWithoutToken(), playerId: alice.playerId};
+        assert.deepStrictEqual(launches, [original, original, original, {...replacement, playerId: bob.playerId}]);
+        assert.deepStrictEqual(times, launches, "Home and Quit record time against the original save owner");
+    } finally {
+        await manager.shutdown();
+    }
 }
 
 async function switchGames() {
@@ -669,18 +769,26 @@ async function resolveCatalog() {
         snes: {games: {Game: {rom: "game.sfc"}}},
         browser: {games: {Site: {siteUrl: "https://example.org/"}, Stream: {siteUrl: "http://localhost/assets/stream.html"}}}
     };
+    const players = new (require("../src/lib/players"))();
+    const device = "a".repeat(32);
+    const independent = {
+        player: {id: "b".repeat(24), name: "Tablet", blocked: []},
+        systems: {snes: {games: {Away: {rom: "away.sfc"}}}}
+    };
     const state = vm.createContext({
         URL, path, fsExtra: fs, fs, systemsDict: entries, desktopHome: root, EZ_CONTROL_PATH: path.join(root, "profiles.json"),
+        players, SEPARATOR: path.sep, SAVES_DIR: "saves",
+        playerView: async playerDevice => playerDevice === device ? independent : undefined,
         sambaOn: false, MEDIA: "media", BROWSER: "browser", CURRENT_SAVE_DIR: "current",
         SCREENSHOTS_DIR: "screenshots", STATUS_DOWNLOADING: "downloading", STATUS_ROM_FAILED: "failed",
         ERROR_MESSAGES: {noGame: "Missing game", noRomFile: "Missing ROM"},
         readSystemMetadata: async () => ({command: process.execPath, saveDirFlag: "-sramdir", saveDirArgType: " ",
             screenshotsDirFlag: "-sshotdir", screenshotsDirArgType: " ", argsFirst: true, extraFlags: ["-fullscreen"]}),
-        generateGameDir: () => root, generateSavesDir: () => path.join(root, "saves"),
+        generateGameDir: () => root,
         launchRomLocation: (system, game, file) => path.join(root, file),
         emulatorArguments, findLaunchRom
     });
-    for (const name of ["getGameDictEntry", "isInvalidGame", "resolveShadowGame"]) {
+    for (const name of ["getGameDictEntry", "isInvalidGame", "generateSavesDir", "authorizeShadowPlayer", "resolveShadowGame"]) {
         vm.runInContext(source.match(new RegExp("^ *(?:async )?function " + name + "\\([^]*?^\\}", "m"))[0], state);
     }
     try {
@@ -691,6 +799,34 @@ async function resolveCatalog() {
         await fs.symlink("Slot 2", selected);
         const request = {system: "snes", game: "Game", parents: [], command: "untrusted", save: "/tmp"};
         const spec = await state.resolveShadowGame(request);
+        assert.strictEqual(request.playerId, "default");
+        const away = {system: "snes", game: "Away", parents: [], playerDevice: device};
+        const privateSave = path.join(root, "guystation-players", independent.player.id, "saves", "Slot 3");
+        await fs.ensureFile(path.join(root, "away.sfc"));
+        await fs.ensureDir(privateSave);
+        await fs.symlink("Slot 3", path.join(path.dirname(privateSave), "current"));
+        assert.strictEqual((await state.resolveShadowGame(away)).save, privateSave);
+        assert.strictEqual(away.playerId, independent.player.id);
+        assert.strictEqual(players.current.id, "default", "a device launch leaves the TV player alone");
+        await assert.rejects(state.resolveShadowGame({...away, playerId: "default"}), /player changed/i);
+        await assert.rejects(state.resolveShadowGame({...request, game: "Away"}), /Missing game/);
+        independent.player.blocked = ["snes"];
+        await assert.rejects(state.resolveShadowGame({...away}), /blocked/);
+        assert.strictEqual((await state.resolveShadowGame({...request})).save, save);
+        independent.player.blocked = [];
+        players.follow({...players.current, blocked: ["snes"]});
+        await assert.rejects(state.resolveShadowGame({...request}), /blocked/);
+        assert.strictEqual((await state.resolveShadowGame({...away})).save, privateSave);
+        players.follow();
+        const readMetadata = state.readSystemMetadata;
+        state.readSystemMetadata = async () => {
+            players.follow(independent.player);
+            return readMetadata();
+        };
+        assert.strictEqual((await state.resolveShadowGame({...request})).save, save,
+            "switching the TV player during startup cannot redirect a pending game's save");
+        players.follow();
+        state.readSystemMetadata = readMetadata;
         assert(!spec.keyboardProfile);
         const profile = {A: "key(66)", Up: "key(73)"};
         const mapped = [{A: "key(65)", nunchuk: true}, {noExtension: true, nunchuk: true}, {A: "button(0)-0003-0003"}];
@@ -727,7 +863,7 @@ async function resolveCatalog() {
     }
 }
 
-sessions().then(multiplayer).then(switchGames).then(shadowGraphics).then(dolphinStartup).then(resolveCatalog)
+sessions().then(multiplayer).then(playerOwnership).then(switchGames).then(shadowGraphics).then(dolphinStartup).then(resolveCatalog)
     .then(() => console.log("Shadow session checks passed")).catch(error => {
     console.error(error);
     process.exitCode = 1;

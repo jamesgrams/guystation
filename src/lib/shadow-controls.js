@@ -8,6 +8,7 @@ const execFile = require("util").promisify(childProcess.execFile);
 const {inputNames} = require("./x11map");
 const {citraSaveMetadataPath, ensureVbamSaveOverrides} = require("./game-files");
 const {readEzNativeIni, readBlastemConfig} = require("./ez-config-files");
+const {configureSpeed} = require("./emulator-speed");
 const {inheritSettings, readShadowPreferences} = require("./shadow-preferences");
 const {translateEzKey, releaseVbamShortcut, setMupenDirection, setDesmumeControls,
     setPcsxrControls, updateCitraStick} = require("./ez-bindings");
@@ -106,6 +107,25 @@ const configFiles = {
     ps1: ".pcsxr/plugins/dfinput.cfg", "3ds": ".config/citra-emu/qt-config.ini",
     ps2: "pcsx2/bin/inis/OnePAD2.ini"
 };
+
+// Stage speed shortcuts after the private pad and screenshot bindings. The
+// worker never reads or writes a TV profile to handle an incoming button.
+async function prepareShadowSpeed(system, home) {
+    const overrides = {
+        ngc: ".config/dolphin-emu/Hotkeys.ini", wii: ".config/dolphin-emu/Hotkeys.ini",
+        nes: ".config/fceux-guystation/fceux.cfg", ps2: "pcsx2/bin/inis/PCSX2_keys.ini"
+    };
+    const file = path.join(home, overrides[system] || configFiles[system]);
+    const aux = {
+        ngc: ".config/dolphin-emu/GCPadNew.ini", wii: ".config/dolphin-emu/WiimoteNew.ini",
+        nes: configFiles.nes, ps2: configFiles.ps2, nds: configFiles.nds + ".cfg"
+    }[system];
+    const text = await fs.readFile(file, "utf8");
+    const speed = configureSpeed(system, text, true, aux && await fs.readFile(path.join(home, aux), "utf8"));
+    if (!speed) return;
+    if (speed.text !== text) await fs.writeFile(file, speed.text);
+    return speed.plan;
+}
 
 async function readBiosSettings(file, flat) {
     const data = await fs.readFile(file, "utf8").catch(err => {
@@ -490,7 +510,7 @@ function createShadowControls({system, metadata, keyboardProfile, controllerProf
             }
         }
     });
-    return {input: controls.input, release: controls.release, close() {
+    return {input: controls.input, release: controls.release, holdKey: controls.holdKey, close() {
         if (closed) return;
         controls.close();
         closed = true;
@@ -642,7 +662,14 @@ function createShadowBindings({system, metadata, keyboardProfile, controllerProf
         release();
         closed = true;
     }
-    return {input, release, close};
+    // DeSmuME's boost already has a pad mapping. Releasing that shoulder
+    // must not cancel the latched button, or vice versa.
+    function holdKey(name, down) {
+        const code = Number(Object.keys(inputNames).find(code => inputNames[code] === name));
+        if (!code) throw new Error("Unsupported speed shortcut");
+        if (!closed) bind("0:speed", down ? code : undefined);
+    }
+    return {input, release, holdKey, close};
 }
 
-module.exports = {prepareShadowControls, createShadowControls, createShadowBindings, shadowKeys, shadowPadKeys, shadowPlayerCounts};
+module.exports = {prepareShadowControls, prepareShadowSpeed, createShadowControls, createShadowBindings, shadowKeys, shadowPadKeys, shadowPlayerCounts};

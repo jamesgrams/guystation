@@ -26,6 +26,13 @@ function sameGame(item, {system, game, parents = []}) {
         parents.length === item.parents.length && item.parents.every((part, i) => part === parents[i]);
 }
 
+function launchItem({system, game, parents = [], playerDevice, playerId}) {
+    const item = {system, game, parents};
+    if (playerDevice !== undefined) item.playerDevice = playerDevice;
+    if (playerId !== undefined) item.playerId = playerId;
+    return item;
+}
+
 // Only the server can choose a signaling peer. Never forward routing fields
 // supplied by a browser, even when that browser owns the game.
 function signalData(message) {
@@ -96,7 +103,7 @@ function startWorker(home, save, system, account) {
     });
 }
 
-function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime, onLocksChanged = () => {}, onGameChanged = () => {}, worker = startWorker,
+function createShadowSession({tvSystem, busy, resolve, authorize, recordLaunch, recordTime, onLocksChanged = () => {}, onGameChanged = () => {}, worker = startWorker,
     browserWorker, grace = 5 * 60 * 1000, startup = 45000, guestTimeout = 30000}) {
     let active;
 
@@ -185,6 +192,12 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
     }
     function input(session, guest, message) {
         if (!message) return;
+        if (message.path === "/screencast/speed") {
+            if (!guest && session.speedGeneration && message.body && message.body.generation === session.speedGeneration) {
+                send(session, "speed", session.speedGeneration);
+            }
+            return;
+        }
         const controllerNum = guest ? guest.peer.player : 0;
         if (message.path === "/screencast/buttons") {
             const {buttons, down} = message.body || {};
@@ -268,6 +281,7 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
         if (session.closing) return;
         if (session.watching) {
             session.watching = false;
+            session.speedGeneration = undefined;
             endGuests(session);
             send(session, "home");
             stopClock(session);
@@ -279,7 +293,10 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
     }
     async function launch(session) {
         try {
-            const spec = await resolve(session.item);
+            // The resolver pins the save owner on the item. Only the resolved
+            // game settings belong in the worker, even after a P1 handoff.
+            const {playerDevice, playerId, ...spec} = await resolve(session.item);
+            delete session.item.playerDevice;
             if (session.closing) return;
             if (spec.save && spec.system !== "steam" && path.basename(spec.save) !== "current") {
                 session.saveSlot = spec.save;
@@ -332,6 +349,9 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
                         else if (payload) guest.socket.emit("shadow-signal", payload);
                         break;
                     }
+                } else if (type === "speed" && session.started != null && session.socket) {
+                    session.speedGeneration = data.generation;
+                    session.socket.emit("screencast-speed", data);
                 } else if (type === "pointer" && session.watching && session.socket) {
                     (session.socket.volatile || session.socket).emit("shadow-pointer", data);
                 } else if (type === "home" && session.watching) {
@@ -361,8 +381,7 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
         if (request.next !== undefined) {
             // Check the new game before closing the paused one. In particular,
             // a busy TV emulator or a missing ROM should leave Resume available.
-            const {system, game, parents = []} = request.next || {};
-            const next = {system, game, parents};
+            const next = launchItem(request.next || {});
             const switchError = () => {
                 if (active !== session || session.socket !== socket || session.token !== request.token ||
                     !session.ready || session.closing || session.watching) {
@@ -373,6 +392,7 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
             const error = switchError();
             if (error) return {error};
             await resolve(next);
+            if (authorize) await authorize(next, next.system);
             // Reading a mounted catalog can take long enough for a different
             // viewer to take over, or for the TV to start using this emulator.
             const changed = switchError();
@@ -382,9 +402,18 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
         return {ok: true};
     }
     async function start(socket, request) {
-        const {token, system, game, parents = [], resumeOnly} = request;
+        const {token, system, resumeOnly} = request;
         if (typeof token !== "string" || token.length < 22 || token.length > 128) return {error: "Invalid Shadow Launch session."};
         const claim = request.claim === true;
+        if (active && authorize && (claim || request.join === true || token === active.token)) {
+            // Check the viewer against the running system, never a system
+            // supplied by a reconnect. A remote check may outlive this offer.
+            const session = active, id = session.id, owner = session.token;
+            await authorize(request, session.item.system);
+            if (session !== active || session.closing || session.id !== id || session.token !== owner || socket.connected === false) {
+                return {error: "The shadow session changed. Reopen Shadow Launch to check.", missing: true};
+            }
+        }
         if (claim && (!active || !active.available || active.closing || resumeOnly !== true || request.join ||
             request.sessionId !== active.id || token === active.id || !sameGame(active.item, request))) {
             return {error: "This shadow game is no longer available to resume.", missing: true};
@@ -415,9 +444,8 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
         if (error) return {error};
         // Reserve the system before reading any files so a simultaneous TV launch
         // cannot take its emulator or change its save directory.
-        const session = active = {token, socket, item: {system, game, parents},
+        const session = active = {token, socket, item: launchItem(request),
             id: randomBytes(12).toString("hex"), guests: new Map(), generation: 0};
-        if (typeof request.playerId === "string") session.item.playerId = request.playerId;
         if (system === "wii" && ["Nunchuk", "Classic", "None"].includes(request.extension)) {
             session.item.extension = request.extension;
         }
@@ -451,9 +479,17 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
         });
         // A tab that was on the menu during a network interruption still owns
         // its paused game. Rejoin without resuming or stealing another viewer.
-        socket.on("shadow-rejoin", (request, ack) => {
+        socket.on("shadow-rejoin", async (request, ack) => {
             if (typeof ack !== "function") return;
             if (!active || !request || active.token !== request.token || active.closing || joined()) return ack({missing: true});
+            if (authorize) {
+                const session = active;
+                try { await authorize(request, session.item.system); }
+                catch (error) { return ack({error: error.message}); }
+                if (session !== active || session.closing || session.token !== request.token || joined() || socket.connected === false) {
+                    return ack({missing: true});
+                }
+            }
             if (!active.socket) {
                 active.socket = socket;
                 if (!active.ready) {

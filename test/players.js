@@ -15,35 +15,54 @@ const source = fs.readFileSync(require.resolve("../src/index.js"), "utf8");
 const pin = "80739416";
 
 // Exercise the real routes and save links with no desktop, library or controller access.
-async function fixture(root) {
+async function fixture(root, storagePort) {
     const app = express();
     app.use(express.json());
     const state = vm.createContext({
         app, console, path, fsExtra: fs, readMetadataFile, updateMetadataFile, selectSaveLink,
-        players: new Players(path.join(root, "players.json")), systemsDict: {}, sambaOn: false,
-        requestLocked: false, currentEmulator: null, pendingGameLaunches: 0, shadowLaunch: {running: () => false},
+        Players, players: new Players(path.join(root, "players.json")), systemsDict: {},
+        sambaOn: !!storagePort, sambaUrl: "127.0.0.1", HTTP: "http://", PORT: storagePort,
+        axios: axios.create({proxy: false}), sambaSystemMetadata: null, sambaCatalogHash: null,
+        requestLocked: false, currentEmulator: null, pendingGameLaunches: 0,
+        shadowLaunch: {running: () => false, protects: () => false, conflict: () => false},
+        SYSTEM_PS1: "ps1", SYSTEM_N64: "n64", SYSTEM_PSP: "psp", STARTUP_ACTIVATE_TRIES: 1,
+        syncMenuInput() {}, startLaunchCover() {}, stopLaunchCover() {}, toggleSoundCardProfile() {}, updateMute() {},
+        launchBrowseTab: url => assert.strictEqual(url, "https://example.org/"),
         SYSTEMS_DIR_FULL: path.join(root, "systems"), SEPARATOR: "/", GAMES_DIR: "games", SAVES_DIR: "saves",
         METADATA_FILENAME: "metadata.json", DEFAULT_SAVE_DIR: "default", CURRENT_SAVE_DIR: "current",
         SCREENSHOTS_DIR: "screenshots", NAND_TMP_DIR: "nand_tmp", MEDIA: "media", BROWSER: "browser",
         desktopHome: root, desktopAccount: {username: "test"}, IP: "127.0.0.1", fullscreenPip: false,
         SUCCESS: "success", FAILURE: "failure", HTTP_OK: 200, HTTP_SEMANTIC_ERROR: 422, ERROR_MESSAGES: {noGame: "Missing"},
-        clientSocketIds: [], hash: require("object-hash"), isBeingPlayed: () => false, fetchGameData() {},
+        clientSocketIds: [], hash: require("object-hash"), fetchGameData() {}, currentSystem: null,
+        currentGame: null, currentParentsString: null, currentGameStart: null, recordCurrentPlaytime: null,
+        currentPlaytimeInterval: null, clearInterval, setInterval, UPDATE_PLAYTIME_INTERVAL: 60000,
         steamHistoryPath: path.join(root, "steam-history.json"), steamLibrary: {scan: async () => [{appId: "10", name: "Example"}]}
     });
     for (const name of ["getData", "deleteKeyRecursive", "readSystemMetadata", "generateGames", "generateSaves",
         "getCurrentSave", "getTotalPlaytime", "generateSavesDir", "generateSaveDir", "generateScreenshotsDir",
         "generateSystemDir", "generateGameDir", "generateGamesDir", "generateMetaDataLocation", "generateGameMetaDataLocation",
         "isInvalidGame", "getGameDictEntry", "isBrowserOrClone", "updateGameMetaData", "recordPlaytime", "recordItemLaunch",
-        "writeActionResponse", "writeResponse", "launchGame"]) {
+        "writeActionResponse", "writeResponse", "launchGame", "openGame", "isInvalidName", "newSave", "changeSave", "isBeingPlayed",
+        "authorizeShadowPlayer", "updateWatchPosition", "updateTrackPosition", "startUpdatePlaytime", "stopUpdatePlaytime"]) {
         vm.runInContext(source.match(new RegExp("^ *(?:async )?function " + name + "\\([^]*?^\\}", "m"))[0], state);
     }
-    vm.runInContext(source.slice(source.indexOf('app.use(["/launch"'), source.indexOf("// Endpoint to serve the basic HTML")), state);
-    for (const system of ["nes", "browser"]) await fs.outputJson(state.generateMetaDataLocation(system), {});
-    await fs.outputJson(state.generateGameMetaDataLocation("nes", "Game", ["Folder"]), {
-        rom: "Game.nes", sessions: [[1, 501]], lastLaunched: 501, favorite: true
-    });
+    vm.runInContext(source.slice(source.indexOf("async function playerList("), source.indexOf("// Endpoint to serve the basic HTML")), state);
+    for (const route of ['get("/data"', 'post("/recent"', 'post("/launch"', 'post("/media/timestamp"', 'post("/media/track"', 'all(["/save"', 'post("/save"', 'patch("/save"']) {
+        const start = source.indexOf("app." + route);
+        vm.runInContext(source.slice(start, source.indexOf("\n});", start) + 4), state);
+    }
+    state.INVALID_CHARACTERS = ["/"];
+    state.STATUS_DOWNLOADING = "downloading";
+    state.STATUS_ROM_FAILED = "failed";
+    for (const system of ["nes", "browser", "media"]) await fs.outputJson(state.generateMetaDataLocation(system), {});
+    if (!storagePort) {
+        await fs.outputJson(state.generateGameMetaDataLocation("media", "Video", []), {rom: "clip.mp4", seconds: 42});
+        await fs.outputJson(state.generateGameMetaDataLocation("browser", "Site", []), {siteUrl: "https://example.org/"});
+        await fs.outputJson(state.generateGameMetaDataLocation("nes", "Game", ["Folder"]), {
+            rom: "Game.nes", sessions: [[1, 501]], lastLaunched: 501, favorite: true
+        });
+    }
     await state.getData();
-    app.get("/data", (req, res) => state.writeActionResponse(req, res, false));
     app.get("/message", (req, res) => res.json({status: "success", messages: []}));
     app.get("/assets/socket.io.js", (req, res) => res.type("js").send("window.io={connect:()=>({on(){}})}"));
     app.use("/assets", express.static(path.join(__dirname, "../assets")));
@@ -52,7 +71,7 @@ async function fixture(root) {
     return state;
 }
 
-async function browserCheck(port) {
+async function browserCheck(port, state) {
     const browser = await puppeteer.launch({executablePath: process.env.CHROME_BIN || "/usr/bin/google-chrome",
         args: ["--no-sandbox", "--no-proxy-server", "--disable-background-networking",
             "--host-resolver-rules=MAP players.invalid 127.0.0.1:" + port]});
@@ -91,6 +110,10 @@ async function browserCheck(port) {
         await page.type(".modal #player-pin", pin);
         await page.evaluate(() => document.querySelector(".modal #player-profiles button").click());
         await page.waitForFunction(() => !makingRequest && playerProfiles.id() === "default");
+        assert.strictEqual(state.players.current.id, controls[0], "Choosing on a phone should leave the TV on Guest");
+        const device = await page.evaluate(() => playerProfiles.device());
+        assert.strictEqual(state.players.list(device).active, "default");
+        assert(state.players.list(device).independent);
         assert(await page.$("[data-system=browser]"));
         assert(await page.$("[data-is-favorites] [data-source-system=nes]"));
         await open();
@@ -119,8 +142,136 @@ async function browserCheck(port) {
         await page.reload();
         await page.waitForSelector("#open-players .player-photo");
         assert(await page.$eval("#open-players img", image => image.src.startsWith("data:image/jpeg;base64,")));
+        await page.evaluate(() => { socket = null; });
+        await open();
+        await press("Follow TV");
+        await page.waitForFunction(id => !makingRequest && playerProfiles.id() === id, {}, controls[0]);
+        assert.strictEqual(await page.evaluate(() => playerProfiles.device()), "");
+        assert(!state.players.list(device).independent);
+        assert(!await page.$("[data-system=browser]"));
         assert.deepStrictEqual(errors, []);
     } finally { await browser.close(); }
+}
+
+async function independentSessions(api, state, guest) {
+    const device = "a".repeat(32);
+    const tablet = {params: {playerDevice: device}};
+    const phone = {params: {playerDevice: "b".repeat(32)}};
+    const load = async params => (await api.get("/data", params)).data;
+    const switchTo = (id, config) => api.post("/players", {action: "switch", id, pin}, config);
+    const game = {system: "nes", game: "Game", parents: ["Folder"], playerId: "default"};
+    const item = data => data.systems.nes.games.Folder.games.Game;
+    const media = {system: "media", game: "Video", parents: "[]", seconds: 111, playerId: "default"};
+    const choose = await switchTo("default", tablet);
+    assert.strictEqual(choose.data.player.id, "default");
+    const [tv, chosen, following] = await Promise.all([load(), load(tablet), load(phone)]);
+    assert.strictEqual(tv.player.id, guest);
+    assert.strictEqual(following.player.id, guest);
+    assert.strictEqual(tv.systemsDictHash, following.systemsDictHash);
+    assert.notStrictEqual(chosen.systemsDictHash, tv.systemsDictHash);
+    assert.strictEqual(item(chosen).playtimeInfo.totalPlaytime, 500);
+    assert.strictEqual(item(tv).playtimeInfo.totalPlaytime, 50);
+    assert.strictEqual(item(tv).saveOwner, guest);
+    assert.strictEqual(item(chosen).saveOwner, undefined);
+    assert(chosen.systems.browser && !tv.systems.browser);
+    assert.strictEqual((await load({params: {playerDevice: device, nonessential: "1", systemsDictHash: chosen.systemsDictHash}})).systems, null);
+    const stale = err => err.response.status === 422 && err.response.data.message.includes("active player changed");
+    await assert.rejects(api.post("/favorite", {...game, favorite: false}, phone), stale);
+    await api.post("/favorite", {...game, favorite: false}, tablet);
+    await api.post("/save", {...game, save: "Tablet"}, tablet);
+    await api.patch("/save", {...game, save: "Tablet"}, tablet);
+    await api.post("/media/timestamp", media, tablet);
+    await api.post("/recent", {system: "browser", game: "Site", parents: [], playerId: "default"}, tablet);
+    const updated = await load(tablet);
+    const other = await load();
+    assert.strictEqual(item(updated).currentSave, "Tablet");
+    assert.strictEqual(item(other).currentSave, "default");
+    assert(!item(other).saves.Tablet);
+    assert(updated.systems.browser.games.Site.lastLaunched);
+    assert.strictEqual(updated.systems.media.games.Video.seconds, 111);
+    assert.strictEqual(other.systems.media.games.Video.seconds, undefined);
+    assert.strictEqual(other.systemsDictHash, tv.systemsDictHash);
+    await assert.rejects(state.authorizeShadowPlayer({playerDevice: device, playerId: guest}, "nes"), /active player changed/);
+    await assert.rejects(state.authorizeShadowPlayer({playerId: guest}, "browser"), /blocked/);
+    const owner = await state.authorizeShadowPlayer({playerDevice: device, playerId: "default"}, "browser");
+    assert.strictEqual(owner.player.id, "default");
+    // The remote player can launch a system hidden from the TV menu. Only
+    // creating the native browser tab is stubbed out of this launch.
+    try {
+        const launched = await api.post("/launch", {system: "browser", game: "Site", parents: [], playerId: "default"}, tablet);
+        assert(launched.data.itemLaunched);
+        assert.strictEqual(state.players.playing.player.id, "default");
+        assert.strictEqual(state.players.current.id, guest);
+        assert(!state.systemsDict.browser);
+        assert(launched.data.systems.browser.games.Site.playing);
+    } finally {
+        await state.stopUpdatePlaytime();
+        state.currentEmulator = state.currentSystem = state.currentGame = state.currentParentsString = state.currentGameStart = null;
+        state.players.playing = undefined;
+    }
+    // A game can exit from the TV while another device still has a cast.
+    // Its next lightweight poll must clear the playing badge even if the TV
+    // profile cannot see the system that was running.
+    state.clientSocketIds.push("viewer");
+    try {
+        await state.getData();
+        const poll = await load({params: {playerDevice: device, nonessential: "1"}});
+        assert(!poll.systems.browser.games.Site.playing);
+    } finally {
+        state.clientSocketIds.length = 0;
+    }
+
+    // A TV game launched by the tablet keeps its owner through a later
+    // browser switch. A concurrent Shadow session belongs to Guest.
+    Object.assign(state, {currentEmulator: true, currentSystem: "media", currentGame: "Video",
+        currentParentsString: "", currentGameStart: Date.now() - 500});
+    state.players.playing = owner;
+    await state.startUpdatePlaytime();
+    try {
+        await switchTo(guest, tablet);
+        await assert.rejects(api.post("/media/timestamp", media, tablet), stale);
+        await api.post("/media/timestamp", {...media, tvPlayback: true, seconds: 222});
+        await state.recordPlaytime("media", "Video", [], 100, 125, {id: guest});
+    } finally {
+        await state.stopUpdatePlaytime();
+        state.currentEmulator = state.currentSystem = state.currentGame = state.currentParentsString = null;
+        state.players.playing = undefined;
+    }
+    const watched = await fs.readJson(state.generateGameMetaDataLocation("media", "Video", []));
+    assert.strictEqual(watched.seconds, 222);
+    assert.strictEqual(watched.sessions.length, 1);
+    assert.deepStrictEqual(watched.players[guest], {sessions: [[100, 125]], lastLaunched: 0});
+    await switchTo("default");
+    assert.strictEqual((await load(phone)).player.id, "default");
+    assert.strictEqual((await load(tablet)).player.id, guest, "Explicitly selecting the TV player must still pin it");
+    await api.post("/players", {action: "follow", pin}, tablet);
+    assert.strictEqual((await load(tablet)).player.id, "default");
+}
+
+async function sharedStation(root, port, storage, guest) {
+    const station = await fixture(path.join(root, "station"), port);
+    const server = station.app.listen(0, "127.0.0.1");
+    try {
+        await new Promise(resolve => server.once("listening", resolve));
+        const api = axios.create({baseURL: "http://127.0.0.1:" + server.address().port, proxy: false});
+        const device = {params: {playerDevice: "c".repeat(32)}};
+        const changed = await api.post("/players", {action: "switch", id: guest, playerId: "default"}, device);
+        assert.strictEqual(changed.data.player.id, guest);
+        assert(!changed.data.systems.browser);
+        assert.strictEqual(storage.players.current.id, "default");
+        assert.strictEqual(station.players.current.id, "default");
+        const save = {playerId: guest, system: "nes", game: "Game", parents: ["Folder"], save: "Shared"};
+        await api.post("/save", save, device);
+        await api.patch("/save", save, device);
+        const entry = reply => reply.data.systems.nes.games.Folder.games.Game;
+        assert.strictEqual(entry(await api.get("/data", device)).currentSave, "Shared");
+        assert.strictEqual(entry(await api.get("/data")).currentSave, "Tablet");
+        assert.strictEqual(entry(await api.get("/data", device)).saveOwner, guest);
+        assert.strictEqual(storage.players.current.id, "default");
+        assert.strictEqual(station.players.current.id, "default");
+        await api.post("/players", {action: "follow", playerId: guest, pin}, device);
+        assert.strictEqual(entry(await api.get("/data", device)).currentSave, "Tablet");
+    } finally { server.close(); }
 }
 
 async function run() {
@@ -200,8 +351,11 @@ async function run() {
         await assert.rejects(post(leave));
         state.currentEmulator = {};
         await assert.rejects(post({...leave, pin}));
+        await browserCheck(port, state);
+        assert.strictEqual(state.players.current.id, id);
         state.currentEmulator = null;
-        await browserCheck(port);
+        state.shadowLaunch.running = () => true;
+        await post({...leave, pin});
         assert.strictEqual(state.players.current.id, "default");
         assert.strictEqual(state.getGameDictEntry(...target).playtimeInfo.totalPlaytime, 500);
         assert.strictEqual(state.systemsDict.steam.games["10"].playtimeInfo.totalPlaytime, 0);
@@ -209,6 +363,8 @@ async function run() {
         await post({action: "switch", id});
         assert.strictEqual(await fs.readFile(slot(), "utf8"), "guest");
         assert(!state.getGameDictEntry(...target).favorite);
+        await independentSessions(api, state, id);
+        await sharedStation(root, port, state, id);
         assert.throws(() => saved.follow({id: "../invalid", name: "Invalid", blocked: []}));
         console.log("Player, save, PIN, Steam, Recent and Favorites checks passed.");
     } finally {

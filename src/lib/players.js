@@ -31,12 +31,25 @@ function validId(id) {
     return typeof id === "string" && (id === "default" || /^[a-f0-9]{24}$/.test(id));
 }
 
+function validDevice(device) {
+    return typeof device === "string" && /^[a-f0-9]{32}$/.test(device);
+}
+
+// A profile explicitly selected on a device stays selected even when it
+// happens to match the TV. A missing or stale selection follows the TV.
+function deviceProfile({devices, profiles}, device) {
+    if (devices && validDevice(device)) return profiles.find(p => p.id === devices[device]);
+}
+
 // Leave the original player's games and save locations intact. Each additional
 // player gets an opaque ID so a rename never moves files or changes history.
 class Players {
     constructor(file) {
         this.file = file;
         this.state = {active: "default", profiles: [{id: "default", name: "Default", blocked: []}]};
+        // Keep one catalog per player, shared by all browsers using it.
+        // Device keys and running session handles stay out of these snapshots.
+        this.catalogs = new Map();
         this.systems = [];
         this.failed = 0;
         this.retryAt = 0;
@@ -59,6 +72,10 @@ class Players {
         return this.shared || this.state.profiles.find(p => p.id === this.state.active);
     }
 
+    forDevice(device) {
+        return deviceProfile(this.state, device) || this.current;
+    }
+
     // A Samba player uses the storage station's catalog and save links. Never
     // accept a filesystem segment from the network without checking its format.
     follow(profile) {
@@ -76,11 +93,13 @@ class Players {
         for (const system of this.current.blocked) delete systems[system];
     }
 
-    list() {
-        const {active, profiles, pin} = this.state;
+    list(device) {
+        const {profiles, pin} = this.state;
+        const selected = deviceProfile(this.state, device);
+        const tv = this.current.id;
         // Keep a way to lift a restriction if a system is temporarily offline.
         const systems = [...new Set([...this.systems, ...profiles.flatMap(p => p.blocked)])];
-        return {active, profiles, hasPin: !!pin, systems};
+        return {active: selected ? selected.id : tv, tv, independent: !!selected, profiles, hasPin: !!pin, systems};
     }
 
     async authorize(pin) {
@@ -98,13 +117,23 @@ class Players {
         this.failed = 0;
     }
 
-    async change({action, id, name, blocked, icon, pin, newPin}) {
+    async change({action, id, name, blocked, icon, pin, newPin}, device) {
+        if (device !== undefined && !validDevice(device)) throw new Error("Invalid player device.");
         const next = {...this.state, profiles: this.state.profiles.slice()};
         const index = next.profiles.findIndex(p => p.id === id);
-        if (action !== "switch" || this.current.blocked.length) await this.authorize(pin);
+        const select = playerId => {
+            if (device) next.devices = {...next.devices, [device]: playerId};
+            else next.active = playerId;
+        };
+        if ((action !== "switch" && action !== "follow") || this.forDevice(device).blocked.length) await this.authorize(pin);
         if (action === "switch") {
             if (index < 0) throw new Error("Choose an existing player.");
-            next.active = id;
+            select(id);
+        } else if (action === "follow") {
+            if (!device) throw new Error("Choose a device to follow the TV.");
+            next.devices = {...next.devices};
+            delete next.devices[device];
+            if (!Object.keys(next.devices).length) delete next.devices;
         } else if (action === "pin") {
             if (newPin === "" && next.pin) {
                 if (next.profiles.some(p => p.blocked.length)) throw new Error("Allow all systems for every player before removing the PIN.");
@@ -129,8 +158,9 @@ class Players {
             if (!validIcon(icon)) throw new Error("Choose an animal or upload a valid profile picture.");
             const picture = icon ? {icon} : {};
             if (action === "create") {
-                next.active = crypto.randomBytes(12).toString("hex");
-                next.profiles.push({id: next.active, name, blocked, ...picture});
+                const created = crypto.randomBytes(12).toString("hex");
+                next.profiles.push({id: created, name, blocked, ...picture});
+                select(created);
             } else {
                 next.profiles[index] = {id, name, blocked: [...new Set(blocked)], ...picture};
             }
@@ -146,15 +176,15 @@ class Players {
         this.state = next;
     }
 
-    progress(metadata) {
-        const id = this.current.id;
+    progress(metadata, profile = this.current) {
+        const id = profile.id;
         return id === "default" ? metadata : (metadata.players && metadata.players[id]) || {};
     }
 
     // Capture the owner before queuing a metadata write. A final playtime tick
     // or a delayed artwork lookup may finish after the menu switches player.
-    changes(update) {
-        const id = this.current.id;
+    changes(update, profile = this.current) {
+        const id = profile.id;
         if (id === "default") return update;
         const merge = metadata => {
             const previous = (metadata.players && metadata.players[id]) || {};

@@ -20,6 +20,72 @@ async function checkDialog(page, status, controls) {
     assert.deepStrictEqual(actual, {title: "Shadow Launch", status, controls, fits: true});
 }
 
+async function checkDesktopSpeed(page, events) {
+    const checkbox = "#shadow-show-speed";
+    const button = ".screencast-wrapper #shadow-speed-button";
+    const action = "#shadow-tools .speed-action";
+    const visible = selector => page.$eval(selector, el => !!el.offsetWidth);
+    const status = data => page.evaluate(state => notify("screencast-speed", state), {
+        shadow: true, generation: "desktop", available: true, active: false, label: "1×", ...data
+    });
+    async function clickOverlay() {
+        assert(!await visible(action), "Expanded views must not duplicate the speed control");
+        assert(await page.$eval(button, el => {
+            const rect = el.getBoundingClientRect();
+            const wrapper = el.parentElement.getBoundingClientRect();
+            return rect.top === wrapper.top + 5 && rect.left === wrapper.left + 5 &&
+                rect.width === 52 && rect.height === 52;
+        }), "The desktop speed control belongs at the top left of the video surface");
+        const before = (await events()).length;
+        await page.click(button);
+        assert.deepStrictEqual((await events()).slice(before).filter(([name]) => name === "shadow-input"),
+            [["shadow-input", {path: "/screencast/speed", body: {generation: "desktop"}}]],
+            "Clicking the speed control must not click through to the game");
+        assert(await page.$eval(button, el => el !== document.activeElement));
+    }
+    assert(!await visible(checkbox) && !await visible(button) && !await visible(action));
+    await status({});
+    assert(await visible(checkbox) && !await visible(button), "Desktop speed control is opt-in");
+    assert(await visible(action));
+    const before = (await events()).length;
+    await page.click(action);
+    assert.deepStrictEqual((await events()).slice(before).filter(([name]) => name === "shadow-input"),
+        [["shadow-input", {path: "/screencast/speed", body: {generation: "desktop"}}]]);
+    assert(await page.$eval(action, el => el !== document.activeElement));
+    assert(await page.$eval(checkbox, el => !el.checked && el.parentNode.textContent === "Speed Button"));
+    assert(await page.$eval(checkbox, el =>
+        Math.abs(el.getBoundingClientRect().top - document.querySelector("#shadow-mute").getBoundingClientRect().top) < 1),
+        "The desktop controls should keep Speed Button next to Mute");
+    await page.click('label[for="shadow-show-speed"] span');
+    assert.strictEqual(await page.evaluate(() => localStorage.guystationShadowSpeedButton), "true");
+    assert(await page.$eval(checkbox, el => el !== document.activeElement));
+    assert(!await visible(button), "The preview has one direct action, even if the overlay is enabled");
+    await status({active: true, label: "2×"});
+    assert.deepStrictEqual(await page.$eval(action, el => [el.getAttribute("aria-pressed"), el.dataset.speed]), ["true", "2×"]);
+    assert(await page.$eval(action, el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight));
+    assert.deepStrictEqual(await page.$eval(button, el => [el.getAttribute("aria-pressed"), el.dataset.speed]), ["true", "2×"]);
+    await page.click("#screencast-size-change");
+    assert(!await visible(checkbox));
+    await clickOverlay();
+    await page.click("#screencast-stretch");
+    assert(await page.$(".modal.fit-screen.screencast-stretched"));
+    await clickOverlay();
+    await page.click("#screencast-size-change");
+    await page.click('#shadow-tools [aria-label="Fullscreen"]');
+    await page.waitForFunction(() => document.fullscreenElement === document.querySelector(".screencast-wrapper"));
+    await clickOverlay();
+    await page.evaluate(() => document.exitFullscreen());
+    assert(await visible(action));
+    await page.click(checkbox);
+    await page.click("#screencast-size-change");
+    assert(!await visible(button) && !await visible(action));
+    await page.click("#screencast-size-change");
+    assert.strictEqual(await page.evaluate(() => localStorage.guystationShadowSpeedButton), "false");
+    await page.click(checkbox);
+    await status({available: false});
+    assert(!await visible(checkbox) && !await visible(button) && !await visible(action));
+}
+
 async function checkShadowMode(page, ready, events) {
     const starts = async () => (await events()).filter(([name]) => name === "shadow-start").map(([, data]) => data);
     const before = (await starts()).length;
@@ -48,6 +114,8 @@ async function checkShadowMode(page, ready, events) {
         return document.querySelector(".modal #shadow-status").innerText;
     }), "Waiting for video from Train & Friends…");
     await ready();
+    assert(await page.$eval("#shadow-show-speed", el => el.checked && !el.offsetWidth),
+        "New desktop viewers remember the opt-in but wait for a supported game");
     assert.strictEqual(await page.$(".modal .shadow-cursor"), null);
     assert.strictEqual(await page.$eval(".modal video", el => getComputedStyle(el).cursor), "none",
         "The viewer must not draw a second cursor over the virtual desktop");
@@ -330,6 +398,11 @@ async function checkGuest(page, ready, events) {
     await page.evaluate(() => started({ok: true, player: 3, sessionId: "match", padProfile: {A: "key(88)"}}));
     await ready();
     assert.deepStrictEqual(await page.evaluate(() => shadowViewer.padProfile), {A: "key(88)"});
+    assert.strictEqual(await page.evaluate(() => {
+        notify("screencast-speed", {shadow: true, available: true, active: true, generation: "other-player"});
+        return screencastSpeed;
+    }), null, "A guest cannot change the host's speed");
+    assert.strictEqual(await page.$("#shadow-show-speed, #shadow-speed-button, .modal .speed-action"), null);
     assert.strictEqual(await page.$eval(".modal #shadow-status", el => el.textContent), "Party · Player 4");
     assert.strictEqual(await page.$(".modal #shadow-quit"), null);
     assert(await page.$(".modal #shadow-leave"));
@@ -603,6 +676,7 @@ async function checkClient() {
                     if (ack && name !== "shadow-start") ack({ok: true});
                 }
             };
+            watchScreencastSpeed();
             // Keep the WebRTC exchange on the test machine.
             const NativePeer = window.RTCPeerConnection;
             window.RTCPeerConnection = class extends NativePeer { constructor() { super(); } };
@@ -688,6 +762,7 @@ async function checkClient() {
         assert(await page.$eval(".modal #screencast-size-change", el => el.offsetWidth > 0));
         // A pointer click on the video tools must not capture subsequent keyboard input.
         await page.click(".modal #screencast-size-change");
+        await checkDesktopSpeed(page, events);
         await page.click(".modal label[for=shadow-mute] span");
         assert(await page.$eval(".modal audio", audio => audio.muted));
         assert.deepStrictEqual(await page.evaluate(() => [localStorage.guystationShadowMute,
@@ -755,6 +830,10 @@ async function checkClient() {
         assert.deepStrictEqual(physical.custom, [0x131, 0x133, 0x134, 0x130, ...extras]);
         assert.deepStrictEqual(physical.one, [0x130]);
         assert.deepStrictEqual(physical.takeover, [0x131]);
+        assert.strictEqual(await page.evaluate(() => {
+            notify("screencast-speed", {shadow: true, available: true, active: true, label: "2×", generation: "previous"});
+            return screencastSpeed.active;
+        }), true);
         await page.evaluate(() => {
             pads.length = 0;
             socket.connected = false;
@@ -763,10 +842,18 @@ async function checkClient() {
             sendRTCMessage({path: "/screencast/buttons", body: {buttons: [65], down: true}});
             socket.connected = true;
             notify("connect");
+            notify("screencast-speed", {shadow: true, available: true, active: true, generation: "stale"});
             started({ok: true});
         });
         assert.strictEqual(await page.evaluate(() => disconnectedStatus), "Reconnecting to Example & Test…");
         await ready();
+        assert.strictEqual(await page.evaluate(() => screencastSpeed), null, "Resuming waits for fresh speed status");
+        assert(await page.$eval("#shadow-speed-button", el => !el.offsetWidth));
+        assert.strictEqual(await page.evaluate(() => {
+            notify("screencast-speed", {shadow: true, available: true, active: false, generation: "resumed"});
+            return screencastSpeed.generation;
+        }), "resumed");
+        assert(await page.$eval("#shadow-speed-button", el => el.offsetWidth > 0));
         const starts = (await events()).filter(([name]) => name === "shadow-start");
         assert.deepStrictEqual(starts[2][1], Object.assign({resumeOnly: true}, stored));
         await page.evaluate(() => {
@@ -798,8 +885,28 @@ async function checkClient() {
         });
         await ready();
         assert(await page.$eval(".black-background audio", audio => audio.muted));
+        assert.strictEqual(await page.$("#shadow-show-speed, #shadow-speed-button"), null, "Touch uses only its saved layout");
         assert.deepStrictEqual((await events()).filter(([name]) => name === "shadow-start").pop()[1],
             {...stored, resumeOnly: true});
+        const speed = await page.evaluate(() => {
+            const before = events.length;
+            const button = createKeyButton("Speed Up", 100, 100);
+            document.querySelector(".black-background").appendChild(button);
+            notify("screencast-speed", {shadow: true, available: true, active: false, generation: "shadow-run"});
+            notify("screencast-speed", {shadow: false, available: true, active: true, generation: "tv-run"});
+            const finger = {changedTouches: [{identifier: 7}], preventDefault() {}};
+            button.ontouchstart(finger);
+            button.ontouchend(finger);
+            return events.slice(before);
+        });
+        assert.deepStrictEqual(speed, [["shadow-input", {path: "/screencast/speed", body: {generation: "shadow-run"}}]]);
+        assert(await page.$eval(".modal .speed-action", el => !el.offsetWidth));
+        await page.click(".black-background #exit-button");
+        const beforeSpeedAction = (await events()).length;
+        await page.click(".modal .speed-action");
+        assert.deepStrictEqual((await events()).slice(beforeSpeedAction).filter(([name]) => name === "shadow-input"),
+            [["shadow-input", {path: "/screencast/speed", body: {generation: "shadow-run"}}]]);
+        await page.click('#shadow-tools [aria-label="Fullscreen"]');
         // A finger can cross the private keyboard/mouse dead zones without
         // moving far enough to pass the ordinary stick noise filter.
         const analog = await page.evaluate(() => {
@@ -838,6 +945,7 @@ async function checkClient() {
             return sent;
         });
         assert.deepStrictEqual(touch, [0x130, 0x131, 0x133, 0x134].flatMap(code => [[code, 1], [code, 0]]));
+        assert.strictEqual(await page.evaluate(() => screencastSpeed), null);
         assert.strictEqual(await page.$(".black-background"), null);
         assert.strictEqual((await events()).filter(([name]) => name === "shadow-home").length, 1);
         await page.evaluate(() => {

@@ -8,14 +8,15 @@ const {pathToFileURL} = require("url");
 const {spawn, execFile} = require("child_process");
 const {promisify} = require("util");
 const {createShadowDesktop} = require("./shadow-desktop");
-const {prepareShadowControls, createShadowControls, shadowPadKeys} = require("./shadow-controls");
+const {prepareShadowControls, prepareShadowSpeed, createShadowControls, shadowPadKeys} = require("./shadow-controls");
+const {createSpeedControl} = require("./emulator-speed");
 const {translateEzKey} = require("./ez-bindings");
 const {readEzNativeIni} = require("./ez-config-files");
 const {inheritSettings} = require("./shadow-preferences");
 const run = promisify(execFile);
 const wait = promisify(setTimeout);
 
-let desktop, controls, emulator, gameWindow, gamePage, paused, watching, closing;
+let desktop, controls, speed, emulator, gameWindow, gamePage, paused, watching, closing;
 const send = (type, data) => {
     if (process.connected) process.send({type, data}, () => {});
 };
@@ -26,6 +27,7 @@ async function close(error) {
     if (closing) return;
     closing = true;
     send("ended", error && error.message);
+    if (speed) await speed.stop();
     if (controls) controls.close();
     if (running()) {
         const stopped = new Promise(resolve => emulator.once("exit", resolve));
@@ -202,6 +204,11 @@ async function launchEmulator(spec) {
         env.LD_LIBRARY_PATH = path.resolve(__dirname, "../../node_modules/.guystation");
         env.LD_PRELOAD = "libguystation-fceux.so";
     }
+    const plan = await prepareShadowSpeed(system, env.HOME).catch(err => console.warn("Speed Up unavailable:", err.message));
+    if (plan) speed = createSpeedControl(plan, {
+        shadow: true, env: desktop.env, holdKey: controls.holdKey, focused: () => !closing && !paused && running(),
+        publish: state => send("speed", state)
+    });
     const command = await graphicsCommand(system, metadata.command, args, env);
     if (closing) return;
     emulator = spawn(command, args, {env, stdio: "ignore"});
@@ -385,9 +392,13 @@ async function handle({type, data}) {
         await desktop.watch();
     } else if (watching && type === "play") {
         await setPaused(false);
+        if (speed) await speed.start();
+    } else if (watching && type === "speed" && speed && !paused) {
+        await speed.tap(data);
     } else if (type === "home" || type === "unwatch") {
         watching = false;
         guests.clear();
+        if (speed) await speed.stop();
         controls.release();
         await setPaused(true);
         await desktop.unwatch();

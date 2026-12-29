@@ -3,6 +3,25 @@
 window.playerProfiles = (() => {
     let active = {id: "default", name: "Default", blocked: []};
 
+    // The station remembers a choice against this browser's random key.
+    // The TV always uses its own selection, even when it shares a Chrome profile.
+    function device(create = false) {
+        if (isServer) return "";
+        try {
+            const key = localStorage.guystationPlayerDevice;
+            if (/^[a-f0-9]{32}$/.test(key)) return key;
+            if (create) {
+                const bytes = crypto.getRandomValues(new Uint8Array(16));
+                const id = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+                localStorage.guystationPlayerDevice = id;
+                return id;
+            }
+        } catch (err) {
+            if (create) throw err;
+        }
+        return "";
+    }
+
     function showIcon(container, icon) {
         const animal = bookshelfAnimals.includes(icon);
         const photo = typeof icon === "string" && icon.startsWith("data:image/jpeg;base64,");
@@ -30,7 +49,10 @@ window.playerProfiles = (() => {
         if (player.id !== active.id || JSON.stringify(player.blocked) !== JSON.stringify(active.blocked)) {
             if (window.guystationScreensaver) window.guystationScreensaver.reset();
             // Discard save pickers and confirmations opened by a previous player.
-            if (document.querySelector(".modal") && !makingRequest) closeModal(true);
+            const modal = document.querySelector(".modal");
+            if (modal && !makingRequest && !modal.querySelector("#shadow-launch-form, #remote-screencast-form, #remote-media-form[data-is-server-launched]")) {
+                closeModal(true);
+            }
         }
         const button = document.getElementById("open-players");
         if (active.icon !== player.icon) showIcon(button, player.icon);
@@ -88,12 +110,24 @@ window.playerProfiles = (() => {
 
     function change(list, data) {
         if (makingRequest) return;
+        const choose = data.action === "switch" || data.action === "create";
+        if (!isServer && choose) {
+            if (!list.tv) return alertError("Restart GuyStation to enable separate device profiles.");
+            try { device(true); }
+            catch (err) { return alertError("Allow browser storage to choose a player on this device."); }
+        }
         startRequest();
         makeRequest("POST", "/players", {...data, playerId: list.active}, text => {
             const response = JSON.parse(text);
             const changed = response.player && response.player.id !== active.id;
-            standardSuccess(response, changed ? null : "Players updated");
-            if (changed) createToast("Playing as " + active.name);
+            const follow = data.action === "follow";
+            if (follow) {
+                try { localStorage.removeItem("guystationPlayerDevice"); }
+                catch (err) { /* The station already removed this device's selection. */ }
+            }
+            standardSuccess(response, follow || choose ? null : "Players updated");
+            if (follow) createToast("Following TV · " + active.name);
+            else if (choose) createToast((changed || isServer ? "Playing as " : "This device will keep playing as ") + active.name);
         }, standardFailure);
     }
 
@@ -249,7 +283,9 @@ window.playerProfiles = (() => {
             const list = JSON.parse(text).players;
             const current = list.profiles.find(p => p.id === list.active);
             const form = formFor("player-profiles", "Players");
-            note(form, "Playing as " + current.name + ". Switching changes the active player for everyone using this library.");
+            if (isServer) note(form, "Playing as " + current.name + " on the TV. Devices following the TV will switch too.");
+            else if (list.independent) note(form, "Playing as " + current.name + " on this device. Follow TV to switch with the TV.");
+            else note(form, "Following the TV as " + current.name + ". Choose a player to use on this device only.");
             const select = field(form, "player-select", "Player", "select");
             for (const p of list.profiles) select.add(new Option(p.name, p.id));
             select.value = current.id;
@@ -257,18 +293,23 @@ window.playerProfiles = (() => {
             preview.className = "player-avatar";
             select.before(preview);
             const selected = () => list.profiles[select.selectedIndex];
-            if (list.profiles.length > 1) {
+            const following = !isServer && list.tv && !list.independent;
+            if (list.profiles.length > 1 || following || list.independent) {
                 const pin = current.blocked.length && field(form, "player-pin", "Parent PIN", "password");
                 const use = createButton("Switch Player", () => {
                     change(list, {action: "switch", id: select.value, pin: pin && pin.value});
                 });
                 select.onchange = () => {
                     showIcon(preview, selected().icon);
-                    use.disabled = select.value === list.active;
+                    use.textContent = following && select.value === list.active ? "Keep on This Device" : "Switch Player";
+                    use.disabled = !following && select.value === list.active;
                     use.classList.toggle("inactive", use.disabled);
                 };
                 select.onchange();
                 form.appendChild(use);
+                if (!isServer && list.independent) {
+                    form.appendChild(createButton("Follow TV", () => change(list, {action: "follow", pin: pin && pin.value})));
+                }
             } else showIcon(preview, current.icon);
             form.appendChild(createButton("Add Player", () => editor(list)));
             form.appendChild(createButton("Edit Player", () => editor(list, selected())));
@@ -277,5 +318,5 @@ window.playerProfiles = (() => {
         }, standardFailure);
     }
 
-    return {id: () => active.id, restricted: () => active.blocked.length > 0, display, sync, selection};
+    return {id: () => active.id, restricted: () => active.blocked.length > 0, device, display, sync, selection};
 })();

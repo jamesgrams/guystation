@@ -36,14 +36,20 @@ async function run(root) {
     let sends = 0, quits = 0, focus = false;
     const signals = [];
     const games = {Folder: {isFolder: true, games: {Example: {currentSave: "one", rom}}}};
+    const owner = {id: "owner", blocked: []}, guest = {id: "guest", blocked: []};
+    const otherSaves = path.join(root, "other", "saves");
+    const savesFor = view => (view ? view.player : server.players.current).id === owner.id ? saves : otherSaves;
     const server = vm.createContext({
         fsExtra: fs, path, currentSystem: "snes", currentGame: "Example", currentParentsString: "Folder",
         saveHistory: require("../src/lib/save-history"),
         currentEmulator: emulator, quickResume: resume, CURRENT_SAVE_DIR: "current", SEPARATOR: "/",
-        players: {current: {blocked: []}}, systemsDict: {snes: {command: "/bin/snes9x-gtk", games}},
+        players: {current: owner}, systemsDict: {snes: {command: "/bin/snes9x-gtk", games}},
         pendingGameLaunches: 0, syncMenuInput: async () => {}, activeGameWindow: async () => focus,
-        menuPage: {bringToFront: async () => {}}, generateSavesDir: () => saves,
-        generateSaveDir: (system, game, name) => path.join(saves, name),
+        menuPage: {bringToFront: async () => {}}, generateSavesDir: (system, game, parents, view) => savesFor(view),
+        generateSaveDir: (system, game, name, parents, view) => path.join(savesFor(view), name),
+        app: {post: (route, handler) => { server.request = handler; }},
+        requestLocked: false, getData: async () => {},
+        writeActionResponse: (req, res, error, result) => ({error, ...result}),
         async execFile(name, args) {
             if (name === "wmctrl") return {stdout: "0x123 0 47 Test Emulator\n"};
             if (args[0] !== "key") return;
@@ -61,7 +67,14 @@ async function run(root) {
     for (const name of ["activeResumeSave", "suspendedGames", "suspendCurrentGame", "getGameDictEntry", "isInvalidGame"]) {
         vm.runInContext(source.match(new RegExp("^(?:async )?function " + name + "\\([^]*?^\\}", "m"))[0], server);
     }
+    vm.runInContext(source.match(/^app\.post\("\/quick-resume"[^]*?^\}\);/m)[0], server);
+    const device = {player: guest, systems: server.systemsDict};
+    const request = (action, token, view, follow = false) =>
+        server.request({body: {action, token}, view, query: follow ? {playerDevice: "a".repeat(32)} : {}}, {});
     try {
+        assert.strictEqual((await request("list", null, device)).running, null);
+        assert((await request("suspend", session.id, device)).error);
+        assert.deepStrictEqual(signals, []);
         assert(await server.suspendCurrentGame("stale"));
         await assert.rejects(server.suspendCurrentGame(session.id), /focus/);
         assert.deepStrictEqual(signals, ["SIGCONT", "SIGSTOP"]);
@@ -71,7 +84,15 @@ async function run(root) {
         assert.strictEqual(await fs.readFile(staging, "utf8"), "a manual save");
         await fs.unlink(staging);
         assert.strictEqual(sends + quits, 0);
-        assert.strictEqual(await server.suspendCurrentGame(session.id), false);
+        // The TV can suspend a remote launch, but it must write to the actual owner's slot.
+        server.players.playing = {player: owner, systems: server.systemsDict};
+        server.players.current = guest;
+        assert.strictEqual((await request("list", null, undefined, true)).running, null);
+        assert((await request("suspend", session.id, undefined, true)).error);
+        assert.strictEqual((await request("list", null, server.players.playing)).running.id, session.id);
+        assert.strictEqual((await request("suspend", session.id)).error, false);
+        server.players.playing = undefined;
+        server.players.current = owner;
         assert.strictEqual(quits, 1);
         assert.strictEqual(server.pendingGameLaunches, 0);
         assert(!await fs.pathExists(staging));
@@ -79,6 +100,15 @@ async function run(root) {
         assert.strictEqual(items.length, 1);
         assert.strictEqual(items[0].parents[0], "Folder");
         const {token} = items[0];
+        assert.strictEqual((await request("list", null, device)).items.length, 0);
+        await fs.copy(slot, path.join(otherSaves, "one/.guystation-resume"));
+        await fs.symlink("one", path.join(otherSaves, "current"));
+        const guestItem = (await request("list", null, device)).items[0];
+        assert.notStrictEqual(guestItem.token, token);
+        assert((await request("discard", token, device)).error);
+        assert.strictEqual((await request("discard", guestItem.token, device)).error, false);
+        assert.strictEqual(await resume.info(path.join(otherSaves, "one")), null);
+        assert.strictEqual((await resume.info(save)).token, token);
         server.players.current.blocked = ["snes"];
         assert.strictEqual((await server.suspendedGames()).length, 0);
         server.players.current.blocked = [];

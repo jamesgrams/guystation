@@ -1290,7 +1290,7 @@ body {
     text-align: center;
 }
 
-.modal .screencast-wrapper:has(.shadow-cursor) { position: relative; }
+.modal [data-shadow] .screencast-wrapper { position: relative; }
 /* The game already draws its pointer. Cover the fullscreen surface and
    letterboxing too, even when touch mode moves the video outside the modal.
    Browser tabs opt back into the local mouse while it's moving. */
@@ -1331,12 +1331,55 @@ body {
     margin: 0;
     max-width: calc((100% - 40px) / 5);
 }
-#shadow-tools label[for="shadow-mute"] {
+#shadow-tools label {
     display: inline-flex;
     align-items: center;
     gap: 8px;
     cursor: pointer;
 }
+
+.screencast-tools.with-speed { gap: 6px; }
+
+.modal:not(.fit-screen) #remote-screencast-form .screencast-tools.with-speed .screen-button {
+    max-width: calc((100% - 30px) / 6);
+    padding: 4px;
+    font-size: clamp(22px, 7vw, 30px);
+}
+
+.modal:not(.fit-screen) #remote-screencast-form .screencast-tools .speed-action[aria-pressed="true"] {
+    font-size: 22px;
+}
+
+#shadow-tools.with-speed label {
+    font-size: 20px;
+    padding: 0;
+    white-space: nowrap;
+}
+
+.modal:not(.fit-screen) #remote-screencast-form #shadow-tools.with-speed .screen-button {
+    width: 52px;
+}
+
+/* The normal preview has its own action. Expanded views use only their overlay. */
+.modal:not(.fit-screen) .screencast-wrapper:not(:fullscreen) #shadow-speed-button,
+.modal #remote-screencast-form:has(:fullscreen) .speed-action,
+.modal #remote-screencast-form:not(:has(.screencast-wrapper)) .speed-action,
+.black-background #shadow-speed-button { display: none; }
+
+.modal #shadow-speed-button {
+    position: absolute;
+    z-index: 2;
+    top: 5px;
+    left: 5px;
+    width: 52px;
+    height: 52px;
+    padding: 4px;
+    margin: 0;
+    opacity: 0.25;
+    font-size: 22px;
+}
+
+.modal #shadow-speed-button:is(:hover, :focus-visible) { opacity: 1; }
 
 .video-container {
     position: relative;
@@ -1700,6 +1743,26 @@ body {
 .black-background .key-button .key-display.long-key {
     font-size: 20px;
     white-space: nowrap;
+}
+
+.black-background .key-button.speed-up .key-display {
+    font-size: 0;
+}
+
+.black-background .key-button.speed-up .fa-forward {
+    font-size: 28px;
+}
+
+.modal #shadow-speed-button[aria-pressed="true"] {
+    opacity: 0.8;
+}
+
+.black-background .key-button.speed-up[aria-pressed="true"]::after,
+.modal .screencast-tools .speed-action[aria-pressed="true"]::after,
+.modal #shadow-speed-button[aria-pressed="true"]::after {
+    display: block;
+    content: attr(data-speed);
+    font-size: 16px;
 }
 
 .black-background .key-button .key-display.analog {

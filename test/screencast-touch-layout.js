@@ -19,12 +19,17 @@ async function loadViewer(page, supportsHaptics = true, preferred = false) {
             value: supported ? duration => { pulses.push(duration); return true; } : undefined
         });
         // Exercise the real screencast form, controls and pointer path with a local video.
-        socket = {id: "viewer", connected: true, once() {}, off() {}, emit: (path, data) => sent.push({path, data})};
+        const listeners = {};
+        window.notify = (name, state) => listeners[name](state);
+        socket = {id: "viewer", connected: true, once() {}, off() {}, on(name, fn) { listeners[name] = fn; },
+            emit: (path, data) => sent.push({path, data})};
+        watchScreencastSpeed();
         sendRTCMessage = message => sent.push({path: message.path, data: message.body});
         makeRequest = (method, path, body, done) => { if (done) done("{}"); };
         autoloadEzProfiles = done => done();
         startScreencastControllers = () => {};
         connectToSignalServer = (_, player) => {
+            screencastViewerId = socket.id;
             bindScreencastPointer(player);
             const canvas = document.createElement("canvas");
             canvas.width = 640;
@@ -44,12 +49,108 @@ async function openOptions(page) {
     await page.evaluate(() => Array.from(document.querySelectorAll("button")).find(b => b.textContent === "Toggle Options").click());
 }
 
+async function checkSpeedAction(page, count) {
+    const action = ".modal .screencast-tools .speed-action";
+    const visible = () => page.$eval(action, el => !!el.offsetWidth);
+    const status = data => page.evaluate(state => notify("screencast-speed", state), {
+        shadow: false, generation: "preview", available: true, active: false, label: "1×", ...data
+    });
+    assert(!await visible());
+    await status({shadow: true});
+    assert(!await visible());
+    await status({});
+    assert(await visible());
+    assert(await page.$eval(action, (el, count) => {
+        const tools = el.parentNode;
+        const buttons = Array.from(tools.querySelectorAll(".screen-button"));
+        return el.title === "Speed Up" && buttons.length === count && buttons.every(button =>
+            button.offsetTop === el.offsetTop && button.offsetWidth > 0 && button.scrollWidth <= button.clientWidth) &&
+            tools.scrollWidth <= tools.clientWidth;
+    }, count), "The complete preview toolbar should fit on one row");
+    await page.evaluate(() => { sent.length = 0; });
+    await page.click(action);
+    assert.deepStrictEqual(await page.evaluate(() => sent), [{path: "/screencast/speed", data: {generation: "preview"}}]);
+    await status({active: true, label: "Fast"});
+    assert.deepStrictEqual(await page.$eval(action, el =>
+        [el !== document.activeElement, el.getAttribute("aria-pressed"), el.dataset.speed]), [true, "true", "Fast"]);
+    assert(await page.$eval(action, el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight));
+    await page.click("#screencast-size-change");
+    assert(!await visible());
+    await page.click("#screencast-stretch");
+    assert(!await visible());
+    await page.click("#screencast-size-change");
+    assert(await visible());
+    await status({available: false});
+    assert(!await visible());
+}
+
+async function checkSpeedUp(page, touch) {
+    const speed = ".black-background .key-button.speed-up";
+    const visible = () => page.$eval(speed, button => !!button.offsetWidth);
+    const matchesTouchOpacity = () => page.$eval(speed, button => {
+        const other = document.querySelector(".black-background .key-button:not(.speed-up)");
+        button.getAnimations().forEach(animation => animation.finish());
+        const opacity = getComputedStyle(button).opacity;
+        return Number(opacity) < 1 && opacity === getComputedStyle(other).opacity;
+    });
+    const status = data => page.evaluate(state => notify("screencast-speed", state), {
+        shadow: false, available: true, active: false, generation: "run", label: "1×", ...data
+    });
+    await page.click("#edit-button");
+    await page.click("#action-button");
+    await page.click("#action-button");
+    await page.select(".black-background .key-button .key-select", "Speed Up");
+    await page.click("#edit-button");
+    assert.strictEqual(await visible(), false, "Unsupported games hide the optional control");
+    assert.deepStrictEqual(await page.evaluate(() => JSON.parse(localStorage.guystationMobileKeyMappings)["390x844"][0]),
+        {key: "Speed Up", x: 80, y: 705});
+    await page.click("#exit-button");
+    await page.click(fullscreen);
+    await page.click("#edit-button");
+    assert(await visible(), "The saved button can still be moved and edited");
+    await page.click("#edit-button");
+    await status({shadow: true});
+    assert.strictEqual(await visible(), false);
+    await status({});
+    assert(await visible());
+    assert(await page.$eval(".modal .speed-action", el => !el.offsetWidth));
+    assert(await page.$eval(speed + " .fa-forward", icon => getComputedStyle(icon).fontSize !== "0px"));
+    assert(await matchesTouchOpacity(), "Speed Up should match the other touch buttons");
+    const before = await page.evaluate(() => { sent.length = 0; return screencastCounter; });
+    const first = {id: 1, x: 80, y: 705};
+    await touch.send("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [first]});
+    await touch.send("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [first, {id: 2, x: 90, y: 710}]});
+    await touch.send("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []});
+    assert.deepStrictEqual(await page.evaluate(() => sent), [{path: "/screencast/speed", data: {generation: "run"}}]);
+    assert.strictEqual(await page.evaluate(() => screencastCounter), before);
+    assert.strictEqual(await page.$eval(speed, el => el.getAttribute("aria-pressed")), "false");
+    await status({active: true, label: "2×"});
+    await status({shadow: true, available: false});
+    assert.deepStrictEqual(await page.$eval(speed, el => [el.getAttribute("aria-pressed"), el.dataset.speed]), ["true", "2×"]);
+    assert(await matchesTouchOpacity(), "Showing the active speed must preserve touch button transparency");
+    await drag(touch, 210, 705, 80, 705);
+    assert.strictEqual(await page.evaluate(() => sent.filter(e => e.path === "/screencast/speed").length), 1);
+    await page.touchscreen.tap(80, 705);
+    assert.strictEqual(await page.evaluate(() => sent.filter(e => e.path === "/screencast/speed").length), 2);
+    await status({available: false});
+    assert.strictEqual(await visible(), false);
+    await status({generation: "next"});
+    await page.evaluate(() => { socket.connected = false; });
+    await page.touchscreen.tap(80, 705);
+    assert.strictEqual(await page.evaluate(() => sent.filter(e => e.path === "/screencast/speed").length), 2,
+        "Do not queue a speed change for a disconnected socket");
+    await page.evaluate(() => notify("disconnect"));
+    await status({active: true});
+    assert.strictEqual(await visible(), false);
+}
+
 async function checkDesktopViews(page) {
     const stretch = "#screencast-stretch";
     const size = "#screencast-size-change";
     const settings = () => page.evaluate(() => [localStorage.guystationScreencastView, localStorage.guystationShadowView]);
     // Migrate a previous Shadow preference when changing the regular view first.
     await page.evaluate(() => {
+        delete localStorage.guystationShadowView;
         localStorage.guystationScreencastView = "fit";
         localStorage.guystationShadowStretch = "true";
         document.querySelector("#screencast-mute-checkbox").click();
@@ -127,6 +228,7 @@ async function run() {
         }) : req.abort());
         await page.setViewport(portrait);
         await loadViewer(page);
+        await checkSpeedAction(page, 6);
         assert(await page.$eval(haptics, el => !el.checked && !!el.closest(".hidden")));
         await openOptions(page);
         assert(await page.$eval(haptics, el => !el.disabled && !el.closest(".hidden")));
@@ -245,8 +347,10 @@ async function run() {
         await page.click(fullscreen);
         await page.touchscreen.tap(80, 705);
         assert(await page.evaluate(() => sent.some(e => e.path === "/screencast/buttons" && e.data.down)));
+        await checkSpeedUp(page, touch);
         await page.setViewport({width: 1024, height: 768, hasTouch: false, isMobile: false});
         await loadViewer(page);
+        await checkSpeedAction(page, 5);
         await openOptions(page);
         assert.strictEqual(await page.$(haptics), null);
         await checkDesktopViews(page);

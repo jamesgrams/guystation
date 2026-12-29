@@ -228,6 +228,7 @@ async function checkLocalCatalog() {
     const directory = (system, game, parents) => path.join(root, ...parents, game);
     const deleted = [], warnings = [];
     const catalog = vm.createContext({
+        systemsDict: {},
         players: new (require("../src/lib/players"))(),
         fsExtra, readMetadataFile, generateGameDir: directory, sambaOn: false, MEDIA: "media", METADATA_FILENAME: "metadata.json",
         SEPARATOR: path.sep, desktopHome: root, eligibleMediaVideo: async () => false,

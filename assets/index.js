@@ -484,6 +484,8 @@ var switch2StandardButtonMap = {0: 1, 1: 0, 2: 3, 3: 2, 10: 11, 11: 12, 12: 13, 
 var switch2RawWiiUButtonMap = {0: 1, 1: 0};
 var autoExpandScreencastPads = null;
 var screencastViewerId;
+var resumedScreencastSocketId;
+var screencastSpeed = null;
 var shadowViewer = null;
 var shadowSession = null;
 var shadowSystems = null;
@@ -1121,6 +1123,7 @@ function load() {
 
         // Preserve HTTP authentication on the public proxy's signaling port.
         socket = io.connect(window.location.protocol + "//" + window.location.hostname + ":3000", {withCredentials: true});
+        if( !isServer ) watchScreencastSpeed();
         socket.on("switch2-controller-active", setSwitch2ScreencastActive);
         socket.on("shadow-systems", function(systems) { shadowSystems = new Set(systems); });
         socket.on("shadow-players", function(counts) { shadowPlayerCounts = counts; });
@@ -1424,7 +1427,7 @@ function enableControls() {
                     if( sdIndex >= SCALE_OPTIONS.length ) sdIndex = 0;
                     window.localStorage.guystationScaleDownFactor = SCALE_OPTIONS[sdIndex];
                     createToast("Scale set to " + (SCALE_OPTIONS[sdIndex] === AUTO_SCALE ? AUTO_SCALE_LABEL : SCALE_OPTIONS[sdIndex]));
-                    makeRequest( "POST", "/screencast/scale", { id: socket.id, omitSystems: true, factor: window.localStorage.guystationScaleDownFactor } );
+                    makeRequest( "POST", "/screencast/scale", { id: screencastViewerId || socket.id, omitSystems: true, factor: window.localStorage.guystationScaleDownFactor } );
                 }
                 else if( document.querySelector("#remote-screencast-form") ) {
                     fullscreenVideo( document.querySelector("#remote-screencast-form video") );
@@ -3768,9 +3771,9 @@ function openRemoteMediaBrowser( system, fromRemoteMode ) {
     recordSharedRecentItem(system, selected.game, selected.parents);
 }
 
-function recordSharedRecentItem(system, game, parents) {
+function recordSharedRecentItem(system, game, parents, player) {
     var requestedHash = systemsDictHash;
-    makeRequest("POST", "/recent", { system, game, parents }, function(responseText) {
+    makeRequest("POST", "/recent", { system, game, parents, ...player }, function(responseText) {
         refreshMenuCatalog(responseText, requestedHash);
     });
 }
@@ -4327,8 +4330,9 @@ function wrapVideoControls(video, title, subtitle, next, previous) {
     return videoContainer;
 }
 
-function getMediaTracks(system, parents) {
-    return removeNotDownloaded(removePlaylists(filterGameTypes(getGamesInFolder(parents, system, true), false)));
+function getMediaTracks(system, parents, playback) {
+    var entries = playback ? playback.entries : getGamesInFolder(parents, system, true);
+    return removeNotDownloaded(removePlaylists(filterGameTypes(entries, false)));
 }
 
 /**
@@ -4338,23 +4342,24 @@ function getMediaTracks(system, parents) {
  * @param {Array<string>} [parents] - The parents to look at instead of the selected parents.
  * @param {boolean} [serverLaunched] - True if the modal was launched by the server (will call quitGame when modal closed).
  * @param {boolean} [fromRemoteMode] - Enable the Home shortcut for a primary local Remote Mode launch.
+ * @param {object} [playback] - Tracks and player for a TV session launched by another device.
  */
-function displayRemoteMedia(system, game, parents, serverLaunched, fromRemoteMode) {
+function displayRemoteMedia(system, game, parents, serverLaunched, fromRemoteMode, playback) {
     if( makingRequest && !serverLaunched ) return;
-    var selected = getSelectedValues();
+    var selected = playback ? {} : getSelectedValues();
     if( system ) selected.system = system;
     if( game ) selected.game = game;
     if( parents ) selected.parents = parents;
 
+    var entries = getMediaTracks(selected.system, selected.parents, playback);
     var openVideo = serverLaunched && document.querySelector(".modal #remote-media-form[data-is-server-launched] video");
     if( openVideo && openVideo.dataset.system === selected.system && openVideo.dataset.parents === parentsArrayToString(selected.parents) ) {
-        openVideo.closest("#remote-media-form").playTrack(selected.game);
+        openVideo.closest("#remote-media-form").playTrack(selected.game, entries, playback);
         return;
     }
 
-    var entries = getMediaTracks(selected.system, selected.parents);
     var tracks = Object.keys(entries);
-    var isPlaylistMedia = !getGamesInFolder(selected.parents, selected.system, false);
+    var isPlaylistMedia = playback ? playback.isPlaylist : !getGamesInFolder(selected.parents, selected.system, false);
     if( isPlaylistMedia && !isServer ) {
         var playlistParents = selected.parents.slice();
         var playlist = playlistParents.pop();
@@ -4400,18 +4405,24 @@ function displayRemoteMedia(system, game, parents, serverLaunched, fromRemoteMod
 
     form.appendChild(createPositionIndicator(tracks.indexOf(selected.game) + 1, tracks.length));
 
+    var localOwner = !serverLaunched && window.playerProfiles ? {playerId: window.playerProfiles.id()} : undefined;
     var watchTimer;
     form.stopTracking = function() {
         clearInterval(watchTimer);
         videoElement.onloadeddata = null;
         videoElement.onplaying = null;
     };
-    form.playTrack = function(track, entries) {
+    form.playTrack = function(track, entries, playback) {
         // Keep the video and its controls attached across tracks, including in fullscreen and PiP.
-        entries = entries || getMediaTracks(selected.system, selected.parents);
+        entries = entries || getMediaTracks(selected.system, selected.parents, playback);
         var entry = entries[track];
         if( !entry ) return;
         form.stopTracking();
+        // A TV player can be watching media on behalf of a different profile.
+        // Keep its timestamps and track changes separate from the menu's catalog.
+        form.playback = playback;
+        var owner = playback ? {playerId: playback.playerId, tvPlayback: true} : localOwner;
+        form.mediaOwner = owner;
         var name = isPlaylistMedia ? track.split(SERVER_PLAYLIST_SEPERATOR).pop() : track;
         form.querySelector("h2").innerText = name;
         wrappedVideo.querySelector(".video-title").innerText = name;
@@ -4422,7 +4433,7 @@ function displayRemoteMedia(system, game, parents, serverLaunched, fromRemoteMod
         if( !serverLaunched ) {
             videoElement.onplaying = function() {
                 videoElement.onplaying = null;
-                recordSharedRecentItem(selected.system, track, selected.parents);
+                recordSharedRecentItem(selected.system, track, selected.parents, owner);
             };
         }
         videoElement.onloadeddata = function() {
@@ -4431,7 +4442,7 @@ function displayRemoteMedia(system, game, parents, serverLaunched, fromRemoteMod
                 clearInterval(watchTimer);
                 watchTimer = setInterval(function() {
                     var seconds = videoElement.currentTime;
-                    makeRequest("POST", "/media/timestamp", {system: selected.system, game: track, parents: JSON.stringify(selected.parents), seconds: seconds}, function() {
+                    makeRequest("POST", "/media/timestamp", {system: selected.system, game: track, parents: JSON.stringify(selected.parents), seconds: seconds, ...owner}, function() {
                         entry.seconds = seconds;
                     });
                 }, WATCH_TIME_INTERVAL);
@@ -4439,7 +4450,7 @@ function displayRemoteMedia(system, game, parents, serverLaunched, fromRemoteMod
         };
         videoElement.src = ["systems", selected.system, "games"].concat(selected.parents, track, entry.rom).map(encodeURIComponent).join("/");
     };
-    form.playTrack(selected.game, entries);
+    form.playTrack(selected.game, entries, playback);
  
     var stopHomeControls;
     launchModal( form, function() { 
@@ -4559,26 +4570,26 @@ function playNextMedia(offset, video) {
         var system = video.getAttribute("data-system");
         var game = decodeURIComponent(video.getAttribute("data-game"));
         var parents = parentsStringToArray(video.getAttribute("data-parents"));
-        var parentGameDictEntryGamesKeys = Object.keys(getMediaTracks(system, parents));
+        var form = video.closest("#remote-media-form");
+        var parentGameDictEntryGamesKeys = Object.keys(getMediaTracks(system, parents, form.playback));
         var elementIndex = parentGameDictEntryGamesKeys.indexOf( game );
         var newIndex = getIndex( elementIndex, parentGameDictEntryGamesKeys, offset );
         var newGame = parentGameDictEntryGamesKeys[newIndex];
-        var form = video.closest("#remote-media-form");
-        
-        var isPlaylistMedia = !getGamesInFolder(parents, system, false);
+
+        var isPlaylistMedia = form.playback ? form.playback.isPlaylist : !getGamesInFolder(parents, system, false);
         if( isPlaylistMedia ) {
             var playlistParents = JSON.parse(JSON.stringify(parents));
             var playlist = playlistParents.pop();
-            var playlistEntry = getGamesInFolder(playlistParents, system, false)[playlist];
-            if( playlistEntry ) {
-                playlistEntry.track = newIndex;
-                makeRequest("POST", "/media/track", { system: system, game: playlist, parents: JSON.stringify(playlistParents), track: newIndex });
+            var playlistEntry = !form.playback && getGamesInFolder(playlistParents, system, false)[playlist];
+            if( playlistEntry || form.playback ) {
+                if( playlistEntry ) playlistEntry.track = newIndex;
+                makeRequest("POST", "/media/track", { system, game: playlist, parents: JSON.stringify(playlistParents), track: newIndex, ...form.mediaOwner });
             }
         }
         if( form.hasAttribute("data-is-server-launched") && newGame !== game ) {
-            return launchGame( system, newGame, parents, null, false, game );
+            return launchGame( system, newGame, parents, null, false, game, undefined, form.mediaOwner );
         } else {
-            form.playTrack(newGame);
+            form.playTrack(newGame, undefined, form.playback);
         }
     }
 }
@@ -4899,7 +4910,7 @@ function displayBrowserControls() {
         // start letting the server know we exist after it is now looking for us i.e. won't accept another connection
         // (serverSocketId is set)
         resetCancelStreamingInterval = setInterval( function() {
-            makeRequest( "GET", "/screencast/reset-cancel", { id: socket.id, omitSystems: true } );
+            makeRequest( "GET", "/screencast/reset-cancel", { id: screencastViewerId, omitSystems: true } );
         }, RESET_CANCEL_STREAMING_INTERVAL );
         connectToSignalServer(false, video.querySelector("video"));
     }, function(responseText) { standardFailure(responseText, true) } );
@@ -5642,7 +5653,7 @@ function startScreencastControllers(viewerId, requested, responseText, autoContr
     }
 
     function expand() {
-        if( updating || !socket.connected || socket.id !== viewerId || performance.now() < retryAfter ) return;
+        if( updating || !socket.connected || (screencastViewerId || socket.id) !== viewerId || performance.now() < retryAfter ) return;
         var detected = defaultVirtualControllerCount();
         // Keep assigned ports stable when a physical controller briefly disappears.
         if( detected <= currentConnectedVirtualControllers ) return;
@@ -5655,7 +5666,7 @@ function startScreencastControllers(viewerId, requested, responseText, autoContr
                 settled = true;
                 clearTimeout(timeout);
                 updating = false;
-                var active = autoExpandScreencastPads === expand && socket.id === viewerId;
+                var active = autoExpandScreencastPads === expand && (screencastViewerId || socket.id) === viewerId;
                 if( active ) {
                     if( data ) acceptCount(data, detected);
                     else failedToConnect();
@@ -5884,11 +5895,11 @@ function deleteEzProfile() {
     }
 }
 
-function createScreencastTools(video) {
+function createScreencastTools(video, viewer) {
     var tools = document.createElement("div");
     tools.className = "screencast-tools";
     // Give the game back its keyboard input after a click on a view button
-    // or the Shadow mute checkbox, including clicks generated by its label.
+    // or a Shadow checkbox, including clicks generated by its label.
     tools.addEventListener("click", function() {
         if( tools.contains(document.activeElement) ) document.activeElement.blur();
     });
@@ -5915,6 +5926,12 @@ function createScreencastTools(video) {
         fitscreenVideo(this.closest(".screencast-stretched") ? "fit" : "stretch");
     }).id = "screencast-stretch";
     viewButton("clone", "Picture in picture", function() { video.querySelector("video").requestPictureInPicture(); });
+    if( !viewer || !viewer.guest ) {
+        var speed = viewButton("forward", "Speed Up", function() {
+            if( this.closest(".modal") && (!viewer || shadowViewer === viewer) ) requestScreencastSpeed(!!viewer);
+        });
+        speed.classList.add("speed-action", "hidden");
+    }
     return tools;
 }
 
@@ -6001,10 +6018,22 @@ function rememberShadowSession(session) {
     updateShadowLaunchButton(document.querySelector(".system.selected .game.selected:not([data-status])"));
 }
 
+// Keep device identity out of the saved handoff token. A new launch uses
+// this browser's selection, while the station retains a running game's owner.
+function shadowPlayerContext() {
+    var payload = {};
+    if( window.playerProfiles ) {
+        payload.playerId = window.playerProfiles.id();
+        var device = window.playerProfiles.device();
+        if( device ) payload.playerDevice = device;
+    }
+    return payload;
+}
+
 function rejoinPausedShadow(onMissing) {
     var saved = shadowSession;
     if( !saved ) return;
-    socket.emit("shadow-rejoin", {token: saved.token}, function(reply) {
+    socket.emit("shadow-rejoin", {token: saved.token, ...shadowPlayerContext()}, function(reply) {
         if( !reply || !reply.missing || shadowSession !== saved ) return;
         if( onMissing ) onMissing();
         else if( !shadowViewer ) rememberShadowSession(null);
@@ -6058,6 +6087,7 @@ function openShadowLaunch(row, automatic, quitOnly) {
     var action = shadowGameAction(row);
     var claimId = action === "claim" ? shadowGame.sessionId : null;
     var target = previous || !shadowSession ? shadowLaunchTarget(row, !!claimId) : shadowSession;
+    var launchPlayer = shadowPlayerContext();
     var guest = action === "join";
     if( guest ) target.join = true;
     var viewer = { ready: false, guest: guest };
@@ -6127,6 +6157,7 @@ function openShadowLaunch(row, automatic, quitOnly) {
         clearTimeout(timeout);
         showPointer(null);
         viewer.ready = false;
+        setScreencastSpeed(null);
         if( stopWatching ) stopWatching();
         stopWatching = null;
         if( stopPointer ) stopPointer();
@@ -6141,6 +6172,9 @@ function openShadowLaunch(row, automatic, quitOnly) {
     function dispose() {
         ++request;
         stopStream();
+        // A replacement viewer can open before this form finishes fading.
+        // Its label must target the new checkbox immediately.
+        form.querySelectorAll('label[for="shadow-show-speed"], #shadow-speed-button').forEach(el => el.remove());
         socket.off("connect", reconnect);
         socket.off("disconnect", disconnect);
         socket.off("shadow-home", paused);
@@ -6195,7 +6229,7 @@ function openShadowLaunch(row, automatic, quitOnly) {
         var attempt = ++request;
         clearTimeout(timeout);
         timeout = setTimeout(() => fail("Could not confirm quit. Reopen Shadow Launch to check."), previous ? 45000 : 15000);
-        var payload = previous ? { token: previous.token, next: target } : { token: target.token };
+        var payload = previous ? { token: previous.token, next: {...target, ...launchPlayer} } : { token: target.token };
         socket.emit("shadow-quit", payload, function(reply) {
             if( !active() || request !== attempt ) return;
             clearTimeout(timeout);
@@ -6246,8 +6280,7 @@ function openShadowLaunch(row, automatic, quitOnly) {
         // A reload can happen before the game has a window. Store the token
         // now, but keep Cancel available until the server accepts the launch.
         if( !shadowSession && !guest ) storeShadowSession(target);
-        var payload = Object.assign({}, target, {resumeOnly: resumeOnly});
-        if( window.playerProfiles ) payload.playerId = window.playerProfiles.id();
+        var payload = {...target, ...launchPlayer, resumeOnly: resumeOnly};
         // Only the initial request uses the public handoff ID. Reconnects and
         // future resumes must prove ownership with this tab's private token.
         if( claimId && !shadowSession ) Object.assign(payload, {claim: true, sessionId: claimId});
@@ -6277,7 +6310,7 @@ function openShadowLaunch(row, automatic, quitOnly) {
                 }
                 form.insertBefore(wrapper, controls);
                 controls.replaceChild(quit, cancel);
-                var tools = createScreencastTools(wrapper);
+                var tools = createScreencastTools(wrapper, viewer);
                 tools.id = "shadow-tools";
                 var muted = window.localStorage.guystationShadowMute || window.localStorage.guystationScreencastMute;
                 var mute = createInput(muted === "true", "shadow-mute", "Mute", "checkbox");
@@ -6290,6 +6323,7 @@ function openShadowLaunch(row, automatic, quitOnly) {
                     if( !audio.muted ) audio.play().catch(errorHandler);
                 };
                 tools.appendChild(mute);
+                if( !guest && usesDesktopScreencastView() ) addShadowSpeedButton(viewer, tools, wrapper);
                 form.insertBefore(tools, controls);
             }
             var video = wrapper.querySelector("video");
@@ -6316,6 +6350,7 @@ function openShadowLaunch(row, automatic, quitOnly) {
     }
     launchModal(form, dispose);
     shadowViewer = viewer;
+    setScreencastSpeed(null);
     document.addEventListener("click", outsideViewer, true);
     window.addEventListener("blur", releaseKeyboard);
     socket.on("connect", reconnect);
@@ -6437,7 +6472,7 @@ function displayScreencast( view, callback, onConnectFailure ) {
     // Handle the onchange event for the select scale
     var scaleMenu = createMenu( savedScreencastScale(), SCALE_OPTIONS, "screencast-scale-select", "Scale Down By", function() {
         window.localStorage.guystationScaleDownFactor = this.options[this.selectedIndex].value;
-        makeRequest( "POST", "/screencast/scale", { id: socket.id, omitSystems: true, factor: window.localStorage.guystationScaleDownFactor } );
+        makeRequest( "POST", "/screencast/scale", { id: screencastViewerId || socket.id, omitSystems: true, factor: window.localStorage.guystationScaleDownFactor } );
     } );
     scaleMenu.querySelector('option[value="' + AUTO_SCALE + '"]').text = AUTO_SCALE_LABEL;
 
@@ -6451,7 +6486,7 @@ function displayScreencast( view, callback, onConnectFailure ) {
             storage.guystationShadowMute = storage.guystationScreencastMute || "false";
         }
         storage.guystationScreencastMute = muteBoxInput.checked;
-        makeRequest( "POST", "/screencast/mute", { id: socket.id, omitSystems: true, mute: muteBoxInput.checked } );
+        makeRequest( "POST", "/screencast/mute", { id: screencastViewerId || socket.id, omitSystems: true, mute: muteBoxInput.checked } );
     }
 
     // remote mode
@@ -6797,6 +6832,7 @@ function fullscreenVideo( element ) {
                 display.classList.toggle("hidden", selecting);
                 if( !selecting ) determineAnalog(display);
             });
+            refreshTouchSpeed();
         }
         function releaseTouchControls() {
             videoLayout.release();
@@ -6913,6 +6949,7 @@ function fullscreenVideo( element ) {
         blackBackground.appendChild(actionButton);
 
         loadKeyConfiguration();
+        refreshTouchSpeed();
         videoLayout.load(layoutSize);
     }
     else {
@@ -7037,6 +7074,97 @@ function vibrateTouchControl() {
     }
 }
 
+function watchScreencastSpeed() {
+    socket.on("screencast-viewer", function(viewer) {
+        if( !screencastViewerId || viewer.id !== screencastViewerId || shadowViewer ) return;
+        // Socket.IO uses this only on a reconnect. Keep the reservation in memory for this view.
+        socket.auth = {screencast: viewer};
+        resumedScreencastSocketId = socket.id;
+    });
+    socket.on("screencast-speed", setScreencastSpeed);
+    socket.on("disconnect", function() {
+        resumedScreencastSocketId = null;
+        setScreencastSpeed(null);
+    });
+}
+
+function speedViewerActive(shadow) {
+    if( !socket || !socket.connected || shadow !== !!shadowViewer ) return false;
+    if( shadow ) return shadowViewer.ready && !shadowViewer.guest;
+    return !!screencastViewerId && (screencastViewerId === socket.id || resumedScreencastSocketId === socket.id);
+}
+
+function setScreencastSpeed(state) {
+    // Ignore status for a different viewer, including delayed TV updates during Shadow.
+    if( state && !speedViewerActive(state.shadow) ) return;
+    screencastSpeed = state && state.available ? state : null;
+    var action = document.querySelector(".modal .screencast-tools .speed-action");
+    if( action ) {
+        var current = viewerSpeedState(!!action.closest("[data-shadow]"));
+        action.classList.toggle("hidden", !current);
+        action.parentNode.classList.toggle("with-speed", !!current);
+        updateSpeedButton(action, current);
+    }
+    if( shadowViewer && shadowViewer.refreshSpeed ) shadowViewer.refreshSpeed();
+    refreshTouchSpeed();
+}
+
+function viewerSpeedState(shadow) {
+    if( !screencastSpeed || shadow !== screencastSpeed.shadow || !speedViewerActive(shadow) ) return null;
+    return screencastSpeed;
+}
+
+function requestScreencastSpeed(shadow) {
+    var state = viewerSpeedState(shadow);
+    if( state ) emitScreencastInput("/screencast/speed", {generation: state.generation});
+}
+
+function updateSpeedButton(button, state) {
+    button.setAttribute("aria-pressed", String(!!(state && state.active)));
+    button.dataset.speed = state && state.active && state.label || "";
+}
+
+function addShadowSpeedButton(viewer, tools, wrapper) {
+    var option = createInput(window.localStorage.guystationShadowSpeedButton === "true", "shadow-show-speed", "Speed Button", "checkbox");
+    option.title = "Show the speed button in Fit, Stretch and Fullscreen";
+    var checkbox = option.querySelector("input");
+    // Keep the overlay inside the fullscreen surface, separate from the video's pointer handlers.
+    var button = createButton('<i class="fas fa-forward" aria-hidden="true"></i>', function(event) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.blur();
+        if( shadowViewer === viewer && checkbox.checked ) requestScreencastSpeed(true);
+    });
+    button.id = "shadow-speed-button";
+    button.classList.add("no-top");
+    button.setAttribute("aria-label", "Speed Up");
+    button.title = "Speed Up";
+    tools.appendChild(option);
+    wrapper.appendChild(button);
+    viewer.refreshSpeed = function() {
+        var state = viewerSpeedState(true);
+        option.classList.toggle("hidden", !state);
+        button.classList.toggle("hidden", !state || !checkbox.checked);
+        updateSpeedButton(button, state);
+    };
+    checkbox.onchange = function() {
+        window.localStorage.guystationShadowSpeedButton = checkbox.checked;
+        viewer.refreshSpeed();
+    };
+    viewer.refreshSpeed();
+}
+
+function refreshTouchSpeed() {
+    var background = document.querySelector(".black-background");
+    if( !background ) return;
+    var state = viewerSpeedState(background.hasAttribute("data-shadow"));
+    var editing = background.querySelector("#edit-button .fa-check");
+    background.querySelectorAll(".key-button.speed-up").forEach(function(button) {
+        button.classList.toggle("hidden", !editing && !state);
+        updateSpeedButton(button, state);
+    });
+}
+
 function screencastAxisMoved(previous, value) {
     if( Math.abs(previous - value) > SCREENCAST_AXIS_FUZZINESS ) return true;
     if( !shadowViewer ) return false;
@@ -7055,7 +7183,7 @@ function screencastAxisMoved(previous, value) {
  */
 function createKeyButton( selected, x, y ) {
     var blackBackground = document.querySelector(".black-background");
-    var keySelect = createMenu( selected, Object.keys(KEYCODES).concat(Object.keys(PADCODES)) ).children[1];
+    var keySelect = createMenu( selected, Object.keys(KEYCODES).concat(Object.keys(PADCODES), "Speed Up") ).children[1];
 
     keySelect.onclick = function(e) {
         if( !document.querySelector(".black-background #action-button:not(.hidden) .fa-keyboard") ) {
@@ -7068,13 +7196,22 @@ function createKeyButton( selected, x, y ) {
     keySelect.classList.add("key-select");
     var keyDisplay = document.createElement("span");
     keyDisplay.classList.add("key-display");
-    keyDisplay.innerText = selected;
-
-    // update the value
-    keySelect.onchange = function() { keyDisplay.innerText = keySelect.options[keySelect.selectedIndex].value };
 
     var keyButton = document.createElement("button");
     keyButton.classList.add("key-button");
+    function showKey(key) {
+        keyButton.classList.toggle("speed-up", key === "Speed Up");
+        if( key === "Speed Up" ) {
+            keyDisplay.innerHTML = 'Speed Up<i class="fas fa-forward" aria-hidden="true"></i>';
+        }
+        else {
+            keyDisplay.innerText = key;
+            keyButton.removeAttribute("aria-pressed");
+            delete keyButton.dataset.speed;
+        }
+    }
+    showKey(selected);
+    keySelect.onchange = function() { showKey(keySelect.value); };
     var squareButtonSideHalf = (blackBackground.querySelector("#edit-button").clientWidth + KEY_BUTTON_EXTRA)/2;
     keyButton.style.left = x - squareButtonSideHalf;
     keyButton.style.top = y - squareButtonSideHalf;
@@ -7194,7 +7331,8 @@ function createKeyButton( selected, x, y ) {
             if( !touchTargets.has(touch.identifier) ) continue;
             var element = document.elementFromPoint(touch.clientX, touch.clientY);
             var target = element && element.closest(".key-button");
-            if( target && !target.querySelector(".analog-stick") ) setTouchTarget(touch.identifier, target);
+            // A swipe across the controls shouldn't toggle fast-forward.
+            if( target && !target.classList.contains("speed-up") && !target.querySelector(".analog-stick") ) setTouchTarget(touch.identifier, target);
         }
     };
     keyButton.ontouchstart = function(e) {
@@ -7245,6 +7383,11 @@ function createKeyButton( selected, x, y ) {
  */
 function handleKeyButton(keyButton, down) {
     var displayValue = keyButton.querySelector(".key-display").innerText;
+    if( displayValue === "Speed Up" ) {
+        var background = down && keyButton.closest(".black-background");
+        if( background ) requestScreencastSpeed(background.hasAttribute("data-shadow"));
+        return;
+    }
     // it's a gamepad key
     if( PADCODES[displayValue] ) {
         emitScreencastInput("/screencast/gamepad", { "event": { "type": 0x01, "code": PADCODES[displayValue], "value": down ? 1 : 0 }, "id": socket.id, "controllerNum": 0, "counter": screencastCounter, "timestamp": Date.now() } );
@@ -9639,15 +9782,18 @@ function requestMenuScreencast(tap) {
  * @param {boolean} [withScreencast] - Open the viewer for an explicit server launch, including on touch clients.
  * @param {string} [previousMediaTrack] - The track the open media player is advancing from.
  * @param {string} [resumeToken] - Load the selected Quick Resume for this active save.
+ * @param {object} [mediaOwner] - Keep a TV playlist associated with its launching player.
  * @returns {Promise<boolean>} Whether the requested game launched successfully.
  */
-function launchGame( system, game, parents, callback, withScreencast, previousMediaTrack, resumeToken ) {
+function launchGame( system, game, parents, callback, withScreencast, previousMediaTrack, resumeToken, mediaOwner ) {
     if( makingRequest ) return Promise.resolve(false);
     if( socket && socket.connected && shadowLaunchLocks[system] ) {
         alertError(shadowLaunchLocks[system]);
         return Promise.resolve(false);
     }
-    var target = {system: system, game: game, parents: parents};
+    var target = {system, game, parents, ...mediaOwner};
+    // Connecting a screencast and loading controls can outlast a profile switch.
+    if( !target.playerId && window.playerProfiles ) target.playerId = window.playerProfiles.id();
     if( resumeToken ) target.resumeToken = resumeToken;
     if( requireManualQuitBeforeSwitching() ) {
         target.requireManualQuit = true;
@@ -9955,7 +10101,7 @@ function endRequest() {
  * @param {boolean} [checkedEdit] - The player station has approved this Samba edit.
  */
 function makeRequest(type, url, parameters, callback, errorCallback, useFormData, sambaMode, noWebsockets, button, checkedEdit) {
-    if( type !== "GET" && window.playerProfiles && /^\/(launch|recent|favorite|save|media|players)(?:\/|$)/.test(url) ) {
+    if( type !== "GET" && window.playerProfiles && /^\/(launch|quick-resume|recent|favorite|save|media|players)(?:\/|$)/.test(url) ) {
         parameters.playerId = parameters.playerId || window.playerProfiles.id();
     }
     var storageEdit = sambaMode && sambaUrl && type !== "GET";
@@ -9976,12 +10122,24 @@ function makeRequest(type, url, parameters, callback, errorCallback, useFormData
     parameters.systemsDictHash = systemsDictHash;
     var parameterKeys = Object.keys(parameters);
 
+    // Use the same request identity for socket GETs, HTTP writes and direct
+    // Samba uploads. A query parameter is available before the file is parsed.
+    var device = window.playerProfiles && window.playerProfiles.device();
+    if( type === "GET" && window.playerProfiles && callback && (url === "/data" || url === "/players") ) {
+        var route = url, ready = callback;
+        callback = function(text) {
+            // Another tab may have pinned this browser or returned it to the TV.
+            if( device === window.playerProfiles.device() ) return ready(text);
+            makeRequest(type, route, parameters, ready, errorCallback, useFormData, sambaMode, noWebsockets);
+        };
+    }
+    if( device ) url += (url.includes("?") ? "&" : "?") + "playerDevice=" + device;
     if( type == "GET" && parameterKeys.length ) {
         var parameterArray = [];
         for( var i=0; i<parameterKeys.length; i++ ) {
             parameterArray.push( parameterKeys[i] + "=" + parameters[parameterKeys[i]] );
         }
-        url = url + "?" + parameterArray.join("&");
+        url += (url.includes("?") ? "&" : "?") + parameterArray.join("&");
     }
 
     if( socket && type == "GET" && !sambaMode && !noWebsockets ) {
@@ -11077,6 +11235,10 @@ function getDisplayMedia() {
  */
 function connectToSignalServer( isStreamer, video ) {
 
+    if( !isStreamer ) {
+        screencastViewerId = socket.id;
+        setScreencastSpeed(null);
+    }
     var event = "connect-screencast-" + (isStreamer ? "streamer" : "client");
     socket.emit( event, { noDataChannel: !isStreamer && isKaiOs() } );
     socket.off('sdp', handleRemoteSdp).on('sdp', handleRemoteSdp);
@@ -11088,7 +11250,6 @@ function connectToSignalServer( isStreamer, video ) {
     else {
         socket.off("screencast-capture-ended", handleCaptureEnded).on("screencast-capture-ended", handleCaptureEnded);
         if( stopScreencastPointer ) stopScreencastPointer();
-        screencastViewerId = socket.id;
         screencastCounter = 0;
         stopScreencastPointer = bindScreencastPointer(video);
     }
@@ -11378,6 +11539,9 @@ function stopConnectionToPeer( isStreamer, id, useIdAsSocketId, tryAgain ) {
         var reconnect = tryAgain && form ? form.reconnect : null;
         var viewerId = useIdAsSocketId ? id : screencastViewerId || socket.id;
         screencastViewerId = null;
+        resumedScreencastSocketId = null;
+        if( socket.auth ) delete socket.auth.screencast;
+        setScreencastSpeed(null);
         // Reuse the displayed video and controls after the host releases the old stream.
         makeRequest("GET", "/screencast/stop", { id: viewerId }, reconnect, reconnect);
         if( form && !reconnect ) {
@@ -11503,7 +11667,7 @@ function gotRemoteStream(event) {
     else {
         document.querySelector(".modal #remote-screencast-form audio, .modal #browser-controls-form audio, .black-background audio").srcObject = stream;
         if( window.localStorage.guystationScreencastMute === "true" ) {
-            makeRequest("POST", "/screencast/mute", { id: socket.id, mute: true, omitSystems: true });
+            makeRequest("POST", "/screencast/mute", { id: screencastViewerId || socket.id, mute: true, omitSystems: true });
         }
     }
 }

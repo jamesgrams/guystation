@@ -117,9 +117,9 @@ async function api(root) {
     for (const name of ["generateSavesDir", "generateSaveDir", "getGameDictEntry", "handleSaveHistory"]) {
         vm.runInContext(source.match(new RegExp("^(?:async )?function " + name + "\\([^]*?^\\}", "m"))[0], ctx);
     }
-    async function request(body, restore = true) {
+    async function request(body, restore = true, view) {
         const result = {};
-        await ctx.handleSaveHistory({body: {...item, ...body}}, result, restore);
+        await ctx.handleSaveHistory({body: {...item, ...body}, view}, result, restore);
         return result;
     }
     await fs.outputFile(file, "a");
@@ -151,6 +151,52 @@ async function api(root) {
     assert((await request({version: "../bad"})).error);
     assert.strictEqual(ctx.requestLocked, false);
     assert.strictEqual((await request({version})).error, false);
+    assert.strictEqual(await fs.readFile(file, "utf8"), "a");
+
+    // An independent device can manage its own saves even if this game is hidden on the TV.
+    const view = {player: {id: "p2"}, systems: ctx.systemsDict};
+    ctx.players.current.id = "default";
+    ctx.systemsDict = {};
+    const routes = {};
+    Object.assign(ctx, {
+        app: {}, DEFAULT_SAVE_DIR: "default", SCREENSHOTS_DIR: "screenshots", NAND_TMP_DIR: "nand_tmp", sambaOn: false,
+        isInvalidName: () => false, selectSaveLink: require("../src/lib/game-files").selectSaveLink,
+        async getData(startup, noPlaying, nonessential, requested) {
+            assert.strictEqual(requested, view);
+            const slots = await ctx.generateSaves(item.system, item.game, item.parents, requested);
+            game.saves = slots.savesDict;
+            game.currentSave = slots.currentSave;
+        }
+    });
+    ctx.console.log = () => {};
+    for (const name of ["generateSaves", "generateScreenshotsDir", "getCurrentSave", "isInvalidGame",
+        "newSave", "changeSave", "updateSave", "deleteSave"]) {
+        vm.runInContext(source.match(new RegExp("^(?:async )?function " + name + "\\([^]*?^\\}", "m"))[0], ctx);
+    }
+    for (const method of ["post", "put", "patch", "delete"]) ctx.app[method] = (url, handler) => { routes[method] = handler; };
+    vm.runInContext(source.slice(source.indexOf('app.post("/save",'), source.indexOf('app.post("/game",')), ctx);
+    async function edit(method, save, oldSave) {
+        const response = {};
+        await routes[method]({body: {...item, save, oldSave}, view}, response);
+        assert.strictEqual(response.error, false);
+    }
+    await ctx.getData(false, false, false, view);
+    await edit("post", "one");
+    await edit("patch", "one");
+    const selected = path.join(gameDir, "guystation-players/p2/saves/current");
+    assert.strictEqual(await fs.readlink(selected), "one");
+    const progress = path.join(selected, "game.srm");
+    await fs.writeFile(progress, "guest");
+    await history.capture(await fs.realpath(selected));
+    await fs.writeFile(progress, "changed");
+    const guest = (await request({}, false, view)).versions[0].id;
+    assert.strictEqual((await request({version: guest}, true, view)).error, false);
+    assert.strictEqual(await fs.readFile(progress, "utf8"), "guest");
+    await edit("put", "renamed", "one");
+    assert.strictEqual(await fs.readlink(selected), "renamed");
+    await edit("delete", "renamed");
+    assert.strictEqual(await fs.readlink(selected), "default");
+    assert.strictEqual(await fs.readFile(other, "utf8"), "a different player");
     assert.strictEqual(await fs.readFile(file, "utf8"), "a");
 }
 

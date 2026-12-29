@@ -12,7 +12,8 @@ const context = vm.createContext({
     isBrowserOrClone: () => false, ensureProperResolution: async () => {},
     SLEEP_HALF_COMMAND: "delay", PAUSE_COMMAND: "pause ", RESUME_COMMAND: "resume "
 });
-for( const name of ["pauseGame", "resumeGame", "goHome", "gameHasInput", "syncMenuInput", "screencastPrepare", "screencastFix"] ) {
+for( const name of ["pauseGame", "resumeGame", "goHome", "gameHasInput", "syncMenuInput", "screencastPrepare", "screencastFix",
+    "startPip", "stopGuystation", "quitGame"] ) {
     vm.runInContext(source.match(new RegExp("^(?:async )?function " + name + "\\([^]*?^\\}", "m"))[0], context);
 }
 
@@ -98,9 +99,14 @@ async function run() {
     Object.assign(context, {
         currentSystem: "ps1", currentEmulator: original, currentGameStart: 50,
         currentGame: "Game", currentParentsString: "", SEPARATOR: "/", recordCurrentPlaytime: () => {},
-        systemsDict: {ps1: {}}, fullscreenPip: false, properResolution: "1080", properEmulatorResolution: null,
-        ensurePipNotFullscreen() {}, readEmulatorResolution: async () => "1080", hideSharingPrompt() {},
-        launchGame: async () => {
+        systemsDict: {}, players: {playing: {systems: {ps1: {name: "device game"}}}},
+        fullscreenPip: false, properResolution: "1080", properEmulatorResolution: null,
+        ensurePipNotFullscreen() {}, readEmulatorResolution: async system => {
+            assert.strictEqual(system, context.players.playing.systems.ps1);
+            return "1080";
+        }, hideSharingPrompt() {},
+        launchGame: async (...args) => {
+            assert.strictEqual(args[8], context.players.playing);
             original.menuRequested = false;
             context.currentGameStart = 60;
             await context.syncMenuInput();
@@ -116,7 +122,7 @@ async function run() {
     assert.strictEqual(inputStates.pop(), false);
 
     // A game can exit while capture is reading the display mode.
-    await context.launchGame();
+    await context.launchGame("ps1", "Game", false, [], true, false, undefined, undefined, context.players.playing);
     context.properEmulatorResolution = null;
     context.readEmulatorResolution = async () => {
         context.currentEmulator = context.currentGameStart = null;
@@ -127,6 +133,49 @@ async function run() {
     assert.strictEqual(context.needToRefocusGame, false);
     assert.strictEqual(context.properEmulatorResolution, null);
     assert.strictEqual(inputStates.pop(), false);
+
+    // PiP opens Chrome before going Home. Even a failed navigation must wait
+    // for the speed key to come up before transferring keyboard focus.
+    const events = [];
+    const speed = {stop: async () => {
+        await Promise.resolve();
+        events.push("release");
+    }};
+    Object.assign(context, {
+        currentEmulator: {pid: 63, speed, menuRequested: false}, currentGameStart: 61,
+        releasePipVideo: async () => { events.push("release video"); }, pipVideo: null,
+        pipPage: {isClosed: () => false, bringToFront: () => events.push("focus Chrome"),
+            goto: async () => { throw new Error("bad URL"); }},
+        closePage: async () => {}, ERROR_MESSAGES: {invalidUrl: "bad URL"},
+        launchGame: async () => { events.push("resume"); }
+    });
+    assert.strictEqual(await context.startPip("bad URL"), "bad URL");
+    assert.deepStrictEqual(events, ["release", "release video", "focus Chrome", "resume"]);
+
+    // A profile edit may have removed the system from the menu. Quit still
+    // has to give the emulator a chance to finish saving before forcing exit.
+    events.length = 0;
+    Object.assign(context, {
+        currentEmulator: {pid: 65, killFirst: true, speed, removeListener() {}},
+        players: {}, systemsDict: {}, blankCurrentGame() {}, updateTwitchStream() {},
+        disableQuitMotionDetectGameOnIdle() {}, KILL_FIRST_COMMAND: "close ", KILL_COMMAND: "kill ",
+        execPromise: async command => { events.push(command); }
+    });
+    assert.strictEqual(await context.quitGame(), false);
+    assert.deepStrictEqual(events, ["release", "resume 65", "close 65", "delay", "kill 65"]);
+
+    // The TV display outlives the server. Release any held key before exiting.
+    events.length = 0;
+    Object.assign(context, {
+        currentEmulator: {pid: 66, speed},
+        stoppingGuystation: false, shadowLaunch: {shutdown() { events.push("stop Shadow"); }},
+        localTvGamepads: null, expressStatic: null, expressDynamic: null, switch2Stream: {stop() {}},
+        muteSubscription: null, ensureMuteTimeout: null, clearTimeout, hotwordRecording: null,
+        socketsServer: null, browser: null, SIGTERM: "SIGTERM",
+        process: {pid: 100, removeListener() {}, kill(pid, signal) { events.push([pid, signal]); }}
+    });
+    await Promise.all([context.stopGuystation(), context.stopGuystation()]);
+    assert.deepStrictEqual(events, ["release", "stop Shadow", [100, "SIGTERM"]]);
 }
 
 run().catch(error => { console.error(error); process.exitCode = 1; });
