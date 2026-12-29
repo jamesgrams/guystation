@@ -38,6 +38,34 @@ async function captureShadow(tabHandle) {
             echoCancellation: false, noiseSuppression: false, autoGainControl: false, latency: {ideal: 0.01}
         }});
         stream.addTrack(audio.getAudioTracks()[0]);
+        // Sample the private stream itself before pausing a newly booted
+        // renderer. Ignore the edges where Dolphin shows startup messages.
+        window.hasGamePicture = async () => {
+            const frame = await new ImageCapture(stream.getVideoTracks()[0]).grabFrame();
+            try {
+                const canvas = document.createElement("canvas");
+                canvas.width = 64;
+                canvas.height = 36;
+                const ctx = canvas.getContext("2d");
+                ctx.drawImage(frame, 0, 0, 64, 36);
+                const pixels = ctx.getImageData(0, 0, 64, 36).data;
+                // A stale outline of the smaller window can survive the
+                // resize. Look for detail within the picture, not its border.
+                let detailed = 0;
+                for (let y = 6; y < 32; y++) {
+                    let changes = 0;
+                    for (let x = 4; x < 60; x++) {
+                        const i = (y * 64 + x) * 4;
+                        if (Math.abs(pixels[i] - pixels[i - 4]) + Math.abs(pixels[i + 1] - pixels[i - 3]) +
+                            Math.abs(pixels[i + 2] - pixels[i - 2]) > 48) changes++;
+                    }
+                    if (changes >= 5 && ++detailed >= 2) return true;
+                }
+                return false;
+            } finally {
+                frame.close();
+            }
+        };
     }
     // Keep menu text and pixel art legible on initial connect and resume.
     // Chromium otherwise starts 720p captures at just 320x180.
@@ -83,6 +111,18 @@ async function captureShadow(tabHandle) {
             await peer.setRemoteDescription(description);
             if (peers.get(player) !== state) return;
             for (const ice of pendingIce.splice(0)) await peer.addIceCandidate(ice);
+            // Prioritize smooth motion like a regular screencast. Allow
+            // busy 720p scenes more bandwidth than Chrome's default cap,
+            // while leaving congestion control independent for every player.
+            const sender = peer.getSenders().find(s => s.track && s.track.kind === "video");
+            if (sender) {
+                const params = sender.getParameters();
+                if (params.encodings && params.encodings.length) {
+                    params.degradationPreference = "maintain-framerate";
+                    params.encodings[0].maxBitrate = 8000000;
+                    await sender.setParameters(params).catch(() => {}); // Optional browser support.
+                }
+            }
         } else if (candidate) {
             if (peer.remoteDescription) await peer.addIceCandidate(candidate);
             else if (pendingIce.length < 128) pendingIce.push(candidate);
@@ -90,7 +130,7 @@ async function captureShadow(tabHandle) {
     };
 }
 
-async function createShadowDesktop({onSignal, onExit}) {
+async function createShadowDesktop({onSignal, onExit, fullscreenBrowser = true}) {
     const launchEnv = {...process.env, DBUS_SESSION_BUS_ADDRESS: "unix:path=" + path.join(process.env.HOME, "no-bus")};
     // Never fall back to the TV's X or audio sockets, even during startup.
     for (const key of ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "SESSION_MANAGER",
@@ -144,7 +184,8 @@ async function createShadowDesktop({onSignal, onExit}) {
             executablePath: "/usr/bin/google-chrome", env: {...env, PULSE_SOURCE: env.PULSE_SINK + ".monitor"},
             headless: false, defaultViewport: null, pipe: true,
             userDataDir: path.join(env.HOME, "chrome"), handleSIGTERM: false, handleSIGINT: false,
-            args: ["--no-sandbox", "--disable-gpu", "--start-fullscreen", "--autoplay-policy=no-user-gesture-required",
+            args: ["--no-sandbox", "--disable-gpu", ...(fullscreenBrowser ? ["--start-fullscreen"] : []),
+                "--autoplay-policy=no-user-gesture-required",
                 "--force-fieldtrials=WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/",
                 "--auto-select-desktop-capture-source=Entire screen"]
         });
@@ -183,6 +224,8 @@ async function createShadowDesktop({onSignal, onExit}) {
         ready = true;
         return {
             env, browser, close,
+            hasGamePicture: () => timeout(capture.evaluate(() => window.hasGamePicture()), 500,
+                "Waiting for the first game frame").catch(() => false),
             watch: (player, generation) => capture.evaluate((id, gen) => window.watch(id, gen), player, generation),
             signal: message => capture.evaluate(data => window.receiveSignal(data), message),
             unwatch: player => capture.evaluate(id => window.unwatch(id), player)

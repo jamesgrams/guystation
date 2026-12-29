@@ -50,24 +50,26 @@ def check():
         x.XGetInputFocus(d, c.byref(window), c.byref(revert))
         return window.value
 
-    def pixel():
+    def pixel(xpos=320, ypos=240):
         # Read the displayed frame, not a backing store hidden by the cover.
-        image = c.c_void_p(x.XGetImage(d, root, 320, 240, 1, 1, -1, 2))
+        image = c.c_void_p(x.XGetImage(d, root, xpos, ypos, 1, 1, -1, 2))
         assert image
         color = x.XGetPixel(image, 0, 0)
         x.XDestroyImage(image)
         return color
 
     @contextmanager
-    def window(title, color, transient=None, composite=False):
-        w = x.XCreateSimpleWindow(d, root, 0, 0, 640, 480, 0, 0, color)
+    def window(title, color, transient=None, composite=False, renderer=False):
+        w = x.XCreateSimpleWindow(d, root, 0, 0, 320 if renderer else 640, 240 if renderer else 480, 0, 0, color)
         if composite:
             c.CDLL("libXcomposite.so.1").XCompositeRedirectWindow(d, w, 0)
         x.XStoreName(d, w, title)
         owner = pid if title.endswith(b" - Chromium") else os.getppid()
         x.XChangeProperty(d, w, atom(b"_NET_WM_PID"), atom(b"CARDINAL"), 32, 0,
                           c.byref(c.c_ulong(owner)), 1)
-        if transient:
+        if renderer:
+            x.XChangeProperty(d, w, atom(b"WM_WINDOW_ROLE"), atom(b"STRING"), 8, 0, b"renderer", 8)
+        elif transient:
             x.XSetTransientForHint(d, w, transient)
         else:
             x.XChangeProperty(d, w, atom(b"_NET_WM_STATE"), atom(b"ATOM"), 32, 0,
@@ -122,6 +124,24 @@ def check():
             x.XSync(d, False)
             assert launch.wait(timeout=.5) == 0 and pixel() == GAME
         x.XSetSelectionOwner(d, manager, 0, 0)
+
+        # Dolphin maps a small renderer, remaps it fullscreen, then paints.
+        # Xvfb has no compositor; the helper itself keeps the pixels available.
+        with transition("dolphin") as launch, window(b"Dolphin", BLANK, renderer=True) as game:
+            time.sleep(.8)
+            assert launch.poll() is None and pixel() == MENU, "Small renderer exposed"
+            sp.run(["wmctrl", "-ir", hex(game), "-b", "add,fullscreen"], check=True)
+            time.sleep(.5)
+            assert launch.poll() is None and pixel() == MENU, "Fullscreen black frame exposed"
+            # Some title screens have only a small logo below the midpoint.
+            x.XCreateGC.restype = c.c_void_p
+            brush = c.c_void_p(x.XCreateGC(d, game, 0, None))
+            x.XSetForeground(d, brush, GAME)
+            x.XFillRectangle(d, game, brush, 350, 340, 100, 40)
+            x.XFreeGC(d, brush)
+            x.XSync(d, False)
+            assert launch.wait(timeout=.8) == 0 and focused() == game
+            assert pixel(375, 350) == GAME, "Dolphin logo was not revealed"
 
         with transition("browser") as launch, window(b"Video - Chromium", GAME) as video:
             time.sleep(.4)  # A native fullscreen game would have been revealed.

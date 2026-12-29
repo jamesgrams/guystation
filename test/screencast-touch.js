@@ -8,11 +8,17 @@ const controls = [];
 const overlay = { appendChild: button => controls.push(button) };
 const modalClasses = new Set();
 const fitButton = {
-    closest: () => ({ classList: { toggle(name, enabled = !modalClasses.has(name)) {
-        if( enabled ) modalClasses.add(name);
-        else modalClasses.delete(name);
-        return enabled;
-    } } }),
+    closest: () => ({
+        querySelector: () => fitButton,
+        classList: {
+            contains: name => modalClasses.has(name),
+            toggle(name, enabled = !modalClasses.has(name)) {
+                if( enabled ) modalClasses.add(name);
+                else modalClasses.delete(name);
+                return enabled;
+            }
+        }
+    }),
     setAttribute() {}
 };
 const client = vm.createContext({
@@ -44,11 +50,14 @@ assert.deepStrictEqual(loadControls(667, 375)[0], { key: "▲", x: 143, y: 152 }
 assert.deepStrictEqual(loadControls(750, 400), landscape);
 assert.strictEqual(loadControls(1024, 768)[0].key, "▲");
 
-// Manual Fit on a phone must leave the desktop choice and native preference alone.
+// Manual Fit and Stretch on a phone leave the desktop choice and native preference alone.
 storage.guystationFsNative = "true";
 client.fitscreenVideo();
 assert(modalClasses.has("fit-screen"));
 assert(!modalClasses.has("dim-menu"));
+client.fitscreenVideo("stretch");
+assert(modalClasses.has("screencast-stretched"));
+assert.strictEqual(storage.guystationShadowView, undefined);
 assert.strictEqual(storage.guystationScreencastView, "fullscreen");
 assert.strictEqual(storage.guystationFsNative, "true");
 

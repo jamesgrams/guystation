@@ -53,6 +53,11 @@ async function checkShadowMode(page, ready, events) {
         "The viewer must not draw a second cursor over the virtual desktop");
     assert.strictEqual(await page.$eval(".modal .screencast-wrapper", el => getComputedStyle(el).cursor), "none",
         "The fullscreen surface must not bring back the local pointer between frames");
+    await page.click(".modal #screencast-size-change");
+    await page.evaluate(() => { localStorage.guystationScreencastView = "fullscreen"; });
+    await page.click(".modal #screencast-stretch");
+    assert(await page.$(".modal.fit-screen.screencast-stretched"));
+    assert.strictEqual(await page.evaluate(() => localStorage.guystationScreencastView), "fullscreen");
     // Touch fullscreen moves the video outside the modal. The game already
     // draws a pointer, even if the local mouse never moved or the window blurred.
     await page.evaluate(() => {
@@ -96,6 +101,13 @@ async function checkShadowMode(page, ready, events) {
     assert(!(await events()).some(([name, data]) => name === "shadow-quit" && data.token === steam.token));
     await page.evaluate(() => started({ok: true}));
     await ready();
+    assert(await page.$(".modal.fit-screen.screencast-stretched"), "Resume should remember Shadow's stretch preference");
+    await page.click(".modal #screencast-size-change");
+    assert.strictEqual(await page.$(".modal.screencast-stretched"), null);
+    await page.click(".modal #screencast-size-change");
+    assert.strictEqual(await page.$eval(".modal video", video => getComputedStyle(video).objectFit), "contain");
+    assert.deepStrictEqual(await page.evaluate(() => [localStorage.guystationShadowView,
+        localStorage.guystationScreencastView]), ["fit", "fullscreen"]);
     await page.click(".modal #screencast-size-change");
     await checkDialog(page, "Train & Friends", ["Quit Shadow"]);
     for (const size of [desktop, phone]) {
@@ -157,6 +169,27 @@ async function checkShadowMode(page, ready, events) {
         const width = Math.min(size.width, size.height * 2);
         assert(Math.abs(cursor.x - (size.width / 2 - width / 4)) < 1, JSON.stringify(cursor));
         assert(Math.abs(cursor.y - (size.height / 2 + width / 8)) < 1, JSON.stringify(cursor));
+        await page.click(".modal #screencast-stretch");
+        const stretched = await page.$eval(".modal.fit-screen video", video => {
+            const rect = video.getBoundingClientRect();
+            notify("shadow-pointer", {x: .25, y: .75});
+            const pointer = document.querySelector(".shadow-cursor").getBoundingClientRect();
+            notify("shadow-pointer", null);
+            return {fit: getComputedStyle(video).objectFit, width: rect.width, height: rect.height,
+                x: pointer.left + pointer.width / 2, y: pointer.top + pointer.height / 2};
+        });
+        assert.strictEqual(stretched.fit, "fill");
+        assert.strictEqual(stretched.width, size.width);
+        assert.strictEqual(stretched.height, size.height);
+        assert(Math.abs(stretched.x - size.width / 4) < 1 && Math.abs(stretched.y - size.height * .75) < 1);
+        // This corner would be in the letterbox with the original proportions.
+        await page.mouse.click(8, 8);
+        const click = (await events()).filter(([name, message]) =>
+            name === "shadow-input" && message.body.button === "left" && message.body.down).pop();
+        assert(click && Math.abs(click[1].body.xPercent * size.width - 8) < 1 &&
+            Math.abs(click[1].body.yPercent * size.height - 8) < 1);
+        await page.click(".modal #screencast-stretch");
+        assert.strictEqual(await page.$eval(".modal.fit-screen video", video => getComputedStyle(video).objectFit), "contain");
     }
     assert.deepStrictEqual(await page.$eval(".modal video", async video => {
         const schedule = window.setTimeout;
@@ -496,6 +529,8 @@ async function checkClient() {
         await page.click(".modal #screencast-size-change");
         await page.click(".modal label[for=shadow-mute] span");
         assert(await page.$eval(".modal audio", audio => audio.muted));
+        assert.deepStrictEqual(await page.evaluate(() => [localStorage.guystationShadowMute,
+            localStorage.guystationScreencastMute === "true"]), ["true", false]);
         await page.keyboard.press("z");
         await page.click(".modal #screencast-size-change");
         await page.keyboard.press("x");
@@ -601,6 +636,7 @@ async function checkClient() {
             started({ok: true});
         });
         await ready();
+        assert(await page.$eval(".black-background audio", audio => audio.muted));
         assert.deepStrictEqual((await events()).filter(([name]) => name === "shadow-start").pop()[1],
             {...stored, resumeOnly: true});
         // A finger can cross the private keyboard/mouse dead zones without

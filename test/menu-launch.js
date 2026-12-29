@@ -59,10 +59,9 @@ async function checkGesture(responseBeforeSecondTap, succeeds, savedView, device
         assert.deepStrictEqual(Array.from(params.parents), ["Folder"]);
         requests.push(succeeds ? ok : fail);
     };
-    client.displayScreencast = (fullscreen, fit, ready) => {
-        const expectFit = device === "desktop" && savedView === "fit";
-        assert.strictEqual(fullscreen, !expectFit);
-        assert.strictEqual(fit, expectFit);
+    client.displayScreencast = (view, ready) => {
+        const expected = device === "desktop" && ["fit", "stretch"].includes(savedView) ? savedView : "fullscreen";
+        assert.strictEqual(view, expected);
         assert.strictEqual(client.makingRequest, false);
         opened++;
         ready();
@@ -529,6 +528,68 @@ async function checkRemoteModeControls(device, remoteMode, isServer) {
     }
 }
 
+function checkShadowMenuHome() {
+    let now = 0;
+    const client = makeClient("desktop", () => now);
+    const timers = new Set(), actions = [];
+    const pads = ["standard", ""].map((mapping, index) => ({mapping, index, connected: true,
+        id: index ? "Nintendo Wii Remote Pro Controller" : "Xbox", buttons: Array(17).fill(0), axes: []}));
+    client.document.hasFocus = () => true;
+    client.navigator.getGamepads = () => pads;
+    client.window.localStorage.guystationShadowMode = "true";
+    client.shadowSession = {token: "first"};
+    client.goToPlayingGame = shadow => actions.push(shadow ? "select" : "TV");
+    client.openShadowLaunch = (row, automatic, quitOnly) => {
+        assert(quitOnly && !row && !automatic);
+        actions.push("quit " + client.shadowSession.token);
+    };
+    client.setTimeout = (fn, delay) => {
+        const timer = {fn, due: now + delay};
+        if( fn !== client.manageGamepadInput ) timers.add(timer);
+        return timer;
+    };
+    client.clearTimeout = timer => timers.delete(timer);
+    client.enableControls();
+    function poll(ms, index, pressed, button = index === 0 ? 16 : 10) {
+        now += ms;
+        if( index !== undefined ) pads[index].buttons[button] = Number(pressed);
+        client.manageGamepadInput();
+        for( const timer of timers ) if( timer.due <= now ) {
+            timers.delete(timer);
+            timer.fn();
+        }
+    }
+    poll(0, 0, true);
+    poll(30, 0, false);
+    poll(30, 1, true);
+    poll(30, 1, false);
+    const esc = {key: "Escape", keyCode: 27};
+    client.document.onkeydown(esc);
+    client.document.onkeyup(esc);
+    assert.deepStrictEqual(actions.splice(0), ["select", "select", "select"], "Mapped Escape and separate pads never combine");
+    poll(20, 1, true);
+    poll(20, 1, false);
+    assert.deepStrictEqual(actions.splice(0), ["select", "quit first"]);
+    poll(600, 0, true);
+    poll(2499);
+    assert.deepStrictEqual(actions.splice(0), ["select"]);
+    poll(1);
+    poll(50, 0, false);
+    assert.deepStrictEqual(actions.splice(0), ["quit first"]);
+    poll(600, 0, true);
+    client.shadowSession = {token: "replacement"};
+    poll(2500);
+    poll(20, 0, false);
+    poll(20, 1, true);
+    client.window.dispatchEvent({type: "gamepaddisconnected", gamepad: pads[1]});
+    poll(2500, 1, false);
+    client.document.onkeydown(esc);
+    client.window.localStorage.guystationShadowMode = "false";
+    poll(2500);
+    client.document.onkeyup(esc);
+    assert.deepStrictEqual(actions, ["select", "select", "select"], "A stale hold must not quit a replacement game or the TV");
+}
+
 function checkRemoteMediaHome() {
     let now = 0, opened, stop, paused = 0, exited = 0, closed = 0;
     const timers = new Set();
@@ -723,7 +784,7 @@ async function checkManualQuitLaunches() {
 async function checkRepeatedOpen() {
     const client = makeClient("desktop", () => 0);
     const attempts = [], outcomes = [];
-    client.displayScreencast = (full, fit, ready, failed) => attempts.push({ ready, failed });
+    client.displayScreencast = (view, ready, failed) => attempts.push({ ready, failed });
     const open = () => client.displayPreferredScreencast(() => outcomes.push(true), () => outcomes.push(false));
     const first = open(), second = open();
     assert.strictEqual(attempts.length, 1);
@@ -813,7 +874,7 @@ async function checkMotionRestore() {
 async function checkInterruptedOpen(interruptBeforeConnect) {
     const client = makeClient("desktop", () => 0);
     const node = { appendChild() {}, setAttribute() {}, cloneNode() { return this; },
-        querySelector() { return this; }, classList: { add() {} } };
+        querySelector() { return this; }, addEventListener() {}, classList: { add() {} } };
     let modal = null, loadProfiles, finishConnect;
     client.localStorage = client.window.localStorage;
     client.localStorage.guystationConnectController = "0";
@@ -885,7 +946,7 @@ async function checkBrowserLaunchCover() {
     let paint, load;
     page.waitForFunction = () => new Promise(resolve => { paint = () => resolve({dispose() {}}); });
     page.goto = () => new Promise(resolve => { load = resolve; page.emit("domcontentloaded"); });
-    const cover = await state.startLaunchCover(true);
+    const cover = await state.startLaunchCover("browser");
     const launch = state.launchBrowseTab("http://example.test", null, cover);
     await new Promise(setImmediate);
     assert(!cover.stopped, "keep the menu visible until the first paint");
@@ -895,7 +956,7 @@ async function checkBrowserLaunchCover() {
     load();
     await launch;
 
-    const next = await state.startLaunchCover(true);
+    const next = await state.startLaunchCover("browser");
     cover.emit("exit");
     state.stopLaunchCover(cover);
     assert.strictEqual(state.launchCover, next, "a late callback cannot remove a new transition");
@@ -913,6 +974,7 @@ async function checkBrowserLaunchCover() {
     checkSelectedPreviewRefresh();
     checkLocalCdLaunches();
     checkRemoteMediaHome();
+    checkShadowMenuHome();
     checkLocalBrowserAddresses();
     checkShadowModeControls("desktop");
     checkShadowModeControls("touch");
@@ -933,6 +995,9 @@ async function checkBrowserLaunchCover() {
         await checkGesture(fast, true, "fit", "desktop", true);
         await checkGesture(fast, true, "fit", "touch");
         await checkGesture(fast, true, "fit", "kaios");
+        await checkGesture(fast, true, "stretch");
+        await checkGesture(fast, true, "stretch", "touch");
+        await checkGesture(fast, true, "stretch", "kaios");
         await checkGesture(fast, true, "fullscreen");
         await checkGesture(fast, false);
     }

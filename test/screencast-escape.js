@@ -75,7 +75,7 @@ async function run() {
             goHome: async () => { homes++; }, switch2Stream: {consumesMappedEscape: async () => mapped},
             console: {error: err => errors.push(err)}
         });
-        for (const name of ["gameHasInput", "gameUsesEscape", "doubleGameEscape", "localEscape", "sendGameEscape", "homeFromEscape",
+        for (const name of ["gameHasInput", "gameUsesEscape", "doubleGameEscape", "localEscape", "activeGameWindow", "sendGameEscape", "homeFromEscape",
             "performScreencastButtons", "queueScreencastKeys", "screencastEscape",
             "writeScreencastKeys", "queueScreencastEvent", "endScreencastInput"]) {
             vm.runInContext(code.match(new RegExp("^(?:async )?function " + name + "\\([^]*?^\\}", "m"))[0], host);

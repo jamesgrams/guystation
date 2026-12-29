@@ -10,6 +10,7 @@ const {promisify} = require("util");
 const {createShadowDesktop} = require("./shadow-desktop");
 const {prepareShadowControls, createShadowControls, shadowPadKeys} = require("./shadow-controls");
 const {translateEzKey} = require("./ez-bindings");
+const {readEzNativeIni} = require("./ez-config-files");
 const run = promisify(execFile);
 const wait = promisify(setTimeout);
 
@@ -42,11 +43,18 @@ async function close(error) {
     process.exit(0);
 }
 
-async function prepareDolphin({system, extension = "Classic", metadata, rom}, env) {
+async function prepareDolphin({system, extension = "Classic", metadata, rom, sourceHome}, env) {
     const wii = system === "wii";
     const config = path.join(env.XDG_CONFIG_HOME, "dolphin-emu");
     const device = "Device = XInput2/0/Virtual core pointer";
     const pad = [], ports = ["[Core]"];
+    // Use the station's threading preference without importing its controllers,
+    // save paths or graphics settings. Per-game compatibility overrides still win.
+    if (sourceHome) {
+        const ini = await fs.readFile(path.join(sourceHome, ".config/dolphin-emu/Dolphin.ini"), "utf8").catch(() => "");
+        const {Core} = readEzNativeIni(ini, false, " = ").values;
+        if (Core && /^(true|false)$/i.test(Core.CPUThread)) ports.push("CPUThread = " + Core.CPUThread);
+    }
     if (wii) {
         const tool = path.join(path.dirname(metadata.command), "dolphin-emu-nogui");
         const {stdout} = await run(tool, ["--save-path=" + rom], {env, timeout: 10000});
@@ -119,6 +127,28 @@ async function launchSteam({engine, directory, runtime}, env) {
     if (!closing) emulator = spawn(executable, args, {env, cwd: directory, stdio: ["ignore", "ignore", "inherit"]});
 }
 
+async function graphicsCommand(system, command, args, env) {
+    const runtime = env.GUYSTATION_VIRTUALGL;
+    if (!runtime) return command;
+    const bin = path.join(runtime, "opt/VirtualGL/bin");
+    const launcher = path.join(bin, "vglrun");
+    const options = ["-d", "egl0", "-c", "proxy", "-ld", path.join(runtime, "usr/lib")];
+    // Check the actual driver inside this private desktop first. A device
+    // node alone doesn't guarantee a compatible hardware OpenGL context.
+    const probe = system === "ngc" || system === "wii" ? "eglxinfo" : "glxinfo";
+    const hardware = {...env};
+    delete hardware.LIBGL_ALWAYS_SOFTWARE;
+    hardware.XDG_CACHE_HOME = path.join(env.HOME, "graphics-cache");
+    const result = await run(launcher, [...options, path.join(bin, probe), "-B"],
+        {env: hardware, timeout: 3000}).catch(() => null);
+    const renderer = result && result.stdout.match(/OpenGL renderer string: (.+)/);
+    if (!renderer || /llvmpipe|softpipe|software|swrast/i.test(renderer[1])) return command;
+    delete env.LIBGL_ALWAYS_SOFTWARE;
+    env.XDG_CACHE_HOME = hardware.XDG_CACHE_HOME;
+    args.unshift(...options, command);
+    return launcher;
+}
+
 async function launchEmulator(spec) {
     const {metadata, system, args} = spec;
     const env = {...desktop.env};
@@ -135,18 +165,25 @@ async function launchEmulator(spec) {
     }
     if (system === "ngc" || system === "wii") {
         await prepareDolphin(spec, env);
+        // Openbox already mapped the renderer fullscreen. Dolphin's own
+        // fullscreen request would toggle it back to windowed mode.
+        const fullscreen = args.indexOf("Dolphin.Display.Fullscreen=True");
+        if (fullscreen !== -1) args[fullscreen] = "Dolphin.Display.Fullscreen=False";
         args.unshift("-b");
     }
     if (system === "nes" && path.basename(metadata.command) === "fceux") {
         env.LD_LIBRARY_PATH = path.resolve(__dirname, "../../node_modules/.guystation");
         env.LD_PRELOAD = "libguystation-fceux.so";
     }
+    const command = await graphicsCommand(system, metadata.command, args, env);
     if (closing) return;
-    emulator = spawn(metadata.command, args, {env, stdio: "ignore"});
+    emulator = spawn(command, args, {env, stdio: "ignore"});
 }
 
 async function waitForGame(spec) {
     const steam = spec.system === "steam";
+    const dolphin = spec.system === "ngc" || spec.system === "wii";
+    let repairAt, fullscreenSince;
     emulator.once("error", close);
     emulator.once("exit", (code, signal) => {
         if (closing) return;
@@ -160,6 +197,44 @@ async function waitForGame(spec) {
             (Number(fields[2]) === emulator.pid || (steam && fields[2] === "0" &&
                 /^(UNDERTALE|ScummVM\b)/i.test(fields.slice(9).join(" ")))) &&
             Number(fields[5]) > 100 && Number(fields[6]) > 80);
+        if (dolphin) {
+            // Dolphin maps a blank window before boot. The renderer title
+            // gains CPU and video details at core startup.
+            const renderer = windows.find(fields => fields.slice(9).includes("|"));
+            if (!renderer) {
+                fullscreenSince = null;
+                continue;
+            }
+            const id = renderer[0];
+            const state = await run("xprop", ["-id", id, "WM_WINDOW_ROLE", "_NET_WM_STATE"],
+                {env: desktop.env, timeout: 2000}).catch(() => null);
+            if (!state || !state.stdout.includes('"renderer"')) {
+                fullscreenSince = null;
+                continue;
+            }
+            const now = Date.now();
+            if (gameWindow !== id) {
+                // A remap can retire this window between wmctrl and xprop.
+                try { await wmctrl(["-ia", id]); } catch (_) { continue; }
+                gameWindow = id;
+                fullscreenSince = null;
+                repairAt = now + 750;
+            }
+            if (!state.stdout.includes("_NET_WM_STATE_FULLSCREEN") ||
+                Number(renderer[5]) !== 1280 || Number(renderer[6]) !== 720) {
+                fullscreenSince = null;
+                if (now >= repairAt) {
+                    await wmctrl(["-ir", id, "-b", "add,fullscreen"]).catch(() => {});
+                    repairAt = now + 750;
+                }
+                continue;
+            }
+            // Require consecutive observations of the final geometry. A
+            // deliberately dark intro must not hold up launch indefinitely.
+            if (!fullscreenSince) fullscreenSince = now;
+            else if (now - fullscreenSince >= 3500 || await desktop.hasGamePicture()) return;
+            continue;
+        }
         if (!windows.length) continue;
         gameWindow = windows[0][0];
         await wmctrl(["-ia", gameWindow]);
@@ -174,7 +249,8 @@ async function waitForGame(spec) {
         } else await wmctrl(["-ir", gameWindow, "-b", "add,fullscreen"]);
         return;
     }
-    if (!closing) throw new Error("The emulator did not open a game window.");
+    if (!closing) throw new Error(dolphin ? "Dolphin did not open a fullscreen game window." :
+        "The emulator did not open a game window.");
 }
 
 async function launchMedia(spec) {
@@ -193,7 +269,18 @@ async function launchMedia(spec) {
 }
 
 async function launch(spec) {
-    desktop = await createShadowDesktop({onSignal: data => send("signal", data), onExit: close});
+    if (spec.system === "ngc" || spec.system === "wii") {
+        // VirtualGL sizes its backing surface when Dolphin creates its EGL
+        // window. Resizing later can leave the picture clipped to 640x480.
+        await fs.outputFile(path.join(process.env.XDG_CONFIG_HOME, "openbox/rc.xml"),
+            '<openbox_config xmlns="http://openbox.org/3.4/rc"><applications>' +
+            '<application role="renderer" class="dolphin-emu"><fullscreen>yes</fullscreen></application>' +
+            '</applications></openbox_config>');
+    }
+    // Only Media plays inside Chrome. Its fullscreen hint otherwise floats
+    // over the emulator during the first few seconds of the stream.
+    desktop = await createShadowDesktop({onSignal: data => send("signal", data), onExit: close,
+        fullscreenBrowser: spec.system === "media"});
     if (closing) return;
     controls = createShadowControls({
         system: spec.engine || spec.system, metadata: spec.metadata, keyboardProfile: spec.keyboardProfile,

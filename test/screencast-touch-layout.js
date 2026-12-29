@@ -8,18 +8,18 @@ const video = ".black-background video";
 const haptics = "#screencast-haptics-checkbox";
 const fullscreen = 'button[aria-label="Fullscreen"]';
 
-async function loadViewer(page, supportsHaptics = true) {
+async function loadViewer(page, supportsHaptics = true, preferred = false) {
     await page.goto("http://guystation.invalid/");
     await page.addStyleTag({path: require.resolve("../assets/index.css")});
     await page.addScriptTag({path: require.resolve("../assets/index.js")});
-    await page.evaluate(supported => {
+    await page.evaluate(({supported, preferred}) => {
         window.pulses = [];
         window.sent = [];
         Object.defineProperty(navigator, "vibrate", {
             value: supported ? duration => { pulses.push(duration); return true; } : undefined
         });
         // Exercise the real screencast form, controls and pointer path with a local video.
-        socket = {id: "mobile", connected: true, emit: (path, data) => sent.push({path, data})};
+        socket = {id: "viewer", connected: true, once() {}, off() {}, emit: (path, data) => sent.push({path, data})};
         sendRTCMessage = message => sent.push({path: message.path, data: message.body});
         makeRequest = (method, path, body, done) => { if (done) done("{}"); };
         autoloadEzProfiles = done => done();
@@ -34,13 +34,62 @@ async function loadViewer(page, supportsHaptics = true) {
             player.muted = true;
             player.srcObject = canvas.captureStream(10);
         };
-        displayScreencast(false, false);
-    }, supportsHaptics);
+        if (preferred) displayPreferredScreencast();
+        else displayScreencast();
+    }, {supported: supportsHaptics, preferred});
     await page.waitForFunction(() => document.querySelector("#remote-screencast-form video").videoWidth === 640);
 }
 
 async function openOptions(page) {
     await page.evaluate(() => Array.from(document.querySelectorAll("button")).find(b => b.textContent === "Toggle Options").click());
+}
+
+async function checkDesktopViews(page) {
+    const stretch = "#screencast-stretch";
+    const size = "#screencast-size-change";
+    const settings = () => page.evaluate(() => [localStorage.guystationScreencastView, localStorage.guystationShadowView]);
+    // Migrate a previous Shadow preference when changing the regular view first.
+    await page.evaluate(() => {
+        localStorage.guystationScreencastView = "fit";
+        localStorage.guystationShadowStretch = "true";
+        document.querySelector("#screencast-mute-checkbox").click();
+        document.querySelector("#remote-mode-checkbox").click();
+        document.querySelector("#shadow-mode").click();
+    });
+    await page.select("#screencast-scale-select", "2");
+    await page.click(stretch);
+    assert(await page.$(".modal.fit-screen.dim-menu.screencast-stretched"));
+    assert.deepStrictEqual(await settings(), ["stretch", "stretch"]);
+    assert(await page.evaluate(() => !document.activeElement.matches("button")));
+    await loadViewer(page, true, true);
+    for (const viewport of [{width: 1024, height: 768}, {width: 1400, height: 600}]) {
+        await page.setViewport(viewport);
+        assert.deepStrictEqual(await page.$eval(".modal.fit-screen video", el => {
+            const {width, height} = el.getBoundingClientRect();
+            return [width, height, getComputedStyle(el).objectFit];
+        }), [viewport.width, viewport.height, "fill"]);
+        // In either viewport this corner would be outside the picture in Fit.
+        await page.mouse.click(10, 10);
+        const down = await page.evaluate(() => sent.filter(e => e.path === "/screencast/pointer" && e.data.down).pop().data);
+        assert(Math.abs(down.xPercent * viewport.width - 10) < 1);
+        assert(Math.abs(down.yPercent * viewport.height - 10) < 1);
+    }
+    await page.click(stretch);
+    assert.deepStrictEqual(await settings(), ["fit", "stretch"]);
+    await loadViewer(page, true, true);
+    assert.strictEqual(await page.$eval(".modal.fit-screen video", el => getComputedStyle(el).objectFit), "contain");
+    await page.mouse.click(10, 10);
+    assert(await page.evaluate(() => !sent.some(e => e.path === "/screencast/pointer" && e.data.down)));
+    await page.click(size);
+    assert.deepStrictEqual(await settings(), ["fit", "stretch"]);
+    assert.strictEqual(await page.evaluate(() => localStorage.guystationShadowMute), "false");
+    assert(await page.evaluate(() => ["screencast-mute-checkbox", "remote-mode-checkbox", "shadow-mode"]
+        .every(id => document.getElementById(id).checked) && document.getElementById("screencast-scale-select").value === "2"));
+    await page.click(fullscreen);
+    await page.waitForFunction(() => document.fullscreenElement && localStorage.guystationScreencastView === "fullscreen",
+        {timeout: 3000});
+    await page.evaluate(() => document.exitFullscreen());
+    assert.deepStrictEqual(await settings(), ["fullscreen", "stretch"]);
 }
 
 async function rect(page) {
@@ -200,6 +249,7 @@ async function run() {
         await loadViewer(page);
         await openOptions(page);
         assert.strictEqual(await page.$(haptics), null);
+        await checkDesktopViews(page);
         assert.deepStrictEqual(errors, []);
     } finally {
         await browser.close();

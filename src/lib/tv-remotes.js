@@ -13,10 +13,18 @@ const {webosCommand} = require("./webos-remote");
 const {findVideo} = require("./pip-video");
 
 const commands = new Map([["roku", rokuCommand], ["webos", webosCommand], ["bravia", braviaCommand]]);
-const browserKeys = new Map([["up", "ArrowUp"], ["left", "ArrowLeft"], ["select", "Enter"],
-    ["right", "ArrowRight"], ["down", "ArrowDown"], ["playPause", "Space"]]);
-const mediaCommands = new Set([...browserKeys.keys(), "status", "previous", "next", "rewind", "forward", "volumeDown", "mute", "volumeUp"]);
-const remoteKeys = new Set([...browserKeys.values(), "Tab", "Backspace", "Delete", "Home", "End", "PageUp", "PageDown"]);
+const navigationKeys = new Map([["up", "ArrowUp"], ["left", "ArrowLeft"], ["select", "Enter"],
+    ["right", "ArrowRight"], ["down", "ArrowDown"]]);
+const mediaCommands = new Set([...navigationKeys.keys(), "playPause", "status", "previous", "next", "rewind", "forward", "volumeDown", "mute", "volumeUp"]);
+// Only these named keys and individual printable characters are accepted from the remote.
+const remoteKeys = new Map([["ArrowUp", "Up"], ["ArrowLeft", "Left"], ["ArrowRight", "Right"], ["ArrowDown", "Down"],
+    ["Enter", "Return"], ["Space", "space"], ["Tab", "Tab"], ["Backspace", "BackSpace"], ["Delete", "Delete"],
+    ["Home", "Home"], ["End", "End"], ["PageUp", "Page_Up"], ["PageDown", "Page_Down"]]);
+
+function remoteGameKeyArgs(window, key) {
+    // xdotool key parses '+' as a chord separator. Type punctuation and letters literally.
+    return [remoteKeys.has(key) ? "key" : "type", "--window", window, "--delay", "80", "--", remoteKeys.get(key) || key];
+}
 
 // A streaming site can use keyboard navigation even before it creates a video.
 // Keep keys scoped to the active tab. Never use system-wide media key events.
@@ -25,7 +33,7 @@ async function controlBrowserMedia(page, title, action, stillActive, remoteKey) 
     const player = await findVideo(page, Date.now() + 300);
     try {
         if( !await stillActive() ) return {active: false};
-        const key = action === "key" ? remoteKey : browserKeys.get(action);
+        const key = action === "key" ? remoteKey : action === "playPause" ? "Space" : navigationKeys.get(action);
         if( key ) {
             // Native controls need focus. Leave a site's own focused controls
             // alone so Enter and the arrows can navigate its menus.
@@ -312,4 +320,4 @@ function createTvRemoteRouter(file, onChange = () => {}, send = sendCommand, sen
     return router;
 }
 
-module.exports = {createTvRemoteRouter, controlBrowserMedia};
+module.exports = {createTvRemoteRouter, controlBrowserMedia, navigationKeys, remoteGameKeyArgs};

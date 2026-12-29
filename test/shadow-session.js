@@ -468,6 +468,91 @@ async function switchGames() {
     }
 }
 
+async function shadowGraphics() {
+    const session = await fs.readFile(require.resolve("../src/lib/shadow-session"), "utf8");
+    const worker = await fs.readFile(require.resolve("../src/lib/shadow-worker"), "utf8");
+    const devices = new Set();
+    const context = vm.createContext({__dirname, path, fs: {
+        existsSync: () => true, mkdirSync() {},
+        lstatSync: name => ({isCharacterDevice: () => devices.has(name)})
+    }});
+    vm.runInContext(session.match(/^const accelerated = .*$/m)[0] + "\n" +
+        session.match(/^function shadowGraphics\([^]*?^\}/m)[0], context);
+    const options = system => {
+        const env = {HOME: "/private", LIBGL_ALWAYS_SOFTWARE: "1"}, args = [];
+        context.shadowGraphics(system, env, args);
+        return {env, args};
+    };
+    assert.deepStrictEqual(options("ngc").args, []);
+    devices.add("/dev/dri/renderD128");
+    assert.strictEqual(options("wii").args[1], "/dev/dri/renderD128");
+    devices.add("/dev/nvidiactl");
+    devices.add("/dev/nvidia0");
+    assert.deepStrictEqual(options("steam").args, []);
+    assert.deepStrictEqual(options("media").args, []);
+    const {env, args} = options("ngc");
+    assert.deepStrictEqual(args.slice(0, 6), ["--dev-bind", "/dev/nvidiactl", "/dev/nvidiactl",
+        "--dev-bind", "/dev/nvidia0", "/dev/nvidia0"]);
+    assert(!args.includes("/dev/dri/card0") && !args.includes("/dev/nvidia-modeset"));
+    const command = vm.runInContext("(" + worker.match(/^async function graphicsCommand\([^]*?^\}/m)[0] + ")", context);
+    const flags = ["-b", "game.iso"];
+    for (const output of [null, "llvmpipe (LLVM)", "hardware"]) {
+        context.run = async (file, probe, options) => {
+            assert.strictEqual(options.env.LIBGL_ALWAYS_SOFTWARE, undefined);
+            assert(probe.includes("egl0") && !probe.includes(":0"));
+            if (!output) throw new Error("Driver unavailable");
+            return {stdout: "OpenGL renderer string: " + output};
+        };
+        const executable = await command("ngc", "dolphin-emu", flags, env);
+        if (output === "hardware") {
+            assert.strictEqual(path.basename(executable), "vglrun");
+            assert.strictEqual(env.LIBGL_ALWAYS_SOFTWARE, undefined);
+            assert.deepStrictEqual(flags.slice(-3), ["dolphin-emu", "-b", "game.iso"]);
+        } else {
+            assert.strictEqual(executable, "dolphin-emu");
+            assert.strictEqual(env.LIBGL_ALWAYS_SOFTWARE, "1");
+            assert.deepStrictEqual(flags, ["-b", "game.iso"]);
+        }
+    }
+}
+
+async function dolphinStartup() {
+    const worker = await fs.readFile(require.resolve("../src/lib/shadow-worker"), "utf8");
+    const source = worker.slice(worker.indexOf("async function waitForGame("), worker.indexOf("async function launchMedia("));
+    for (const scenario of ["native", "repair", "dark"]) {
+        let now = 0, repaired = 0, samples = 0;
+        const fullscreen = () => scenario === "repair" ? !!repaired : now >= 750;
+        const state = {
+            emulator: Object.assign(new EventEmitter(), {pid: 42}), closing: false, close() {}, gameWindow: null,
+            Date: {now: () => now}, wait: async ms => { now += ms; },
+            desktop: {env: {}, hasGamePicture: async () => ++samples >= 2 && scenario !== "dark"},
+            wmctrl: async args => {
+                if (args[0] === "-lpGx") {
+                    const title = now < 600 ? "Dolphin" : "Dolphin | JIT64 | OpenGL";
+                    const size = fullscreen() ? "1280 720" : "640 480";
+                    return {stdout: "0x1 0 42 0 0 640 480 dolphin host Dialog\n" +
+                        `0x2 0 42 0 0 ${size} dolphin host ${title}`};
+                }
+                assert.strictEqual(args[1], "0x2");
+                assert(now >= 600, "Do not touch the initial blank renderer");
+                if (args[0] === "-ir") {
+                    assert.strictEqual(args[3], "add,fullscreen");
+                    assert(now >= 1350 && !repaired, "Give Dolphin time to fullscreen itself");
+                    repaired = now;
+                }
+                return {};
+            },
+            run: async () => ({stdout: 'WM_WINDOW_ROLE(STRING) = "renderer"\n' +
+                (fullscreen() ? "_NET_WM_STATE(ATOM) = _NET_WM_STATE_FULLSCREEN" : "")})
+        };
+        await vm.runInNewContext("(" + source + ")", state)({system: scenario === "repair" ? "wii" : "ngc"});
+        assert.strictEqual(!!repaired, scenario === "repair");
+        assert(samples >= 2, "Do not pause on a stale frame");
+        if (scenario === "dark") assert(now >= 4250 && now < 5000, "Bound the wait for a dark intro");
+        else assert(now < 2500, "Reveal the picture promptly");
+    }
+}
+
 async function resolveCatalog() {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "shadow-catalog-"));
     const source = await fs.readFile(path.join(__dirname, "../src/index.js"), "utf8");
@@ -518,7 +603,8 @@ async function resolveCatalog() {
     }
 }
 
-sessions().then(multiplayer).then(switchGames).then(resolveCatalog).then(() => console.log("Shadow session checks passed")).catch(error => {
+sessions().then(multiplayer).then(switchGames).then(shadowGraphics).then(dolphinStartup).then(resolveCatalog)
+    .then(() => console.log("Shadow session checks passed")).catch(error => {
     console.error(error);
     process.exitCode = 1;
 });

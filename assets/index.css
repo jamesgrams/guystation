@@ -1078,12 +1078,16 @@ body {
     object-fit: contain;
 }
 
-.modal.fit-screen #remote-screencast-form > :not(#screencast-size-change):not(.screencast-wrapper):not(#shadow-tools),
-.modal.fit-screen #shadow-tools > :not(#screencast-size-change) {
+.modal.fit-screen.screencast-stretched #remote-screencast-form video {
+    object-fit: fill;
+}
+
+.modal.fit-screen #remote-screencast-form > :not(.screencast-wrapper):not(.screencast-tools),
+.modal.fit-screen .screencast-tools > :not(#screencast-size-change):not(#screencast-stretch) {
     display: none;
 }
 
-.modal.fit-screen #screencast-size-change {
+.modal.fit-screen #screencast-size-change, .modal.fit-screen #screencast-stretch {
     position: absolute;
     top: 5px;
     right: 5px;
@@ -1093,9 +1097,11 @@ body {
     margin-top: 0;
 }
 
-#remote-screencast-form video, #remote-screencast-form {
-    width: 550px;
-}
+.modal.fit-screen #screencast-stretch { right: 64px; }
+.modal.fit-screen .screencast-tools button:is(:hover, :focus-visible) { opacity: 1; }
+
+#remote-screencast-form { width: min(550px, 100vw - 40px); }
+#remote-screencast-form video { width: 100%; }
 
 .screencast-wrapper {
     text-align: center;
@@ -1133,17 +1139,14 @@ body {
     margin-top: 20px;
 }
 
-#remote-screencast-form[data-shadow] { width: min(550px, 100vw - 40px); }
-#remote-screencast-form[data-shadow] video { width: 100%; }
 #shadow-status, .shadow-notice { text-align: center; overflow-wrap: anywhere; }
 #shadow-controls { clear: both; display: flex; justify-content: flex-end; gap: 10px; }
 #shadow-controls button { margin-left: 0; }
-/* Match Screencast's right-floated view buttons, including Fullscreen at the far right. */
-#shadow-tools { display: flex; flex-flow: row-reverse wrap; align-items: center; gap: 10px; }
-.modal:not(.fit-screen) #shadow-tools { margin-top: 20px; }
-.modal:not(.fit-screen) #remote-screencast-form #shadow-tools .screen-button {
+.screencast-tools { display: flex; flex-flow: row-reverse wrap; align-items: center; gap: 10px; }
+.modal:not(.fit-screen) .screencast-tools { margin-top: 20px; }
+.modal:not(.fit-screen) #remote-screencast-form .screencast-tools .screen-button {
     margin: 0;
-    max-width: calc((100% - 30px) / 4);
+    max-width: calc((100% - 40px) / 5);
 }
 #shadow-tools label[for="shadow-mute"] {
     display: inline-flex;
@@ -2297,6 +2300,25 @@ body {
         --wiggle-angle: 0.65deg;
         animation: wiggle 1.25s ease-in-out infinite;
     }
+    /* Keep scrolling on slow clients, but avoid animating the size and text
+       of every cover. Give selection feedback once browsing has settled. */
+    #systems.bookshelf-light { --shelf-focus-duration: 0ms; }
+    .bookshelf-light .bookshelf-heading,
+    .bookshelf-light .bookshelf-game,
+    .bookshelf-light .bookshelf-folder-label,
+    .bookshelf-light .bookshelf-fallback,
+    .bookshelf-light .bookshelf-title { transition: none; }
+    .bookshelf-light .bookshelf-shelf.selected .bookshelf-game.selected,
+    .bookshelf-light .bookshelf-shelf.selected .bookshelf-heading img {
+        animation-delay: 500ms;
+        animation-iteration-count: 1;
+    }
+}
+
+/* The light view has fixed tile sizes between selections and no resize
+   transitions for the browser to pause when it skips offscreen artwork. */
+.bookshelf-light .bookshelf-game:not(.playing):not(.shadow-playing) {
+    content-visibility: auto;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -15,17 +15,23 @@ async function dolphinProfiles(root) {
     const worker = await fs.readFile(require.resolve("../src/lib/shadow-worker"), "utf8");
     const prepare = vm.runInNewContext("(" + worker.slice(worker.indexOf("async function prepareDolphin("),
         worker.indexOf("async function launchSteam(")) + ")", {
-        fs, path, shadowPadKeys, translateEzKey, run: async () => ({stdout: "/title/00010000/01234567/data"})
+        fs, path, shadowPadKeys, translateEzKey, readEzNativeIni, run: async () => ({stdout: "/title/00010000/01234567/data"})
     });
     for (const extension of [undefined, "Classic", "Nunchuk", "None"]) {
         const system = extension ? "wii" : "ngc";
         const home = path.join(root, extension || "gc");
         const metadata = require("../systems/" + system + "/metadata.json");
-        await prepare({system, metadata, extension, rom: "/test/game"},
+        const sourceHome = path.join(home, "original");
+        const preference = extension === "Classic" ? "False" : "True";
+        if (extension !== "None") await fs.outputFile(path.join(sourceHome, ".config/dolphin-emu/Dolphin.ini"),
+            "[Core]\nCPUThread = " + preference + "\nGCIFolderAPathOverride = /tv/save\n");
+        await prepare({system, metadata, extension, sourceHome, rom: "/test/game"},
             {HOME: home, XDG_CONFIG_HOME: path.join(home, "config"), XDG_DATA_HOME: path.join(home, "data")});
         const read = file => readEzNativeIni(fs.readFileSync(path.join(home, "config/dolphin-emu", file + ".ini"), "utf8"),
             false, " = ").values;
         const pads = read(extension ? "WiimoteNew" : "GCPadNew");
+        assert.strictEqual(read("Dolphin").Core.CPUThread, extension === "None" ? undefined : preference);
+        assert.strictEqual(read("Dolphin").Core.GCIFolderAPathOverride, undefined);
         assert.strictEqual(read("Hotkeys").Hotkeys["General/Take Screenshot"], "equal");
         const used = new Set();
         for (let i = 0; i < 4; i++) {

@@ -336,11 +336,11 @@ window.tvRemotes = (() => {
                     keyboardOpen = padKeyboard.open(draft, () => { keyboardOpen = false; }, {
                         title: "Keyboard", done: "Send",
                         onKey: key => press("key", {key, target: destination}),
-                        apply: destination === "media" ? null : text => {
+                        apply: destination === "menu" || destination.startsWith("browser:") ? text => {
                             if( !text ) return;
                             draft.value = text;
                             press("text", {text, target: destination});
-                        }
+                        } : null
                     });
                 });
                 toolbar.appendChild(keyboard);
@@ -372,14 +372,15 @@ window.tvRemotes = (() => {
                         draft.value = "";
                         target = state.target;
                     }
-                    keyboard.disabled = !state.active || !target;
-                    name.textContent = state.active ? state.title : "No Media Playing";
+                    keyboard.disabled = !target;
+                    name.textContent = target === "menu" ? "GuyStation Menu" : state.title || "Connecting…";
                     const canSeek = state.active && Number.isFinite(state.duration) && state.duration > 0;
                     const canAdjust = state.active && Number.isFinite(state.volume);
                     const muted = state.muted || state.volume === 0;
                     const time = canSeek ? formatMediaTime(state.currentTime) + " / " + formatMediaTime(state.duration) + " · " : "";
-                    details.textContent = canAdjust ? time + (muted ? "Muted" : "Volume " + Math.round(state.volume * 100) + "%") : "";
-                    for( const button of pad.children ) button.disabled = !state.active;
+                    const track = target === "menu" && state.title ? state.title + " · " : "";
+                    details.textContent = canAdjust ? track + time + (muted ? "Muted" : "Volume " + Math.round(state.volume * 100) + "%") : "";
+                    for( const button of pad.children ) button.disabled = !target;
                     previous.disabled = next.disabled = !state.canSkip;
                     rewind.disabled = forward.disabled = !canSeek;
                     play.disabled = !state.active;

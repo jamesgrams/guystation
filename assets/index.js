@@ -59,6 +59,7 @@ var WATCH_TIME_INTERVAL = 10000;
 var MIN_VIDEO_DURATION_FOR_TIMESTAMP = 480;
 var SECONDS_ENDED = 300;
 var STOPWORDS = ["i", "me", "my", "myself", "we", "our", "ours", "ourselves", "you", "your", "yours", "yourself", "yourselves", "he", "him", "his", "himself", "she", "her", "hers", "herself", "it", "its", "itself", "they", "them", "their", "theirs", "themselves", "what", "which", "who", "whom", "this", "that", "these", "those", "am", "is", "are", "was", "were", "be", "been", "being", "have", "has", "had", "having", "do", "does", "did", "doing", "a", "an", "the", "and", "but", "if", "or", "because", "as", "until", "while", "of", "at", "by", "for", "with", "about", "against", "between", "into", "through", "during", "before", "after", "above", "below", "to", "from", "in", "out", "over", "under", "again", "further", "then", "once", "here", "there", "when", "where", "why", "how", "all", "any", "both", "each", "few", "more", "most", "other", "some", "such", "no", "nor", "not", "only", "own", "same", "so", "than", "too", "very", "s", "t", "can", "will", "just", "don", "should", "now", "on", "off", "up", "down"];
+var searchStopWords = new RegExp('\\b(' + STOPWORDS.join('|') + ')\\b', 'g');
 var KEYCODES = {
     '0': 48,
     '1': 49,
@@ -514,9 +515,10 @@ var screencastControllerMaps = {}; // allow the user to map button inputs on the
 var sambaUrl;
 var serverIsSamba = false;
 
-// Hold escape for 5 seconds to quit
-// Note this variable contains a function interval, not a boolean value
-var escapeDown = null; 
+// Home shortcuts on the menu. A mapped Escape and a physical Home press
+// can come from the same controller, so track their taps independently.
+var escapeDown = null;
+var padHomeTimers = new Map();
 var slDown = null;
 // Hold enter for 5 seconds to start streaming in fullscreen
 var enterDown = null;
@@ -679,6 +681,24 @@ function displayGamePreview() {
     }
 }
 
+// The menu only needs to know if a screenshot exists. Avoid building every
+// URL and reading rendered save labels while scrolling through a folder.
+function hasMenuScreenshots(system, row) {
+    function hasScreenshots(entry) {
+        if( !entry || entry.isPlaylist ) return false;
+        if( entry.isFolder ) {
+            for( var name of Object.keys(entry.games) ) {
+                if( hasScreenshots(entry.games[name]) ) return true;
+            }
+            return false;
+        }
+        var save = entry.currentSave && entry.saves && entry.saves[entry.currentSave];
+        return !!(save && save.screenshots && save.screenshots.length);
+    }
+    var games = getGamesInFolder(parentsStringToArray(row.getAttribute("data-parents")), system);
+    return hasScreenshots(games && games[decodeURIComponent(row.getAttribute("data-game"))]);
+}
+
 /**
  * Get all screenshots
  * @param {string} currentSystem - the system the game is on
@@ -748,7 +768,9 @@ function getAllScreenshots(system, game, parents) {
 function resetBubbleScreenshots() {
     if( bubbleScreenshotsSet ) {
         clearInterval( bubbleScreenshotsSet );
+        bubbleScreenshotsSet = null;
     }
+    if( isBookshelfView() ) return;
     bubbleScreenshotsSet = setInterval( bubbleScreenshots, BUBBLE_SCREENSHOTS_INTERVAL );
 }
 
@@ -853,8 +875,8 @@ function startTime() {
     var month = today.getMonth() + 1;
     var year = today.getFullYear();
     var date = hours + ":" + minutes + " " + meridian + " - " + month + "/" + date + "/" + year;
-    document.getElementById("time").innerHTML = date;
-    setTimeout(startTime, 500);
+    document.getElementById("time").textContent = date;
+    setTimeout(startTime, 60000 - today.getSeconds() * 1000 - today.getMilliseconds());
 }
 
 window.addEventListener('load', load );
@@ -870,6 +892,7 @@ window.addEventListener("gamepadconnected", function(event) {
     manageGamepadInput();
 });
 window.addEventListener("gamepaddisconnected", function(event) {
+    clearPadHome(event.gamepad.index);
     delete tvWake.buttons[event.gamepad.index];
     // A replacement can reuse this browser index before the next poll. Release
     // with the departing pad's layout, including any axes the new pad lacks.
@@ -885,6 +908,13 @@ window.addEventListener("gamepaddisconnected", function(event) {
 document.addEventListener("visibilitychange", suspendTvDisconnectPolling);
 window.addEventListener("blur", function() {
     suspendTvDisconnectPolling();
+    if( escapeDown !== null ) {
+        clearTimeout(escapeDown);
+        escapeDown = null;
+        buttonsUp.keyboard["27"] = true;
+    }
+    keysTime = {};
+    padHomeTimers.forEach((timer, index) => clearPadHome(index));
     if( shadowViewer ) screencastPadSlots.forEach((index, slot) => releaseScreencastPad(slot, index));
     pendingDpadAxis = null;
     keyboardMenuRepeat = {};
@@ -997,7 +1027,6 @@ function load() {
                 if( !motionSettingApplied ) setMenuMotionDetectGame(selection);
             }).catch(err => console.error("Could not restore motion detection", err));
         }
-        resetBubbleScreenshots();
         startTime();
         gamepadPollTimeout = setTimeout(manageGamepadInput, GAMEPAD_INTERVAL);
         addDog();
@@ -1304,15 +1333,6 @@ function enableControls() {
                 }
                 return;
             }
-            var doubleTap = false;
-            if( event.keyCode === 27 && buttonsUp.keyboard[event.keyCode] ) {
-                var nowDate = Date.now();
-                if( keysTime[event.keyCode] && (nowDate - keysTime[event.keyCode] <= DOUBLE_TAP_TIME) ) {
-                    doubleTap = true;
-                }
-                if( !doubleTap ) keysTime[event.keyCode] = nowDate;
-                else delete keysTime[event.keyCode];
-            }
             switch (event.keyCode) {
                 // Enter
                 case 13:
@@ -1328,16 +1348,9 @@ function enableControls() {
                     break;
                 // Escape
                 case 27:
-                    buttonsUp.keyboard["27"] = false;
-                    // Go to the currently playing game if there is one
-                    goToPlayingGame();
-                    if( !escapeDown ) {
-                        escapeDown = setTimeout(function() {
-                            document.querySelector("#quit-game").click();
-                        }, QUIT_TIME);
-                    }
-                    if( doubleTap ) {
-                        document.querySelector("#quit-game").click();
+                    if( buttonsUp.keyboard["27"] ) {
+                        escapeDown = startMenuHome("Escape");
+                        buttonsUp.keyboard["27"] = escapeDown === null;
                     }
                     break;
                 // Spacebar
@@ -1410,9 +1423,7 @@ function enableControls() {
                     toggleAutoloadProfile();
                 }
                 if( !slDown ) {
-                    slDown = setTimeout(function() {
-                        document.querySelector("#quit-game").click();
-                    }, QUIT_TIME);
+                    slDown = setTimeout(quitMenuShortcut, QUIT_TIME, shadowModeEnabled(), shadowSession);
                 }
             }
         }
@@ -1485,10 +1496,51 @@ function enableControls() {
     }
 }
 
-/**
- * Go to the game currently being played.
- */
-function goToPlayingGame() {
+function quitMenuShortcut(shadow, session) {
+    // Never redirect a delayed hold to the TV or a replacement Shadow game.
+    if( disableMenuControls || shadow !== shadowModeEnabled() ) return;
+    if( !shadow ) document.querySelector("#quit-game").click();
+    else if( session && session === shadowSession ) openShadowLaunch(null, false, true);
+}
+
+function startMenuHome(source) {
+    var shadow = shadowModeEnabled();
+    var session = shadow ? shadowSession : null;
+    var last = keysTime[source];
+    var now = performance.now();
+    goToPlayingGame(shadow);
+    if( last && last.shadow === shadow && last.session === session && now - last.time <= DOUBLE_TAP_TIME ) {
+        delete keysTime[source];
+        quitMenuShortcut(shadow, session);
+        return null;
+    }
+    keysTime[source] = {time: now, shadow: shadow, session: session};
+    return setTimeout(function() {
+        delete keysTime[source];
+        quitMenuShortcut(shadow, session);
+    }, QUIT_TIME);
+}
+
+function clearPadHome(index) {
+    var timer = padHomeTimers.get(index);
+    if( timer != null ) clearTimeout(timer);
+    padHomeTimers.delete(index);
+    delete keysTime[index];
+}
+
+// Home selects the running game in the catalog. Explicit TV controls always use .playing.
+function goToPlayingGame(shadow) {
+    if( shadow ) {
+        var target = shadowSession || shadowGame;
+        if( !target || !systemsDict || !systemsDict[target.system] ||
+            document.querySelector(".system.selected .game.selected.shadow-playing") ) return;
+        var start = generateStartSystem();
+        if( currentSearch && !document.querySelector(".game.shadow-playing:not(.hidden)") ) clearSearch();
+        start.system = target.system;
+        start.games[target.system] = {game: target.game, parents: parentsArrayToString(target.parents)};
+        draw(start);
+        return;
+    }
     if( document.querySelector(".system.selected .game.selected.playing[data-source-system]") ) return;
     var currentPlayingGameElement = document.querySelector(".system .game.playing:not([data-source-system])");
     if( currentPlayingGameElement ) {
@@ -1740,21 +1792,19 @@ function addBookshelfFolder(row, folder, system, folders) {
     label.textContent = folder.game;
     row.appendChild(stack);
     row.appendChild(label);
-    row.setAttribute("aria-expanded", row.classList.contains("children-showing"));
 }
 
 function addBookshelfCover(row, entry, system, folders) {
-    var fallback = document.createElement("span");
-    fallback.className = "bookshelf-fallback";
-    var name = menuGameTitle(entry);
-    var label = document.createElement("span");
-    label.textContent = name;
-    fallback.appendChild(label);
-    row.appendChild(fallback);
     function showPlaceholder() {
-        fallback.hidden = false;
+        var fallback = document.createElement("span");
+        fallback.className = "bookshelf-fallback";
+        var name = menuGameTitle(entry);
+        var label = document.createElement("span");
+        label.textContent = name;
+        fallback.appendChild(label);
         if( name.length > 16 ) fallback.classList.add(name.length > 34 ? "long-title" : "medium-title");
         addBookshelfPlaceholder(fallback, system, folders, entry);
+        row.appendChild(fallback);
     }
     if( entry.favicon || !entry.cover || !entry.cover.url ) return showPlaceholder();
     var image = document.createElement("img");
@@ -1762,16 +1812,32 @@ function addBookshelfCover(row, entry, system, folders) {
     image.alt = "";
     image.loading = "lazy";
     image.decoding = "async";
-    if( entry.cover.width > 0 && entry.cover.height > 0 ) row.style.setProperty("--cover-ratio", entry.cover.width / entry.cover.height);
-    fallback.hidden = true;
     image.onerror = function() {
         row.style.removeProperty("--cover-ratio");
         if( row.folderBackground ) row.folderBackground.style.removeProperty("--cover-ratio");
         image.remove();
         showPlaceholder();
     };
-    row.insertBefore(image, fallback);
+    row.appendChild(image);
     image.src = entry.cover.url;
+}
+
+function addBookshelfArtwork(row) {
+    var entry = row.pendingArtwork;
+    if( !entry ) return;
+    delete row.pendingArtwork;
+    var system = gameSourceSystem(row);
+    var folders = parentsStringToArray(row.dataset.parents);
+    if( entry.isFolder ) addBookshelfFolder(row, entry, system, folders);
+    else addBookshelfCover(row, entry, system, folders);
+}
+
+function loadShelfArtwork(shelf) {
+    if( shelf.artworkLoaded ) return;
+    shelf.artworkLoaded = true;
+    var observer = shelf.parentElement.artworkObserver;
+    if( observer ) observer.unobserve(shelf);
+    for( var row of shelf.querySelectorAll(".bookshelf-game:not(.hidden)") ) addBookshelfArtwork(row);
 }
 
 function updateBookshelfCoverLayout(track) {
@@ -1823,8 +1889,12 @@ function prepareBookshelf(shelf, track, system, title) {
         var context = (shortcutSystem ? [shelfNames[shortcutSystem] || shortcutSystem] : []).concat(folders).join(" › ");
         row.setAttribute("aria-label", (entry.isFolder ? "Folder, " : "") + name + (context ? ", " + context : "") +
             (entry.playing ? ", Now playing" : ""));
-        if( entry.isFolder ) addBookshelfFolder(row, entry, shortcutSystem || system, folders);
-        else addBookshelfCover(row, entry, shortcutSystem || system, folders);
+        // Reserve the final width before loading art so saved scroll positions are stable.
+        row.pendingArtwork = entry;
+        if( entry.isFolder ) row.setAttribute("aria-expanded", row.classList.contains("children-showing"));
+        else if( !entry.favicon && entry.cover && entry.cover.url && entry.cover.width > 0 && entry.cover.height > 0 ) {
+            row.style.setProperty("--cover-ratio", entry.cover.width / entry.cover.height);
+        }
         if( folders.length && !currentSearch && !shortcutSystem ) {
             var background = document.createElement("span");
             background.className = "bookshelf-folder-background";
@@ -1898,6 +1968,8 @@ function scrollBookshelf(element, axis, item, options) {
         return bookshelfScrollTarget(element, axis, item, start, centerCover);
     }
     var target = destination();
+    // A move within a settled row usually needs no vertical scrolling at all.
+    if( options.stable && Math.abs(target - start) < 1 ) return;
     if( !smooth || anchor ) {
         element[axis] = target;
         if( anchor ) anchor.left = element[axis];
@@ -1905,6 +1977,7 @@ function scrollBookshelf(element, axis, item, options) {
     }
     var started;
     var resizeDuration = parseFloat(getComputedStyle(element).getPropertyValue("--shelf-focus-duration")) || 0;
+    if( !resizeDuration && (anchor || Math.abs(target - start) < 1) ) return;
     var duration = Math.max(resizeDuration, Math.min(320, 160 + Math.abs(target - start) * 0.08));
     var motion = element.shelfScroll = {item: item, centerCover: centerCover, anchor: anchor};
     var steadyFrames = 0;
@@ -1916,7 +1989,7 @@ function scrollBookshelf(element, axis, item, options) {
         if( started === undefined ) started = now;
         // The previous shelf is shrinking while this shelf and its selected cover grow.
         var previousTarget = target;
-        target = destination();
+        if( resizeDuration || element.folderTransition ) target = destination();
         var t = Math.min(1, Math.max(0, (now - started) / duration));
         element[axis] = anchor ? target : target + (start - target) * Math.pow(1 - t, 3);
         if( anchor ) anchor.left = element[axis];
@@ -1931,7 +2004,7 @@ function scrollBookshelf(element, axis, item, options) {
 function revealBookshelfSelection(shelf, card, scroll) {
     if( scroll.centerShelf ) {
         shelf.parentElement.followSelection = true;
-        scrollBookshelf(shelf.parentElement, "scrollTop", shelf, {smooth: scroll.smooth});
+        scrollBookshelf(shelf.parentElement, "scrollTop", shelf, {smooth: scroll.smooth, stable: scroll.stable});
     }
     if( card ) scrollBookshelf(card.parentElement, "scrollLeft", card, scroll);
 }
@@ -2030,11 +2103,13 @@ function alignBookshelfAnchor(anchor, smooth) {
 }
 
 function selectBookshelfItem(shelf, card, focus, scroll) {
+    loadShelfArtwork(shelf);
     shelf.parentElement.pannedTrack = null;
     var previous = document.querySelector(".bookshelf-shelf.selected");
     var previousCard = previous && previous.querySelector(".bookshelf-game.selected");
     var track = shelf.querySelector(".bookshelf-track");
     var changingShelf = previous && previous !== shelf;
+    scroll.stable = previous === shelf && !shelf.parentElement.shelfScroll && !track.shelfScroll && !track.folderTransition;
     var leaving = changingShelf && rememberBookshelfAnchor(previous.querySelector(".bookshelf-track"));
     var returning = changingShelf && !card && (track.shelfAnchor || track.scrollLeft) && rememberBookshelfAnchor(track);
     if( card ) track.shelfAnchor = null;
@@ -2042,8 +2117,8 @@ function selectBookshelfItem(shelf, card, focus, scroll) {
         previousCard.tabIndex = -1;
         previousCard.removeAttribute("aria-current");
     }
-    if( previous ) previous.classList.remove("selected");
-    shelf.classList.add("selected");
+    if( changingShelf ) previous.classList.remove("selected");
+    if( previous !== shelf ) shelf.classList.add("selected");
     if( card ) {
         var old = shelf.querySelector(".bookshelf-game.selected");
         if( old ) old.classList.remove("selected");
@@ -2054,7 +2129,6 @@ function selectBookshelfItem(shelf, card, focus, scroll) {
     alignBookshelfAnchor(returning, scroll.smooth);
     if( card || scroll.centerShelf ) revealBookshelfSelection(shelf, returning ? null : selected, scroll);
     if( focus ) (selected || shelf.querySelector(".bookshelf-heading button")).focus({preventScroll: true});
-    resetBubbleScreenshots();
     toggleButtons();
     saveMenuPosition();
 }
@@ -2117,8 +2191,11 @@ function clickBookshelf(event) {
  * @param {Object} startSystem.openFolders - An object containing a key for each system, and an array of gameDictEntries as values that are folders that should be opened.
  */
 function draw( startSystem ) {
-    finishBookshelfFolders(document.getElementById("systems"));
+    var oldRoot = document.getElementById("systems");
+    if( oldRoot.artworkObserver ) oldRoot.artworkObserver.disconnect();
+    finishBookshelfFolders(oldRoot);
     var bookshelf = isBookshelfView();
+    var buildStarted = performance.now();
     document.body.classList.toggle("bookshelf-mode", bookshelf);
     var systemKeys = Object.keys(systemsDict);
     // Keep the shortcut shelf distinct from a real system named "recent".
@@ -2130,6 +2207,7 @@ function draw( startSystem ) {
     systemKeys.sort((a, b) => displayName(a).localeCompare(displayName(b)));
     if( !currentSearch && bookshelf ) systemKeys.unshift(recentKey);
     var systemElements = [];
+    var search = currentSearch && normalizeSearchTerm(currentSearch);
 
     // Create all the elements that we need
     for(var i=0; i<systemKeys.length; i++) {
@@ -2172,7 +2250,7 @@ function draw( startSystem ) {
                 gamesElement.appendChild(shortcut);
             }
         } else {
-            populateGames(systemKey, system.games, startSystem, gamesElement, false, []);
+            populateGames(systemKey, system.games, startSystem, gamesElement, false, [], search);
         }
         var selectedGameElement = gamesElement.querySelector(".game.selected");
         // no selected games, element, create one if possible
@@ -2213,8 +2291,9 @@ function draw( startSystem ) {
     // Draw the menu
     // The menu will basically be a loop
     var startIndex = Math.max(0, startSystem ? systemKeys.indexOf(startSystem.system) : -1);
-    if( bookshelf ) drawBookshelves(systemElements, startIndex);
+    if( bookshelf ) drawBookshelves(systemElements, startIndex, performance.now() - buildStarted);
     else drawCarousel(systemElements, startIndex);
+    resetBubbleScreenshots();
     if( shadowGame ) renderShadowGame();
     // Classic rows handle their own clicks and the carousel clones them. Catch folder links first.
     document.getElementById("systems").addEventListener("click", goToTitleFolder, true);
@@ -2358,17 +2437,33 @@ function enableBookshelfScrolling(root) {
     }, {passive: true});
 }
 
-function drawBookshelves(systemElements, startIndex) {
+function drawBookshelves(systemElements, startIndex, buildTime) {
     var oldRoot = document.getElementById("systems");
     var root = document.createElement("div");
     root.id = "systems";
     root.className = "bookshelf";
+    // Chromium on a Pi can report a desktop platform and omit deviceMemory.
+    // Use the actual cost of building the library, and keep the choice through searches.
+    if( buildTime > 200 || oldRoot.classList.contains("bookshelf-light") ) root.classList.add("bookshelf-light");
     root.onclick = clickBookshelf;
     enableBookshelfScrolling(root);
     var active = systemElements[startIndex];
     if( currentSearch && !active.querySelector(".bookshelf-game") ) active = systemElements.find(s => s.querySelector(".bookshelf-game")) || active;
     active.classList.add("selected");
     for( var shelf of systemElements ) root.appendChild(shelf);
+    // Preload a viewport beyond each edge. A direct jump also loads its target
+    // synchronously, without waiting on the next observer callback.
+    if( root.classList.contains("bookshelf-light") && window.IntersectionObserver ) {
+        root.artworkObserver = new IntersectionObserver(function(entries) {
+            if( !root.isConnected ) return;
+            for( var entry of entries ) if( entry.isIntersecting ) loadShelfArtwork(entry.target);
+        }, {root: root, rootMargin: "100% 0px"});
+    }
+    for( var shelf of systemElements ) {
+        if( !root.artworkObserver || shelf === active || shelf === active.previousElementSibling || shelf === active.nextElementSibling ) {
+            loadShelfArtwork(shelf);
+        } else root.artworkObserver.observe(shelf);
+    }
     var keepScroll = oldRoot.classList.contains("bookshelf") && oldRoot.shelfSearch === currentSearch &&
         oldRoot.shelfSort === window.localStorage.guystationMenuSort;
     var scrollTop = oldRoot.scrollTop;
@@ -2590,7 +2685,7 @@ function createGameElement(system, game, parents, sourceLabel) {
     }
     var gameTitleDiv = document.createElement("div");
     gameTitleDiv.classList.add("game-title");
-    gameTitleDiv.innerText = menuGameTitle(game);
+    gameTitleDiv.textContent = menuGameTitle(game);
     gameElement.appendChild(gameTitleDiv);
 
     if(game.percent) {
@@ -2617,7 +2712,7 @@ function createGameElement(system, game, parents, sourceLabel) {
     if( !game.isFolder && !nonSaveSystems.includes(system) ) {
         var currentSaveDiv = document.createElement("div");
         currentSaveDiv.classList.add("current-save");
-        currentSaveDiv.innerText = game.currentSave;
+        currentSaveDiv.textContent = game.currentSave;
 
         // Append the game element to the list of elements
         gameElement.appendChild(currentSaveDiv);
@@ -2625,7 +2720,7 @@ function createGameElement(system, game, parents, sourceLabel) {
     if( game.playtimeInfo && game.playtimeInfo.totalSessions ) {
         var playtimeDiv = document.createElement("div");
         playtimeDiv.classList.add("playtime");
-        playtimeDiv.innerText = timeConversion(game.playtimeInfo.totalPlaytime);
+        playtimeDiv.textContent = timeConversion(game.playtimeInfo.totalPlaytime);
         gameElement.appendChild(playtimeDiv);
     }
     if( game.isFolder ) {
@@ -2654,8 +2749,9 @@ function createGameElement(system, game, parents, sourceLabel) {
  * @param {HTMLElement} gamesElement - The element to append the games to.
  * @param {boolean} [hidden] - True if the element should be hidden.
  * @param {Array<string>} [parents] - An array of parent folders for the game.
+ * @param {string} search - Normalized search text shared by all systems and folders.
  */
-function populateGames(system, games, startSystem, gamesElement, hidden, parents) {
+function populateGames(system, games, startSystem, gamesElement, hidden, parents, search) {
 
     if( !parents ) parents = [];
     var gamesKeys = Object.keys(games);
@@ -2687,7 +2783,7 @@ function populateGames(system, games, startSystem, gamesElement, hidden, parents
 
         var gameElement = createGameElement(system, game, curParents);
 
-        var rowHidden = currentSearch ? !termsMatch(currentSearch, menuGameTitle(game)) : hidden;
+        var rowHidden = currentSearch ? !normalizeSearchTerm(menuGameTitle(game)).match(search) : hidden;
         var tempHidden = true;
         // A restored or moved selection must be visible through its exact ancestor folders.
         if( !currentSearch && game.isFolder && startSystem.system === system && startGameParentsString ) {
@@ -2725,7 +2821,7 @@ function populateGames(system, games, startSystem, gamesElement, hidden, parents
                 }
             }
             curParents.push(game.game);
-            populateGames(system, game.games, startSystem, gamesElement, tempHidden, curParents);
+            populateGames(system, game.games, startSystem, gamesElement, tempHidden, curParents, search);
         }
     }
 }
@@ -2780,19 +2876,8 @@ function timeConversion(duration) {
     return hours + ":" + minutes;
 }
 
-/**
- * Determine if two terms match for searching.
- * @param {string} searchTerm - The first term.
- * @param {string} matchTerm - The second term.
- * @returns {boolean} True if the terms are a match.
- */
-function termsMatch(searchTerm, matchTerm) {
-    searchTerm = removeDiacritics(searchTerm).toLowerCase().replace(/[.,\/#!$%\^&\*;:{}=\-_`~()\s]/g,"").replace(new RegExp('\\b('+STOPWORDS.join('|')+')\\b', 'g'), '').replace(/\s\s+/g, ' ').trim();
-    matchTerm = removeDiacritics(matchTerm).toLowerCase().replace(/[.,\/#!$%\^&\*;:{}=\-_`~()\s]/g,"").replace(new RegExp('\\b('+STOPWORDS.join('|')+')\\b', 'g'), '').replace(/\s\s+/g, ' ').trim();
-    if( matchTerm.match(searchTerm) ) {
-        return true;
-    }
-    return false;
+function normalizeSearchTerm(term) {
+    return removeDiacritics(term).toLowerCase().replace(/[.,\/#!$%\^&\*;:{}=\-_`~()\s]/g,"").replace(searchStopWords, '').replace(/\s\s+/g, ' ').trim();
 }
 
 /**
@@ -2802,6 +2887,7 @@ function termsMatch(searchTerm, matchTerm) {
  * @returns {string} The string with removed diacritics.
  */
 function removeDiacritics (str) {
+    if( !/[^\x00-\x7f]/.test(str) ) return str;
     var defaultDiacriticsRemovalMap = [
       {'base':'A', 'letters':/[\u0041\u24B6\uFF21\u00C0\u00C1\u00C2\u1EA6\u1EA4\u1EAA\u1EA8\u00C3\u0100\u0102\u1EB0\u1EAE\u1EB4\u1EB2\u0226\u01E0\u00C4\u01DE\u1EA2\u00C5\u01FA\u01CD\u0200\u0202\u1EA0\u1EAC\u1EB6\u1E00\u0104\u023A\u2C6F]/g},
       {'base':'AA','letters':/[\uA732]/g},
@@ -2998,6 +3084,7 @@ function toggleMenuFolder(folder) {
                 if( open ) visibleFolders.add(path);
             } else if( rowParents === path || rowParents.startsWith(path + UUID) ) {
                 var visible = visibleFolders.has(rowParents);
+                if( visible ) addBookshelfArtwork(row);
                 if( animate && row.classList.contains("hidden") === visible ) {
                     row.classList.add("bookshelf-folding");
                     row.toggleAttribute("inert", !visible);
@@ -3089,8 +3176,7 @@ function toggleButtons() {
         remoteMediaButton.classList.remove("inactive");
     }
     // screenshots
-    else if( nonSaveSystems.indexOf(sourceSystem) == -1 && selectedGame
-        && getAllScreenshots(sourceSystem, decodeURIComponent(selectedGame.getAttribute("data-game")), parentsStringToArray(selectedGame.getAttribute("data-parents")) ).length > 0 ) {
+    else if( !nonSaveSystems.includes(sourceSystem) && selectedGame && hasMenuScreenshots(sourceSystem, selectedGame) ) {
         remoteMediaButton.onclick = function(e) { e.stopPropagation(); if( !document.querySelector("#remote-media-form-screenshots") ) displayRemoteMediaScreenshots(); };
         remoteMediaButton.classList.remove("inactive");
     }
@@ -3331,14 +3417,22 @@ function generateStartSystem( oldSystemName, newSystemName, oldGameName, newGame
         }
         games[systems[i].getAttribute("data-system")] = { "game": selectedGame, "parents": newParents && useNewParents ? parentsArrayToString( newParents ) : selectedParents };
         
-        var source = systemsDict[systems[i].getAttribute("data-system")];
-        var systemGames = source && source.games;
-        if( systemGames ) {
-            var arr =[];
-            // We need to update this to take into account updated folder names and deleted items
-            // i guess we should just pass em in.
-            getOpenFolders( systemGames, arr, [], systems[i].getAttribute("data-system"), oldSystemName, newSystemName, oldGameName, newGameName, oldParents, newParents );
-            openFolders[systems[i].getAttribute("data-system")] = arr;
+        var system = systems[i].getAttribute("data-system");
+        var source = systemsDict[system];
+        // Classic can have multiple copies of each system with identical folder state.
+        if( source && source.games && !openFolders[system] ) {
+            var arr = [];
+            if( oldSystemName || newSystemName || oldGameName || newGameName || oldParents || newParents ) {
+                // Edits need the new catalog to match moved, renamed or deleted folders to the old menu.
+                getOpenFolders( source.games, arr, [], system, oldSystemName, newSystemName, oldGameName, newGameName, oldParents, newParents );
+            } else {
+                // Include expanded subfolders even when their parent is currently collapsed.
+                for( var folder of systems[i].querySelectorAll(".game.children-showing") ) {
+                    arr.push({game: decodeURIComponent(folder.getAttribute("data-game")),
+                        parents: parentsStringToArray(folder.getAttribute("data-parents"))});
+                }
+            }
+            openFolders[system] = arr;
         }
     }
     return { system: currentSystem, games: games, openFolders: openFolders };
@@ -4460,7 +4554,7 @@ function mediaActionForKey(key) {
         MediaTrackNext: "next", MediaTrackPrevious: "previous"}[key];
 }
 
-// Physical keys and the media remote use the same player controls. Keep native
+// Physical keys and remote key presses use the same player controls. Keep native
 // keyboard operation for focused buttons and sliders inside the player.
 function handleMediaKey(event) {
     if( event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ) return false;
@@ -4509,20 +4603,24 @@ async function runMediaAction(video, action) {
 }
 
 // Called by the server on its own menu page, including when Home has minimized the player.
-async function controlStationMedia(action, key) {
+async function controlStationMedia(action) {
     if( !isServer ) return {active: false};
     function player() {
         return document.querySelector('.modal #remote-media-form video[data-system="media"]') ||
             document.querySelector('#remote-media-placeholder #remote-media-form[data-is-server-launched] video');
     }
     var video = player();
-    if( !video ) return {active: false};
-    await runMediaAction(video, action === "key" ? mediaActionForKey(key) : action);
-    video = player();
-    if( !video ) return {active: false};
+    if( video && action !== "status" ) {
+        await runMediaAction(video, action);
+        video = player();
+    }
+    // Never feed Enter or live keyboard input back into the remote itself.
+    var menuTarget = document.querySelector(".modal #tv-remotes-form") ? null : "menu";
+    if( !video ) return {active: false, target: menuTarget, title: menuTarget ? "GuyStation Menu" : "Remotes Open on GuyStation"};
     var form = video.closest("#remote-media-form");
     return {
-        active: true, target: "media", title: form.querySelector(".video-title").textContent, paused: video.paused,
+        active: true, target: form.closest(".modal") ? "media" : menuTarget,
+        title: form.querySelector(".video-title").textContent, paused: video.paused,
         volume: video.volume, currentTime: video.currentTime, duration: video.duration,
         canSkip: Number(form.querySelector(".max-position").textContent) > 1
     };
@@ -5615,38 +5713,70 @@ function deleteEzProfile() {
     }
 }
 
-function appendScreencastViewButtons(form, video) {
-    var fullscreenButton = createButton("<i class='fas fa-expand'></i>", function() {
+function createScreencastTools(video) {
+    var tools = document.createElement("div");
+    tools.className = "screencast-tools";
+    // Give the game back its keyboard input after a click on a view button
+    // or the Shadow mute checkbox, including clicks generated by its label.
+    tools.addEventListener("click", function() {
+        if( tools.contains(document.activeElement) ) document.activeElement.blur();
+    });
+    function viewButton(icon, title, action) {
+        var button = createButton("<i class='fas fa-" + icon + "'></i>", action);
+        button.title = title;
+        button.setAttribute("aria-label", title);
+        button.classList.add("screen-button");
+        tools.appendChild(button);
+        return button;
+    }
+    viewButton("expand", "Fullscreen", function() {
         if( isTouch() ) window.localStorage.guystationFsNative = false;
         fullscreenVideo(video);
     });
-    fullscreenButton.title = "Fullscreen";
-    fullscreenButton.setAttribute("aria-label", fullscreenButton.title);
-    fullscreenButton.classList.add("screen-button");
-    form.appendChild(fullscreenButton);
     if( isTouch() ) {
-        var fullscreenNButton = createButton("<i class='fas fa-image'></i>", function() {
+        viewButton("image", "Browser fullscreen", function() {
             window.localStorage.guystationFsNative = true;
             fullscreenVideo(video);
         });
-        fullscreenNButton.title = "Browser fullscreen";
-        fullscreenNButton.setAttribute("aria-label", fullscreenNButton.title);
-        fullscreenNButton.classList.add("screen-button");
-        form.appendChild(fullscreenNButton);
     }
-    var fitScreenButton = createButton("<i class='fas fa-desktop'></i>", fitscreenVideo);
-    fitScreenButton.id = "screencast-size-change";
-    fitScreenButton.title = "Fit to window";
-    fitScreenButton.setAttribute("aria-label", fitScreenButton.title);
-    fitScreenButton.classList.add("screen-button");
-    form.appendChild(fitScreenButton);
-    var pipButton = createButton("<i class='fas fa-clone'></i>", function() { video.querySelector("video").requestPictureInPicture(); } );
-    pipButton.classList.add("screen-button");
-    form.appendChild(pipButton);
+    viewButton("desktop", "Fit to window", function() { fitscreenVideo(); }).id = "screencast-size-change";
+    viewButton("arrows-alt", "Stretch to window", function() {
+        fitscreenVideo(this.closest(".screencast-stretched") ? "fit" : "stretch");
+    }).id = "screencast-stretch";
+    viewButton("clone", "Picture in picture", function() { video.querySelector("video").requestPictureInPicture(); });
+    return tools;
 }
 
 function usesDesktopScreencastView() {
     return !isKaiOs() && !isTouch();
+}
+
+function savedScreencastView(shadow) {
+    if( !usesDesktopScreencastView() ) return "fullscreen";
+    var storage = window.localStorage;
+    var view = shadow ? storage.guystationShadowView : storage.guystationScreencastView;
+    // Older versions shared Fit and Fullscreen and had a separate Shadow stretch flag.
+    if( shadow && !view ) {
+        if( storage.guystationShadowStretch === "true" ) return "stretch";
+        if( storage.guystationScreencastView === "fit" ) return "fit";
+    }
+    return view === "fit" || view === "stretch" ? view : "fullscreen";
+}
+
+function rememberScreencastView(shadow, view) {
+    var storage = window.localStorage;
+    // Preserve Shadow's previous choice before changing the formerly shared setting.
+    if( !storage.guystationShadowView ) {
+        storage.guystationShadowView = savedScreencastView(true);
+        delete storage.guystationShadowStretch;
+    }
+    if( shadow ) storage.guystationShadowView = view;
+    else storage.guystationScreencastView = view;
+}
+
+function applyScreencastView(wrapper, view) {
+    if( view === "fullscreen" ) fullscreenVideo(wrapper);
+    else if( view === "fit" || view === "stretch" ) fitscreenVideo(view);
 }
 
 function selectsAnotherShadowGame(row) {
@@ -5731,7 +5861,7 @@ function shadowGameEntry(target) {
 }
 
 // A shadow session can outlive its viewer. Only a tab with the launch token can resume or quit it.
-function openShadowLaunch(row, automatic) {
+function openShadowLaunch(row, automatic, quitOnly) {
     if( isServer || makingRequest || shadowViewer || pendingScreencastOpen || screencastViewerId || document.querySelector(".modal") ) return;
     if( !socket || !socket.connected ) return alertError("Waiting for a connection to GuyStation");
     if( !shadowSession && (!row || row.hasAttribute("data-is-folder") || row.hasAttribute("data-status")) ) return;
@@ -5788,14 +5918,13 @@ function openShadowLaunch(row, automatic) {
         cursor.hidden = true;
         if( !point || !viewer.ready ) return;
         var video = wrapper.querySelector("video");
-        if( !video.videoWidth || !video.videoHeight ) return;
+        var box = screencastPictureRect(video);
+        if( !box ) return;
         video.style.cursor = "none";
-        var box = video.getBoundingClientRect();
-        var scale = Math.min(box.width / video.videoWidth, box.height / video.videoHeight);
         cursor.hidden = false;
         var origin = cursor.offsetParent.getBoundingClientRect();
-        cursor.style.left = box.left - origin.left + box.width / 2 + (point.x - .5) * scale * video.videoWidth + "px";
-        cursor.style.top = box.top - origin.top + box.height / 2 + (point.y - .5) * scale * video.videoHeight + "px";
+        cursor.style.left = box.left - origin.left + point.x * box.width + "px";
+        cursor.style.top = box.top - origin.top + point.y * box.height + "px";
         hideCursor = setTimeout(() => { cursor.hidden = true; }, 5000);
     }
     function releaseKeyboard() {
@@ -5941,20 +6070,16 @@ function openShadowLaunch(row, automatic) {
                 }
                 form.insertBefore(wrapper, controls);
                 controls.replaceChild(quit, cancel);
-                var tools = document.createElement("div");
+                var tools = createScreencastTools(wrapper);
                 tools.id = "shadow-tools";
-                // Return keyboard control to the game after using Fit or Mute,
-                // including the input click generated by its label.
-                tools.addEventListener("click", function() {
-                    if( tools.contains(document.activeElement) ) document.activeElement.blur();
-                });
-                appendScreencastViewButtons(tools, wrapper);
-                var mute = createInput(window.localStorage.guystationScreencastMute === "true", "shadow-mute", "Mute", "checkbox");
+                var muted = window.localStorage.guystationShadowMute || window.localStorage.guystationScreencastMute;
+                var mute = createInput(muted === "true", "shadow-mute", "Mute", "checkbox");
                 var audio = wrapper.querySelector("audio");
                 var checkbox = mute.querySelector("input");
                 audio.muted = checkbox.checked;
                 checkbox.onchange = function() {
                     audio.muted = checkbox.checked;
+                    window.localStorage.guystationShadowMute = checkbox.checked;
                     if( !audio.muted ) audio.play().catch(errorHandler);
                 };
                 tools.appendChild(mute);
@@ -5975,8 +6100,7 @@ function openShadowLaunch(row, automatic) {
                 currentConnectedVirtualControllers = 1;
                 if( viewer.shown ) return;
                 viewer.shown = true;
-                if( usesDesktopScreencastView() && window.localStorage.guystationScreencastView === "fit" ) fitscreenVideo();
-                else fullscreenVideo(wrapper);
+                applyScreencastView(wrapper, savedScreencastView(true));
             }
             try {
                 stopWatching = watchShadowStream(target.token, wrapper, playing, fail);
@@ -5992,7 +6116,8 @@ function openShadowLaunch(row, automatic) {
     socket.on("shadow-home", paused);
     socket.on("shadow-ended", ended);
     socket.on("shadow-pointer", showPointer);
-    if( previous ) {
+    if( quitOnly ) quitShadow();
+    else if( previous ) {
         controls.appendChild(cancel);
         quitShadow();
     }
@@ -6065,12 +6190,11 @@ async function displayPreferredScreencast(callback, onConnectFailure) {
         return;
     }
     if( !pendingScreencastOpen && !document.querySelector(".modal #remote-screencast-form") ) {
-        var fit = usesDesktopScreencastView() && window.localStorage.guystationScreencastView === "fit";
         var disconnected;
         pendingScreencastOpen = new Promise(function(resolve) {
             disconnected = () => resolve(false);
             socket.once("disconnect", disconnected);
-            displayScreencast(!fit, fit, () => resolve(true), disconnected);
+            displayScreencast(savedScreencastView(false), () => resolve(true), disconnected);
         }).catch(errorHandler).then(function(opened) {
             socket.off("disconnect", disconnected);
             pendingScreencastOpen = null;
@@ -6086,12 +6210,11 @@ async function displayPreferredScreencast(callback, onConnectFailure) {
 
 /**
  * Display the screencast.
- * @param {boolean} fullscreen - True if we should open the screencast in fullscreen by default.
- * @param {boolean} fitscreen - True if we should open the screencast in fit screen by default.
+ * @param {string} [view] - Fullscreen, fit or stretch. Omit for the preview.
  * @param {Function} [callback] - Runs after the screencast is displayed.
  * @param {Function} [onConnectFailure] - Runs if the host declines the connection.
  */
-function displayScreencast( fullscreen, fitscreen, callback, onConnectFailure ) {
+function displayScreencast( view, callback, onConnectFailure ) {
     if( isServer ) {
         return;
     }
@@ -6115,7 +6238,12 @@ function displayScreencast( fullscreen, fitscreen, callback, onConnectFailure ) 
     var muteBox = createInput( window.localStorage.guystationScreencastMute === "true", "screencast-mute-checkbox", "Mute", "checkbox"  );
     var muteBoxInput = muteBox.querySelector("input");
     muteBoxInput.onchange = function() {
-        window.localStorage.guystationScreencastMute = muteBoxInput.checked;
+        var storage = window.localStorage;
+        // Shadow used to inherit this setting. Keep its old value when changing Screencast.
+        if( storage.guystationShadowMute === undefined ) {
+            storage.guystationShadowMute = storage.guystationScreencastMute || "false";
+        }
+        storage.guystationScreencastMute = muteBoxInput.checked;
         makeRequest( "POST", "/screencast/mute", { id: socket.id, omitSystems: true, mute: muteBoxInput.checked } );
     }
 
@@ -6240,7 +6368,7 @@ function displayScreencast( fullscreen, fitscreen, callback, onConnectFailure ) 
     
     form.appendChild(buttonBreak.cloneNode());
 
-    appendScreencastViewButtons(form, video);
+    form.appendChild(createScreencastTools(video));
 
     var openingViewerId = socket.id;
     var previousModal = document.querySelector(".modal");
@@ -6299,8 +6427,7 @@ function displayScreencast( fullscreen, fitscreen, callback, onConnectFailure ) 
             }, RTMP_STATUS_INTERVAL );
 
             if( !reconnecting ) {
-                if( fullscreen ) fullscreenVideo( video );
-                else if(fitscreen) fitscreenVideo();
+                applyScreencastView(video, view);
                 // Some emulators only enumerate controllers on launch. Give a newly exposed pad
                 // one reservation attempt before the remote-mode callback starts the game.
                 if( pendingPads ) pendingPads.then(function(active) {
@@ -6368,18 +6495,26 @@ function forceRedraw( element ) {
 }
 
 /**
- * Fitscreen the modal element during a screencast.
+ * The monitor button toggles window fit. The adjacent button switches
+ * between the original proportions and a stretched picture in place.
  */
-function fitscreenVideo() {
+function fitscreenVideo(mode) {
     var button = document.querySelector(".modal #screencast-size-change");
     if( !button ) return;
     var modal = button.closest(".modal");
-    var fit = modal.classList.toggle("fit-screen");
+    var stretchButton = modal.querySelector("#screencast-stretch");
+    var stretch = mode === "stretch";
+    var fit = stretch || mode === "fit" || !modal.classList.contains("fit-screen");
+    modal.classList.toggle("fit-screen", fit);
+    modal.classList.toggle("screencast-stretched", stretch);
     var desktopFit = fit && usesDesktopScreencastView();
     modal.classList.toggle("dim-menu", desktopFit);
-    if( desktopFit ) window.localStorage.guystationScreencastView = "fit";
+    if( desktopFit ) rememberScreencastView(!!button.closest("[data-shadow]"), stretch ? "stretch" : "fit");
+    stretchButton.innerHTML = stretch ? "<i class='fas fa-desktop'></i>" : "<i class='fas fa-arrows-alt'></i>";
+    stretchButton.title = stretch ? "Fit to window" : "Stretch to window";
+    stretchButton.setAttribute("aria-label", stretchButton.title);
     button.innerHTML = fit ? "X" : "<i class='fas fa-desktop'></i>";
-    button.title = fit ? "Exit fit to window" : "Fit to window";
+    button.title = stretch ? "Exit stretch to window" : fit ? "Exit fit to window" : "Fit to window";
     button.setAttribute("aria-label", button.title);
 }
 
@@ -6994,7 +7129,7 @@ function createInteractiveScreencast() {
         var active = document.fullscreenElement || document.webkitFullscreenElement;
         if( usesDesktopScreencastView() && wrapper.closest("#remote-screencast-form") &&
             (active === wrapper || active === video || event.type === "webkitbeginfullscreen") ) {
-            window.localStorage.guystationScreencastView = "fullscreen";
+            rememberScreencastView(!!wrapper.closest("[data-shadow]"), "fullscreen");
         }
         forceRedraw(video);
     }
@@ -7002,6 +7137,17 @@ function createInteractiveScreencast() {
     wrapper.addEventListener("webkitfullscreenchange", fullscreenChanged);
     wrapper.addEventListener("webkitbeginfullscreen", fullscreenChanged, true);
     return wrapper;
+}
+
+// Keep the Browser controller cursor and forwarded pointer input on the same
+// picture, excluding letterboxing unless the viewer chose Stretch to Window.
+function screencastPictureRect(video) {
+    var rect = video.getBoundingClientRect();
+    if( !rect.width || !rect.height || !video.videoWidth || !video.videoHeight ) return;
+    if( video.closest && video.closest(".screencast-stretched") ) return rect;
+    var scale = Math.min(rect.width / video.videoWidth, rect.height / video.videoHeight);
+    var width = video.videoWidth * scale, height = video.videoHeight * scale;
+    return {left: rect.left + (rect.width - width) / 2, top: rect.top + (rect.height - height) / 2, width, height};
 }
 
 /**
@@ -7032,13 +7178,10 @@ function bindScreencastPointer(video, localCursor) {
     }
 
     function position(point, clamp) {
-        var rect = video.getBoundingClientRect();
-        if( !rect.width || !rect.height || !video.videoWidth || !video.videoHeight ) return;
-        var scale = Math.min(rect.width / video.videoWidth, rect.height / video.videoHeight);
-        var width = video.videoWidth * scale;
-        var height = video.videoHeight * scale;
-        var x = (point.clientX - rect.left - (rect.width - width) / 2) / width;
-        var y = (point.clientY - rect.top - (rect.height - height) / 2) / height;
+        var rect = screencastPictureRect(video);
+        if( !rect ) return;
+        var x = (point.clientX - rect.left) / rect.width;
+        var y = (point.clientY - rect.top) / rect.height;
         if( !clamp && (x < 0 || x > 1 || y < 0 || y > 1) ) return;
         return { xPercent: Math.max(0, Math.min(1, x)), yPercent: Math.max(0, Math.min(1, y)) };
     }
@@ -9881,6 +10024,10 @@ function manageGamepadInput() {
         }
         // Discard pending taps when leaving the menu or removing a controller.
         var menuReady = focused && canNavigateWithGamepad();
+        var shadowShortcuts = menuReady && shadowModeEnabled() && !(window.padKeyboard && window.padKeyboard.active());
+        padHomeTimers.forEach(function(timer, index) {
+            if( !shadowShortcuts || !gamepads[index] || gamepads[index].connected === false ) clearPadHome(index);
+        });
         var menuPadCount = menuReady ? gamepads.length : 0;
         gamepadMenuRepeats.length = menuPadCount;
         profileTaps.length = menuPadCount;
@@ -10014,6 +10161,19 @@ function manageGamepadInput() {
                     heldGameInputs[i] = heldGameInputs[i].filter(key => down[key]);
                     for( var key of heldGameInputs[i] ) delete gamepadButtonsPressed[i][key];
                     if( !heldGameInputs[i].length ) delete heldGameInputs[i];
+                }
+                if( shadowShortcuts ) {
+                    // On raw Wii U pads 16 is D-pad Right. Only use known Home buttons.
+                    var home = gp.mapping === "standard" ? 16 :
+                        /Nintendo Wii Remote Pro Controller|Vendor: 057e Product: 0330|GuyStation Gamepad/i.test(gp.id) ? 10 : -1;
+                    if( gamepadButtonsPressed[i][home] ) {
+                        padHomeTimers.set(i, startMenuHome(i));
+                        continue;
+                    }
+                    if( padHomeTimers.get(i) != null && !down[home] ) {
+                        clearTimeout(padHomeTimers.get(i));
+                        padHomeTimers.set(i, null);
+                    }
                 }
                 if( navigation && navigation.handle(gp, i, now, true) ) continue;
                 // A or Start - launch a game (no need to quit a game, since they should have escape mapped to a key so they can go back to the menu)
@@ -10160,9 +10320,10 @@ function speechInput() {
             var game = playMatch[2];
             var doFullscreen = game.match(/full\s?screen$/);
             game = game.replace(/full\s?screen$/,"");
+            var search = normalizeSearchTerm(game);
             function lookForMatch( gameEntries, system ) {
                 for( var i=0; i<gameEntries.length; i++ ) {
-                    if( termsMatch(game, menuGameTitle(gameEntries[i])) ) {
+                    if( normalizeSearchTerm(menuGameTitle(gameEntries[i])).match(search) ) {
                         launchGame( system, gameEntries[i].game, gameEntries[i].parents, function() {
                             if( doFullscreen ) requestMediaFullscreen(document.querySelector(".modal #remote-media-form .video-container"));
                         } );

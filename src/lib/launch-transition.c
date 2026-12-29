@@ -32,41 +32,53 @@ static unsigned long property(Display *d, Window w, Atom key)
     return value;
 }
 
-static int is_menu(Display *d, Window w)
+static int starts_with(Display *d, Window w, Atom property_name, const char *prefix)
 {
     Atom type;
     int format;
     unsigned long count, remaining;
     unsigned char *name = NULL;
     /* Chrome uses UTF8_STRING even for WM_NAME. */
-    XGetWindowProperty(d, w, XA_WM_NAME, 0, 16, False, AnyPropertyType, &type,
+    XGetWindowProperty(d, w, property_name, 0, 16, False, AnyPropertyType, &type,
                        &format, &count, &remaining, &name);
-    int match = name && format == 8 && !strncmp((char *)name, "GuyStation", 10);
+    int match = name && format == 8 && !strncmp((char *)name, prefix, strlen(prefix));
     if (name) XFree(name);
     return match;
 }
 
-/* A compositor keeps the game's pixels available even behind the menu.
- * Read a thin strip from that backing pixmap, never from the obscured
- * window or the desktop. Leave uncomposited displays on the timing path. */
-static int blank_frame(Display *d, Window w, int width, int height)
+/* A remap can retire a window or its backing pixmap between X requests. */
+static int ignore_stale_window(Display *d, XErrorEvent *error)
+{
+    (void)d;
+    (void)error;
+    return 0;
+}
+
+/* Read the backing pixmap, never the desktop or the overlay. Some game
+ * logos sit entirely below the centre line, especially on a wide screen. */
+static int blank_frame(Display *d, Window w, int width, int height, int dolphin)
 {
     Pixmap frame = XCompositeNameWindowPixmap(d, w);
-    XImage *line = XGetImage(d, frame, 0, height / 2, width, 1, AllPlanes, ZPixmap);
+    int blank = 1;
+    int strips = dolphin ? 3 : 1;
+    for (int i = 1; blank && i <= strips; i++) {
+        XImage *line = XGetImage(d, frame, 0, i * height / (strips + 1), width, 1, AllPlanes, ZPixmap);
+        if (!line) break;
+        unsigned long first = XGetPixel(line, 0, 0) & 0xffffff;
+        blank = first == 0 || first == 0xffffff;
+        for (int x = 1; blank && x < width; x += 4)
+            blank = (XGetPixel(line, x, 0) & 0xffffff) == first;
+        XDestroyImage(line);
+    }
     XFreePixmap(d, frame);
-    if (!line) return 0;
-    unsigned long first = XGetPixel(line, 0, 0) & 0xffffff;
-    int blank = first == 0 || first == 0xffffff;
-    for (int i = 1; blank && i < width; i += 4)
-        blank = (XGetPixel(line, i, 0) & 0xffffff) == first;
-    XDestroyImage(line);
     return blank;
 }
 
 int main(int argc, char **argv)
 {
     if (argc < 2) return 1;
-    alarm(4); /* Also release the surface if X stops answering. */
+    const int dolphin = argc > 2 && !strcmp(argv[2], "dolphin");
+    alarm(dolphin ? 9 : 4); /* Also release the surface if X stops answering. */
     Display *d = XOpenDisplay(NULL);
     int major, minor;
     if (!d || !XShapeQueryVersion(d, &major, &minor) || (major == 1 && minor < 1)) return 1;
@@ -77,7 +89,7 @@ int main(int argc, char **argv)
     Window menu = property(d, root, active);
     unsigned long pid = strtoul(argv[1], NULL, 10);
     if (!menu || !pid || property(d, menu, XInternAtom(d, "_NET_WM_PID", False)) != pid ||
-        !is_menu(d, menu)) return 1;
+        !starts_with(d, menu, XA_WM_NAME, "GuyStation")) return 1;
 
     XWindowAttributes bounds;
     int x, y;
@@ -108,9 +120,12 @@ int main(int argc, char **argv)
     char selection[48];
     snprintf(selection, sizeof(selection), "_NET_WM_CM_S%d", DefaultScreen(d));
     int event, error;
-    const int composited = !browser && XGetSelectionOwner(d, XInternAtom(d, selection, False)) &&
+    const int composited = !browser && (dolphin || XGetSelectionOwner(d, XInternAtom(d, selection, False))) &&
         XCompositeQueryExtension(d, &event, &error);
-    const long long deadline = millis() + 2600;
+    Atom role = XInternAtom(d, "WM_WINDOW_ROLE", False);
+    Window redirected = None;
+    XSetErrorHandler(ignore_stale_window);
+    const long long deadline = millis() + (dolphin ? 7500 : 2600);
     struct pollfd fds[] = {{STDIN_FILENO, POLLIN, 0}, {ConnectionNumber(d), POLLIN, 0}};
     Window last = None;
     int width = 0, height = 0;
@@ -139,11 +154,27 @@ int main(int argc, char **argv)
                 }
                 int large = width >= bounds.width && height >= bounds.height;
                 long long settled = millis() - changed;
-                if (settled >= (large ? 220 : 650) &&
-                    (!composited || settled >= 1500 || !blank_frame(d, current, width, height))) break;
+                if (dolphin) {
+                    /* Dolphin maps a blank, normal-sized renderer and then
+                     * remaps it fullscreen. Keep its pixels readable even on
+                     * Openbox without a desktop compositor. */
+                    if (!starts_with(d, current, role, "renderer")) break;
+                    if (composited && current != redirected) {
+                        XCompositeRedirectWindow(d, current, CompositeRedirectAutomatic);
+                        redirected = current;
+                    }
+                    if (large && settled >= 180 && (settled >= 3500 ||
+                        (composited ? !blank_frame(d, current, width, height, 1) : settled >= 1000))) break;
+                } else if (settled >= (large ? 220 : 650) &&
+                    (!composited || settled >= 1500 || !blank_frame(d, current, width, height, 0))) break;
             }
         } else last = None;
         if (poll(fds, 2, 25) < 0 || fds[0].revents) break;
+    }
+    /* Expose the rendered frame before releasing its redirected pixmap. */
+    if (redirected) {
+        XUnmapWindow(d, cover);
+        XSync(d, False);
     }
     XCloseDisplay(d);
     return 0;

@@ -11,6 +11,7 @@ const {shadowPlayerCounts, shadowKeys} = require("./shadow-controls");
 const supported = new Set(["gba", "snes", "nes", "sg", "n64", "nds", "3ds", "ps1", "ps2", "psp", "ngc", "wii", "browser", "media", "steam"]);
 const shared = new Set(["browser", "media"]);
 const dolphin = new Set(["ngc", "wii"]);
+const accelerated = new Set(["ngc", "wii", "n64", "psp", "3ds"]);
 const validPart = value => typeof value === "string" && value && value !== "." && value !== ".." && !/[\/\0]/.test(value);
 
 function conflict(system, other) {
@@ -31,6 +32,32 @@ function signalData(message) {
     if (message && message.candidate) return {candidate: message.candidate};
 }
 
+// Xvfb normally renders OpenGL on the CPU. Expose only rendering devices
+// to supported emulators, never the TV's X socket or display control nodes.
+function shadowGraphics(system, env, args) {
+    const runtime = path.resolve(__dirname, "../../node_modules/.guystation/virtualgl");
+    if (!accelerated.has(system) || !fs.existsSync(path.join(runtime, "opt/VirtualGL/bin/vglrun"))) return;
+    const present = name => {
+        try { return fs.lstatSync(name).isCharacterDevice(); } catch (_) { return false; }
+    };
+    const devices = [];
+    if (present("/dev/nvidiactl") && present("/dev/nvidia0")) {
+        devices.push("/dev/nvidiactl", "/dev/nvidia0");
+    } else if (present("/dev/dri/renderD128")) {
+        devices.push("/dev/dri/renderD128");
+    }
+    if (!devices.length) return;
+    for (const device of devices) args.push("--dev-bind", device, device);
+    env.GUYSTATION_VIRTUALGL = runtime;
+    // Keep compiled shaders between launches. Each system has a separate
+    // cache and the normal desktop's profile stays read-only.
+    const cache = path.join(path.dirname(runtime), "shadow-cache", system);
+    try {
+        fs.mkdirSync(cache, {recursive: true, mode: 0o700});
+        args.push("--bind", cache, path.join(env.HOME, "graphics-cache"));
+    } catch (_) { /* A read-only install can still use a temporary cache. */ }
+}
+
 // Give the worker its own PID namespace, devices, settings and temporary files.
 // No physical/virtual pads, audio hardware or TV display credentials are inherited.
 // A missing sandbox must fail the launch, never fall back to the host desktop.
@@ -43,6 +70,7 @@ function startWorker(home, save, system, account) {
     };
     const args = ["--die-with-parent", "--unshare-pid", "--unshare-ipc", "--ro-bind", "/", "/",
         "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind", home, home, "--chdir", home];
+    shadowGraphics(system, env, args);
     const credentials = {};
     if (system === "steam") {
         // Steam's games and libraries are user-writable. Drop privileges

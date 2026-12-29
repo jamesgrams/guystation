@@ -93,6 +93,12 @@ async function main() {
         await timeout(page.evaluate(() => Promise.all([join(), join(1, 1), join(2, 2), join(3, 3)])),
             10000, "Failed to negotiate four WebRTC connections");
         await verifyPlayback(page, 4);
+        assert(await page.evaluate(() => senders.every(peer => {
+            const sender = peer.getSenders().find(s => s.track.kind === "video");
+            const params = sender.getParameters();
+            return sender.track.contentHint === "detail" && params.degradationPreference === "maintain-framerate" &&
+                params.encodings[0].maxBitrate === 8000000;
+        })), "Each Shadow viewer should have independent video settings");
         const times = await page.evaluate(() => viewers.map(v => v.video.currentTime));
         assert.deepStrictEqual(await page.evaluate(async () => {
             await watch(4, 4);

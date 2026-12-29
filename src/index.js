@@ -16,7 +16,7 @@ const {startShadowBrowser, isShadowTarget, tabCaptureFlag, createStationPage} = 
 const {createMediaPreviews} = require("./lib/media-previews");
 const {createPipVideo} = require("./lib/pip-video");
 const {createSwitch2Stream} = require("./lib/switch2-stream");
-const {createTvRemoteRouter, controlBrowserMedia} = require("./lib/tv-remotes");
+const {createTvRemoteRouter, controlBrowserMedia, navigationKeys, remoteGameKeyArgs} = require("./lib/tv-remotes");
 const {watchLocalTvGamepads} = require("./lib/local-tv-gamepads");
 const {createSteamLibrary} = require("./lib/steam-library");
 const {launchSteamSession, launchSteamLibrary, readSteamAccount} = require("./lib/steam-session");
@@ -3258,11 +3258,11 @@ async function resolveShadowGame({system, game, parents, extension}) {
 
 // Only wait for the menu snapshot, never for the transition to finish. The
 // helper verifies the active Chrome window and has its own hard timeout.
-async function startLaunchCover(web = false) {
+async function startLaunchCover(mode) {
     stopLaunchCover();
     if( !process.env.DISPLAY || !browser || !browser.process() ) return null;
     const args = [String(browser.process().pid)];
-    if( web ) args.push("browser");
+    if( mode ) args.push(mode);
     const cover = proc.spawn(path.resolve("node_modules/.guystation/launch-transition"), args,
         {stdio: ["pipe", "pipe", "ignore"]});
     launchCover = cover;
@@ -3408,7 +3408,7 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
                 script = gameDictEntry.script;
             }
             await toggleSoundCardProfile(); // stream is when we need the mic input to work properly
-            const cover = noGame ? null : await startLaunchCover(true);
+            const cover = noGame ? null : await startLaunchCover("browser");
             await launchBrowseTab( noGame ? null : gameDictEntry.siteUrl, !noGame && script ? script : null, cover );
             currentSystem = system;
             currentGame = game;
@@ -3485,7 +3485,13 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
                 LD_PRELOAD: [library, env.LD_PRELOAD].filter(Boolean).join(" ")
             };
         }
-        if( !noGame ) await startLaunchCover();
+        if( !noGame ) {
+            const dolphin = system === SYSTEM_NGC || system === SYSTEM_WII;
+            // Batch mode opens only the renderer. Selecting the system itself
+            // still opens Dolphin's library and settings.
+            if( dolphin ) arguments.unshift("-b");
+            await startLaunchCover(dolphin ? "dolphin" : undefined);
+        }
         currentEmulator = proc.spawn( command, arguments, {detached: true, stdio: 'ignore', env} );
         currentEmulator.menuRequested = false;
         if( env.GUYSTATION_GAME_WINDOW ) currentEmulator.windowEnv = env;
@@ -5406,40 +5412,78 @@ async function resumeGame() {
     return Promise.resolve(false);
 }
 
-// The following remote media functions are to make the media functionality like that of a game
-// The remote media option allows media to be played on any device, but we also want it to be played
-// on the host device when launched either locally or remotely. As such, we manipulate the menuPage JavaScript
-// to pull up the remote media function on the host device.
-
+// Navigation and keyboard input follow the station's foreground activity.
+// Playback buttons can still operate a player minimized behind the menu.
 async function sendMediaCommand(action, value, target) {
     if( !menuPage || menuPage.isClosed() ) throw new Error(ERROR_MESSAGES.menuPageClosed);
+    if( pendingGameLaunches ) return {active: false};
+    const menu = menuPage;
+    const pip = fullscreenPip ? pipPage : null;
+    const emulator = currentEmulator;
     const started = currentGameStart;
-    const inBrowser = isBrowserOrClone(currentSystem) && gameHasInput();
-    const player = inBrowser ? "browser:" + started : "media";
-    if( target !== undefined && target !== player ) throw new Error("The player changed. Reopen the keyboard.");
-    if( action === "text" ) {
-        const error = await sendBrowserText(value);
-        if( error ) throw new Error(error);
-        return {sent: true};
+    const playing = gameHasInput();
+    const key = action === "key" ? value : navigationKeys.get(action);
+    const unchanged = () => !pendingGameLaunches && menuPage === menu && (fullscreenPip ? pipPage : null) === pip && currentEmulator === emulator &&
+        currentGameStart === started && gameHasInput() === playing;
+    function checkTarget(destination) {
+        if( !unchanged() || !destination || (target !== undefined && target !== destination) ) {
+            throw new Error("The player changed. Reopen the keyboard.");
+        }
     }
-    try {
-        if( pendingGameLaunches ) return {active: false};
-        if( inBrowser ) {
-            for( const page of await browseTabs() ) {
+    if( pip || (playing && isBrowserOrClone(currentSystem)) ) {
+        const destination = pip ? "pip" : "browser:" + started;
+        checkTarget(destination);
+        if( action === "text" ) {
+            if( pip ) throw new Error("Use individual keys in fullscreen PiP.");
+            const error = await sendBrowserText(value, unchanged);
+            if( error ) throw new Error(error);
+            return {sent: true};
+        }
+        try {
+            for( const page of pip ? [pip] : await browseTabs() ) {
                 if( !await isActivePage(page) ) continue;
-                const state = await controlBrowserMedia(page, currentGame, action, () =>
-                    !pendingGameLaunches && currentGameStart === started && isBrowserOrClone(currentSystem) &&
-                    gameHasInput() && isActivePage(page), value);
-                if( state.active ) state.target = player;
+                const state = await controlBrowserMedia(page, pip ? "Picture in Picture" : currentGame, action, () =>
+                    unchanged() && isActivePage(page), value);
+                if( state.active ) state.target = destination;
                 return state;
             }
             return {active: false};
+        } catch(err) {
+            throw new Error("Could not control the active Browser tab. Try again.");
         }
-        // Minimized media still accepts controls without routing keys to the menu.
-        return await menuPage.evaluate((command, key) => controlStationMedia(command, key), action, value);
-    } catch(err) {
-        throw new Error("Could not control the GuyStation media player. Try again.");
     }
+    if( playing ) {
+        const state = {active: false, target: "game:" + (started || currentSystem), title: currentGame || currentSystem};
+        checkTarget(state.target);
+        if( action === "text" ) throw new Error("Use individual keys in this game.");
+        if( key ) {
+            const window = await activeGameWindow(emulator, true).catch(() => null);
+            checkTarget(state.target);
+            if( !window || emulator.menuRequested ) throw new Error("Bring the game to the front on GuyStation first.");
+            await execFile("xdotool", remoteGameKeyArgs(window, key)).catch(() => {
+                throw new Error("Could not send the key to the game.");
+            });
+        }
+        return state;
+    }
+    const station = command => menu.evaluate(action => controlStationMedia(action), command).catch(() => {
+        throw new Error("Could not control the GuyStation menu. Try again.");
+    });
+    if( !key && action !== "text" ) return station(action);
+    const state = await station("status");
+    checkTarget(state.target);
+    if( action === "text" ) {
+        if( state.target !== "menu" || !await menu.evaluate(browserTextTarget, true) ) {
+            throw new Error("Select a text field in the GuyStation menu first.");
+        }
+        checkTarget(state.target);
+        await menu.keyboard.sendCharacter(value);
+        return {sent: true};
+    }
+    // A real key press respects focused fields, dialogs, and the visible media
+    // player's own shortcuts without activating a hidden player.
+    await menu.keyboard.press(key);
+    return state.target === "media" ? station("status") : state;
 }
 
 /**
@@ -7406,9 +7450,9 @@ function queueScreencastKeys(keys, down, id) {
     return screencastKeyboardWrite;
 }
 
-async function sendGameEscape(emulator) {
-    // Never send an untargeted Escape press. Focus can change to Chrome between
-    // checking the menu and delivering the key, especially as a game exits.
+// Focus can change to Chrome between checking the menu and sending a key.
+// Only target a window belonging to this game, including Wine and Steam children.
+async function activeGameWindow(emulator, followFocus = false) {
     const window = (await execFile("xdotool", ["getactivewindow"])).stdout.trim();
     if( !/^[1-9]\d*$/.test(window) || emulator !== currentEmulator ) return;
     if( currentSystem === "steam" ) {
@@ -7424,7 +7468,22 @@ async function sendGameEscape(emulator) {
             if( !env.split("\0").includes("GUYSTATION_GAME_WINDOW=" + tag) ) return;
         }
     }
-    if( emulator !== currentEmulator || !gameUsesEscape() ) return;
+    if( emulator !== currentEmulator ) return;
+    if( !followFocus ) return window;
+    // GTK and other toolkits can receive keyboard events on a child window.
+    // Only follow X keyboard focus inside the verified game window.
+    const focus = (await execFile("xdotool", ["getwindowfocus", "-f"])).stdout.trim();
+    if( !/^[1-9]\d*$/.test(focus) ) return;
+    if( focus !== window ) {
+        const {stdout} = await execFile("xwininfo", ["-id", window, "-tree"]);
+        if( !stdout.split("\n").some(line => /^\s*0x/i.test(line) && parseInt(line, 16) === Number(focus)) ) return;
+    }
+    if( emulator === currentEmulator ) return focus;
+}
+
+async function sendGameEscape(emulator) {
+    const window = await activeGameWindow(emulator);
+    if( !window || emulator !== currentEmulator || !gameUsesEscape() ) return;
     sendingGameEscape = true;
     try {
         // The press can destroy a Wine dialog. Release the X11 key even when

@@ -266,6 +266,7 @@ sudo npm install -g npm@latest --force
 # install the necessary modules for guystation
 cd guystation
 npm install
+sh scripts/install-shadow-graphics.sh || echo "VirtualGL unavailable. Shadow Launch will use software rendering." >&2
 cd ..
 
 # install google chrome so we can watch video in the browser
