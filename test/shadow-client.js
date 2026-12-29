@@ -387,6 +387,151 @@ async function checkGuest(page, ready, events) {
     });
 }
 
+async function expireStart(page) {
+    await page.evaluate(() => {
+        const schedule = window.setTimeout;
+        let expire;
+        window.setTimeout = (fn, delay, ...args) => {
+            if (delay === 45000) expire = fn;
+            return schedule(fn, delay, ...args);
+        };
+        try { launch(); } finally { window.setTimeout = schedule; }
+        expire();
+        started({ok: true});
+    });
+}
+
+async function checkHandoff(page, ready, events) {
+    const solo = {system: "nds", game: "Solo", parents: ["Group"]};
+    const party = {system: "wii", game: "Party", parents: ["Group"]};
+    const first = (await events()).length;
+    const select = item => page.evaluate(item => {
+        shadowPlayerCounts = {wii: 4};
+        shadowGame = {...item, available: true, sessionId: "released"};
+        row.dataset.sourceSystem = item.system;
+        row.dataset.game = encodeURIComponent(item.game);
+        row.dataset.parents = parentsArrayToString(item.parents);
+        updateShadowLaunchButton(row);
+    }, item);
+    const title = () => page.$eval("#shadow-launch", button => button.title);
+    async function claim(item) {
+        await checkDialog(page, "Resuming " + item.game + "…", ["Cancel"]);
+        const [name, request] = (await events()).pop();
+        assert.strictEqual(name, "shadow-start");
+        assert(/^[0-9a-f]{32}$/.test(request.token));
+        const owner = {...item, token: request.token};
+        // The new browser's autoload choices must not reconfigure the running emulator.
+        assert.deepStrictEqual(request, {...owner, claim: true, sessionId: "released", resumeOnly: true});
+        return owner;
+    }
+    const priorProfiles = await page.evaluate(() => {
+        const saved = localStorage.guystationAutoloadEzProfiles;
+        localStorage.guystationAutoloadEzProfiles = JSON.stringify({0: {name: "Other", profile: {nunchuk: true}}});
+        return saved;
+    });
+    // A matching folder matters, and Resume has priority over joining as a guest.
+    await select(party);
+    assert.strictEqual(await title(), "Resume Shadow Launch");
+    await page.evaluate(() => {
+        row.dataset.parents = parentsArrayToString(["Another"]);
+        updateShadowLaunchButton(row);
+    });
+    assert.strictEqual(await title(), "Shadow Launch");
+    await select(party);
+    await page.evaluate(() => launch());
+    const pending = await claim(party);
+    assert.deepStrictEqual(await page.evaluate(() => JSON.parse(sessionStorage.guystationShadow)), pending);
+    await page.evaluate(() => {
+        click(".modal #shadow-cancel");
+        started({ok: true});
+    });
+    assert.deepStrictEqual((await events()).pop(), ["shadow-home", {token: pending.token}]);
+    assert.strictEqual(await page.evaluate(() => sessionStorage.guystationShadow), undefined);
+    // A claim can time out after the server accepted it. Don't reserve P1
+    // for a tab that has already dropped its pending token.
+    await expireStart(page);
+    const [timedOut, released] = (await events()).slice(-2);
+    assert.strictEqual(timedOut[1].claim, true);
+    assert.deepStrictEqual(released, ["shadow-home", {token: timedOut[1].token}]);
+    assert.strictEqual(await page.evaluate(() => sessionStorage.guystationShadow), undefined);
+    await page.evaluate(() => launch());
+    const lost = await claim(party);
+    assert.notStrictEqual(lost.token, pending.token);
+    await page.evaluate(() => {
+        started({error: "Another player has already resumed."});
+        delete shadowGame.available;
+        delete shadowGame.sessionId;
+        updateShadowLaunchButton(row);
+    });
+    assert.strictEqual(await title(), "Join Shadow Launch");
+    assert.strictEqual(await page.evaluate(() => sessionStorage.guystationShadow), undefined);
+    assert(!(await events()).slice(first).some(([name]) => name === "shadow-quit" || name === "shadow-watch"));
+
+    await select(party);
+    await page.evaluate(() => launch());
+    const multiplayer = await claim(party);
+    await page.evaluate(() => started({ok: true}));
+    await ready();
+    assert.deepStrictEqual(await page.evaluate(() => shadowSession), multiplayer);
+    assert(await page.$(".modal #shadow-quit"));
+    await page.evaluate(() => closeModal(true));
+    await page.waitForFunction(() => !disableMenuControls);
+    // A different tab took over before the old owner's queued switch reached the station.
+    const switchStart = (await events()).length;
+    await page.evaluate(() => {
+        row.dataset.game = "Replacement";
+        updateShadowLaunchButton(row);
+        window.delayQuit = true;
+        launch();
+        window.delayQuit = false;
+        quitReply({missing: true});
+    });
+    assert.deepStrictEqual((await events()).slice(switchStart).map(([name]) => name), ["shadow-quit"]);
+    assert.strictEqual(await page.evaluate(() => sessionStorage.guystationShadow), undefined);
+    assert.strictEqual(await page.$(".modal"), null);
+
+    // Single-player systems can also hand off, including via normal Shadow Mode activation.
+    await select(solo);
+    assert.strictEqual(await title(), "Resume Shadow Launch");
+    await page.evaluate(() => {
+        localStorage.guystationShadowMode = "true";
+        activateMenuItem("mouse", row, true, 1);
+    });
+    const owner = await claim(solo);
+    await page.evaluate(() => started({ok: true, padProfile: {A: "key(90)"}}));
+    await ready();
+    assert.deepStrictEqual(await page.evaluate(() => JSON.parse(sessionStorage.guystationShadow)), owner);
+    assert.deepStrictEqual(await page.evaluate(() => shadowViewer.padProfile), {A: "key(90)"});
+    assert(await page.$(".modal #shadow-quit"));
+    assert.strictEqual(await page.$(".modal #shadow-leave"), null);
+    await page.evaluate(() => emitScreencastInput("/screencast/pointer", {xPercent: .2, yPercent: .3}));
+    assert((await events()).slice(first).some(([name, data]) =>
+        name === "shadow-input" && data.path === "/screencast/pointer"), "The new owner must have Player 1 controls");
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !disableMenuControls);
+    assert.deepStrictEqual((await events()).filter(([name]) => name === "shadow-home").pop(),
+        ["shadow-home", {token: owner.token}]);
+    // While another device may take over, the current owner can still resume or quit.
+    await select(solo);
+    await page.evaluate(() => launch());
+    await checkDialog(page, "Solo", ["Resume", "Quit Shadow"]);
+    await page.evaluate(() => click(".modal #shadow-resume"));
+    assert.deepStrictEqual((await events()).pop(), ["shadow-start", {...owner, resumeOnly: true}]);
+    await page.evaluate(() => started({ok: true}));
+    await ready();
+    await page.evaluate(() => click(".modal #shadow-quit"));
+    assert.deepStrictEqual((await events()).pop(), ["shadow-quit", {token: owner.token}]);
+    assert.strictEqual(await page.evaluate(() => sessionStorage.guystationShadow), undefined);
+    await page.evaluate(saved => {
+        shadowGame = null;
+        localStorage.removeItem("guystationShadowMode");
+        localStorage.guystationAutoloadEzProfiles = saved;
+        row.dataset.game = "Example";
+        row.dataset.parents = "";
+        updateShadowLaunchButton(row);
+    }, priorProfiles);
+}
+
 // Exercise the menu, touch controls and real WebRTC playback in an isolated browser.
 // No TV, emulator, gamepad or running GuyStation instance is used.
 async function checkClient() {
@@ -709,6 +854,7 @@ async function checkClient() {
         });
         await checkShadowMode(page, ready, events);
         await checkGuest(page, ready, events);
+        await checkHandoff(page, ready, events);
         // Cancelling during startup drops a late success and consumes the click behind the modal.
         const watched = async () => (await events()).filter(([name]) => name === "shadow-watch").length;
         const before = await watched();
@@ -742,18 +888,7 @@ async function checkClient() {
         assert.strictEqual(retried[0][1].system, "psp");
         assert.deepStrictEqual(retried[1][1], Object.assign({}, retried[0][1], {resumeOnly: true}));
         // A timeout cancels the private launch. Its delayed reply must not attach any video.
-        await page.evaluate(() => {
-            const schedule = window.setTimeout;
-            let expire;
-            window.setTimeout = (fn, delay, ...args) => {
-                if (delay === 45000) expire = fn;
-                return schedule(fn, delay, ...args);
-            };
-            launch();
-            window.setTimeout = schedule;
-            expire();
-            started({ok: true});
-        });
+        await expireStart(page);
         assert.strictEqual(await watched(), before);
         assert.strictEqual((await events()).pop()[0], "shadow-quit");
         // A browser denying WebRTC should pause the shadow session and leave the TV alone.
@@ -765,6 +900,7 @@ async function checkClient() {
         assert.strictEqual(await watched(), before);
         assert.strictEqual(await page.$(".modal"), null);
         assert.strictEqual((await events()).pop()[0], "shadow-home");
+        assert.strictEqual((await events()).pop()[1].interrupted, true, "A WebRTC failure must not release Player 1");
         const all = await events();
         assert(all.every(([name]) => name.startsWith("shadow-")), JSON.stringify(all.map(e => e[0])));
         assert.deepStrictEqual(errors, []);

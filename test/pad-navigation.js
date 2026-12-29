@@ -26,6 +26,9 @@ async function fixture(page, server, errors, remotes = []) {
         const file = new URL(request.url()).pathname;
         if (file === "/") return request.respond({contentType: "text/html", body: fs.readFileSync(path.join(assets, "index.html"))});
         if (file === "/assets/socket.io.js") return request.respond({contentType: "text/javascript", body: ""});
+        if (/^\/assets\/(screensaver-engine|animals\/[\w-]+)\.svg$/.test(file)) {
+            return request.respond({contentType: "image/svg+xml", body: fs.readFileSync(path.join(assets, file.slice(8)))});
+        }
         if (/^\/assets\/[\w.-]+\.(js|css)$/.test(file)) {
             return request.respond({contentType: file.endsWith(".js") ? "text/javascript" : "text/css",
                 body: fs.readFileSync(path.join(assets, path.basename(file)))});
@@ -252,6 +255,30 @@ async function check(page, server) {
     await focused("require-manual-quit");
     assert(await page.$eval(".modal #require-manual-quit", el => el.checked));
     if (!server) await press("Down", "Down"); // Remote Mode and Shadow Mode.
+    await press("Down");
+    await focused("screensaver-minutes");
+    assert.strictEqual(await value(".modal #screensaver-minutes"), "5");
+    await press("Left", "Left");
+    assert.strictEqual(await value(".modal #screensaver-minutes"), "0");
+    await press("Right");
+    await focused("screensaver-preview");
+    // The fixture has no covers, so Preview should draw the animal passengers.
+    await page.evaluate(() => {
+        poll(["A"]);
+        poll(["A"]);
+        poll();
+    });
+    assert(await page.$("#screensaver"), "Holding the Preview press should not immediately wake the menu");
+    assert(await page.$eval("#screensaver", canvas => canvas.clientWidth === innerWidth &&
+        canvas.clientHeight === innerHeight && canvas.getContext("2d").getImageData(1, 1, 1, 1).data[2] > 0));
+    await press("B");
+    assert.strictEqual(await page.$("#screensaver"), null);
+    await focused("screensaver-preview");
+    assert.strictEqual(await value(".modal #screensaver-minutes"), "0", "Waking should preserve the unsaved selection");
+    assert.strictEqual(await page.evaluate(() => screensaverIdleMinutes()), 5);
+    await new Promise(resolve => setTimeout(resolve, 300)); // Wake guard also absorbs synthesized keys.
+    await press("Left");
+    await focused("screensaver-minutes");
     await press("Down"); // Both empty TV menus are disabled.
     await focused("windowed-checkbox");
     await press("Down", "Down", "A", "Down");
@@ -271,6 +298,7 @@ async function check(page, server) {
     await focused("power-options");
     assert.deepStrictEqual(await selected(), start);
     assert.strictEqual(await page.evaluate(() => requireManualQuitBeforeSwitching()), false, "Back must discard the edit");
+    assert.strictEqual(await page.evaluate(() => screensaverIdleMinutes()), 5, "Back must discard the screensaver edit");
     await press("L", "A", "Down", "Down", "Down");
     await focused("save-input");
     await press("A", "A", "B");

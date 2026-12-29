@@ -1502,7 +1502,7 @@ async function run() {
         assert.strictEqual(await page.$("#settings-form #back-to-power-options"), null);
         assert.deepStrictEqual(await page.$$eval("#settings-form h3, #settings-form input[type='checkbox'], #settings-form button",
             controls => controls.map(el => el.matches("input") ? el.id : el.textContent.trim())), [
-            "Browser", "classic-view", "require-manual-quit", "remote-mode-checkbox", "shadow-mode",
+            "Browser", "classic-view", "require-manual-quit", "remote-mode-checkbox", "shadow-mode", "Preview",
             "System", "windowed-checkbox", "dedicated-menu-window", "motion-detect-game-checkbox", "Update"
         ]);
         assert.strictEqual(await page.$eval("#require-manual-quit", el => el.closest("label").textContent.trim()), "Require Quit");
@@ -1516,17 +1516,22 @@ async function run() {
         assert.strictEqual(await page.$eval("#require-manual-quit", el => el.checked), false);
         assert.strictEqual(await page.$eval("#remote-mode-checkbox", el => el.closest("label").textContent.trim()), "Remote Mode");
         assert.strictEqual(await page.$eval("#shadow-mode", el => el.closest("label").textContent.trim()), "Shadow Mode");
+        assert.deepStrictEqual(await page.$$eval("#screensaver-minutes option", options => options.map(o => o.text)),
+            ["Off", "1 Minute", "5 Minutes", "10 Minutes", "15 Minutes", "30 Minutes"]);
+        assert.strictEqual(await page.$eval("#screensaver-minutes", el => el.value), "5");
         async function editBothScopes() {
             await page.click("#require-manual-quit");
             await page.click("#classic-view");
             await page.click("#remote-mode-checkbox");
             await page.click("#shadow-mode");
+            await page.select("#screensaver-minutes", "10");
             await page.click("#windowed-checkbox");
         }
         const browserPreferences = () => page.evaluate(() => [isBookshelfView(), requireManualQuitBeforeSwitching(),
             remoteModeAppliesToSystem("media"), shadowModeEnabled()]);
         await editBothScopes();
         assert.deepStrictEqual(await browserPreferences(), [true, false, false, false]);
+        assert.strictEqual(await page.evaluate(() => screensaverIdleMinutes()), 5);
         await dismissSettings();
         await page.reload();
         await page.waitForSelector("#systems.bookshelf");
@@ -1541,6 +1546,7 @@ async function run() {
         await page.waitForFunction(() => Array.from(document.querySelectorAll(".toast"))
             .some(toast => toast.textContent === "Could not update settings"));
         assert.deepStrictEqual(await browserPreferences(), [true, false, false, false]);
+        assert.strictEqual(await page.evaluate(() => screensaverIdleMinutes()), 5, "A rejected Update should keep the saved delay");
         assert.strictEqual(stationSettings.windowed, false);
         assert.deepStrictEqual(stationUpdates, [{windowed: true}]);
         rejectSettingsSave = false;
@@ -1576,10 +1582,13 @@ async function run() {
         assert.strictEqual(await page.$eval("#require-manual-quit", el => el.checked), true);
         assert.strictEqual(await page.$eval("#remote-mode-checkbox", el => el.checked), true);
         assert.strictEqual(await page.$eval("#shadow-mode", el => el.checked), true);
+        assert.strictEqual(await page.$eval("#screensaver-minutes", el => el.value), "10", "Saved delay survives a reload");
         assert.strictEqual(await page.$eval("#windowed-checkbox", el => el.checked), true);
         await page.click("#shadow-mode");
+        await page.select("#screensaver-minutes", "0");
         await page.click("#update-settings-button");
         assert.deepStrictEqual(await browserPreferences(), [false, true, true, false]);
+        assert.strictEqual(await page.evaluate(() => screensaverIdleMinutes()), 0);
         await page.click("#require-manual-quit");
         await page.click("#classic-view");
         await page.click("#remote-mode-checkbox");

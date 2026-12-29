@@ -111,12 +111,22 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
         return result;
     }
 
-    // Only share the catalog identity. A paused game keeps its marker until
-    // the worker exits. The token and controller settings stay private.
+    // Advertise a handoff only after an explicit Home. The owner token and
+    // controller settings never go into the public game marker.
     function currentGame() {
         if (!active || !active.ready) return null;
         const {system, game, parents} = active.item;
-        return {system, game, parents};
+        const gameInfo = {system, game, parents};
+        if (active.available) Object.assign(gameInfo, {available: true, sessionId: active.id});
+        return gameInfo;
+    }
+    function setAvailable(session, available) {
+        if (!!session.available === available) return;
+        session.available = available;
+        // Discard stale claims and guest reconnects from the last time this
+        // game was played, even when the same owner resumes multiple times.
+        if (available) session.id = randomBytes(12).toString("hex");
+        onGameChanged(currentGame());
     }
 
     function send(session, type, data) {
@@ -250,7 +260,7 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
         clearTimeout(session.deadline);
         session.deadline = setTimeout(() => stop(session, "Shadow Launch timed out."), ms);
     }
-    function detach(session) {
+    function detach(session, offer = false) {
         if (session.closing) return;
         if (session.watching) {
             session.watching = false;
@@ -258,6 +268,7 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
             send(session, "home");
             stopClock(session);
         }
+        if (offer) setAvailable(session, true);
         // Home can stay paused while the owner's menu remains connected.
         if (!session.socket) expire(session, grace);
         else if (session.ready) clearTimeout(session.deadline);
@@ -315,7 +326,7 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
                 } else if (type === "pointer" && session.watching && session.socket) {
                     (session.socket.volatile || session.socket).emit("shadow-pointer", data);
                 } else if (type === "home" && session.watching) {
-                    detach(session);
+                    detach(session, true);
                     if (session.socket) session.socket.emit("shadow-home");
                 } else if (type === "ended") stop(session, data);
             });
@@ -344,7 +355,8 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
             const {system, game, parents = []} = request.next || {};
             const next = {system, game, parents};
             const switchError = () => {
-                if (active !== session || session.socket !== socket || !session.ready || session.closing || session.watching) {
+                if (active !== session || session.socket !== socket || session.token !== request.token ||
+                    !session.ready || session.closing || session.watching) {
                     return "The shadow session changed. Reopen Shadow Launch to check.";
                 }
                 return launchError(next);
@@ -363,20 +375,29 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
     async function start(socket, request) {
         const {token, system, game, parents = [], resumeOnly} = request;
         if (typeof token !== "string" || token.length < 22 || token.length > 128) return {error: "Invalid Shadow Launch session."};
+        const claim = request.claim === true;
+        if (claim && (!active || !active.available || active.closing || resumeOnly !== true || request.join ||
+            request.sessionId !== active.id || token === active.id || !sameGame(active.item, request))) {
+            return {error: "This shadow game is no longer available to resume.", missing: true};
+        }
         if (request.join === true) return join(socket, request);
         if (active && active.guests.has(socket)) return {error: "Leave the shadow game first."};
-        if (resumeOnly && (!active || active.token !== token)) return {error: "This shadow game has ended.", missing: true};
+        if (!claim && resumeOnly && (!active || active.token !== token)) return {error: "This shadow game has ended.", missing: true};
         if (active) {
             const session = active;
-            if (session.token !== token) return {error: "Another player is using Shadow Launch."};
+            if (!claim && session.token !== token) return {error: "Another player is using Shadow Launch."};
             if (session.closing) return {error: "The shadow game is closing."};
             if (!resumeOnly && !sameGame(session.item, request)) return {error: "Quit your shadow game first."};
             if (session.socket && session.socket !== socket) {
                 detach(session);
                 session.socket.emit("shadow-ended");
             }
+            // Reserve P1 before any await. A racing resume cannot take this
+            // slot, and the old owner's token can no longer quit the game.
+            session.token = token;
             session.socket = socket;
             session.rejoined = false;
+            setAvailable(session, false);
             if (session.ready && !session.watching) expire(session, 30000);
             await session.pending;
             return {ok: true, ...playerProfile(session, 0)};
@@ -439,6 +460,7 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
             if (!owns() || active.watching || !request || request.token !== active.token) return;
             const session = active;
             clearTimeout(session.deadline);
+            setAvailable(session, false);
             session.watching = true;
             send(session, "watch", {waitForVideo: true});
             // Already-open clients from before the video acknowledgment.
@@ -468,7 +490,7 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
         socket.on("shadow-home", request => {
             const guest = joined();
             if (guest && request && guest.token === request.token) leave(active, guest);
-            else if (owns() && request && request.token === active.token) detach(active);
+            else if (owns() && request && request.token === active.token) detach(active, !request.interrupted);
         });
         socket.on("shadow-quit", (request, ack) => {
             const reply = typeof ack === "function" ? ack : () => {};
