@@ -3209,8 +3209,8 @@ async function syncMenuInput() {
 }
 
 // Resolve all paths and commands from this station's catalog. A remote player
-// can only request an item and an attachment, never supply a file or command.
-async function resolveShadowGame({system, game, parents, extension}) {
+// can request an item and saved profiles, never supply a file or command.
+async function resolveShadowGame({system, game, parents, extension, profileNames}) {
     if( sambaOn && system !== "steam" ) await refreshSambaLaunchData();
     const invalid = isInvalidGame(system, game, parents);
     if( invalid ) throw new Error(invalid);
@@ -3250,10 +3250,19 @@ async function resolveShadowGame({system, game, parents, extension}) {
     }
     const args = emulatorArguments(metadata, launchRom, generateGameDir(system, game, parents),
         save, path.join(save, SCREENSHOTS_DIR));
-    // Snapshot this station's saved keyboard layout for the whole session.
+    // Snapshot the same named profiles as a regular launch. Never write the
+    // host emulator configuration or accept a binding object from a viewer.
     const profiles = await fsExtra.readJson(EZ_CONTROL_PATH).catch(() => null);
     const keyboardProfile = profiles && profiles["Virtual Keyboard"];
-    return {system, rom, metadata, save, args, extension, keyboardProfile, sourceHome: desktopHome};
+    const controllerProfiles = (profileNames || []).map(name => {
+        if( !name || !profiles || !Object.prototype.hasOwnProperty.call(profiles, name) ) return null;
+        const profile = profiles[name];
+        return profile && typeof profile === "object" && !Array.isArray(profile) ? profile : null;
+    });
+    const extensions = system === "wii" ? controllerProfiles.map(profile => profile &&
+        (profile.noExtension ? "None" : profile.nunchuk ? "Nunchuk" : "Classic")) : undefined;
+    if( extensions && extensions[0] ) extension = extensions[0];
+    return {system, rom, metadata, save, args, extension, extensions, keyboardProfile, controllerProfiles, sourceHome: desktopHome};
 }
 
 // Only wait for the menu snapshot, never for the transition to finish. The

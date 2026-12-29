@@ -12,38 +12,73 @@ const {inputNames} = require("../src/lib/x11map");
 const {prepareShadowControls, createShadowControls, shadowPadKeys, shadowPlayerCounts} = require("../src/lib/shadow-controls");
 
 async function dolphinProfiles(root) {
+    const {inheritSettings} = require("../src/lib/shadow-preferences");
     const worker = await fs.readFile(require.resolve("../src/lib/shadow-worker"), "utf8");
     const prepare = vm.runInNewContext("(" + worker.slice(worker.indexOf("async function prepareDolphin("),
         worker.indexOf("async function launchSteam(")) + ")", {
-        fs, path, shadowPadKeys, translateEzKey, readEzNativeIni, run: async () => ({stdout: "/title/00010000/01234567/data"})
+        fs, path, shadowPadKeys, translateEzKey, readEzNativeIni, inheritSettings,
+        run: async () => ({stdout: "/title/00010000/01234567/data"})
     });
-    for (const extension of [undefined, "Classic", "Nunchuk", "None"]) {
+    const mixed = ["Classic", "None", "Nunchuk", "None\nDevice = physical"];
+    for (const [extension, extensions] of [[undefined], ["Classic"], ["Nunchuk"], ["None"], ["Nunchuk", mixed]]) {
         const system = extension ? "wii" : "ngc";
-        const home = path.join(root, extension || "gc");
+        const home = path.join(root, extensions ? "mixed" : extension || "gc");
         const metadata = require("../systems/" + system + "/metadata.json");
-        const sourceHome = path.join(home, "original");
+        const sourceHome = home + "-original";
+        const source = path.join(sourceHome, ".config/dolphin-emu");
         const preference = extension === "Classic" ? "False" : "True";
-        if (extension !== "None") await fs.outputFile(path.join(sourceHome, ".config/dolphin-emu/Dolphin.ini"),
-            "[Core]\nCPUThread = " + preference + "\nGCIFolderAPathOverride = /tv/save\n");
-        await prepare({system, metadata, extension, sourceHome, rom: "/test/game"},
-            {HOME: home, XDG_CONFIG_HOME: path.join(home, "config"), XDG_DATA_HOME: path.join(home, "data")});
+        const main = "[Core]\nCPUThread = " + preference + "\nGCIFolderAPathOverride = /tv/save\n" +
+            "SIDevice0 = 0\nGFXBackend = Vulkan\nOverclock = 1.25\nAudioStretch = True\n" +
+            "[DSP]\nVolume = 73\nBackend = ALSA\n[Interface]\nConfirmStop = True\nOnScreenDisplayMessages = False\n" +
+            "[Display]\nFullscreen = True\n[Analytics]\nEnabled = True\n";
+        const graphics = "[Hardware]\nAdapter = 2\n[Settings]\nAspectRatio = 3\nInternalResolution = 2\n" +
+            "MSAA = 0x00000004\nDumpPath = /tv/dumps\nDumpTextures = True\nDriverLibName = /tv/driver.so\n" +
+            "[Enhancements]\nDisableCopyFilter = True\nMaxAnisotropy = /bad/value\n[Hacks]\nEFBScaledCopy = False\n";
+        if (extension !== "None") {
+            await fs.outputFile(path.join(source, "Dolphin.ini"), main);
+            await fs.outputFile(path.join(source, "GFX.ini"), graphics);
+        }
+        const spec = {system, metadata, extension, extensions, sourceHome, rom: "/test/game"};
+        const env = {HOME: home, XDG_CONFIG_HOME: path.join(home, "config"), XDG_DATA_HOME: path.join(home, "data")};
+        await assert.rejects(prepare(spec, {...env, XDG_CONFIG_HOME: path.dirname(source)}), /private/);
+        await prepare(spec, env);
         const read = file => readEzNativeIni(fs.readFileSync(path.join(home, "config/dolphin-emu", file + ".ini"), "utf8"),
             false, " = ").values;
         const pads = read(extension ? "WiimoteNew" : "GCPadNew");
-        assert.strictEqual(read("Dolphin").Core.CPUThread, extension === "None" ? undefined : preference);
-        assert.strictEqual(read("Dolphin").Core.GCIFolderAPathOverride, undefined);
+        const dolphin = read("Dolphin");
+        assert.strictEqual(dolphin.Core.CPUThread, extension === "None" ? undefined : preference);
+        assert.strictEqual(dolphin.Core.GCIFolderAPathOverride, undefined);
+        assert.strictEqual(dolphin.Core.GFXBackend, undefined);
+        assert.strictEqual(dolphin.Display, undefined);
+        assert.strictEqual(dolphin.Interface.ConfirmStop, "False");
+        assert.strictEqual(dolphin.Analytics.Enabled, "False");
+        if (extension) assert.strictEqual(dolphin.Core.SIDevice0, undefined);
+        if (extension !== "None") {
+            assert.strictEqual(dolphin.Core.Overclock, "1.25");
+            assert.strictEqual(dolphin.Core.AudioStretch, "True");
+            assert.strictEqual(dolphin.Interface.OnScreenDisplayMessages, "False");
+            assert.deepStrictEqual({...dolphin.DSP}, {Volume: "73"});
+            const gfx = read("GFX");
+            assert.strictEqual(gfx.Hardware, undefined);
+            assert.deepStrictEqual({...gfx.Settings}, {AspectRatio: "3", InternalResolution: "2", MSAA: "0x00000004"});
+            assert.deepStrictEqual({...gfx.Enhancements}, {DisableCopyFilter: "True"});
+            assert.strictEqual(gfx.Hacks.EFBScaledCopy, "False");
+            assert.strictEqual(await fs.readFile(path.join(source, "Dolphin.ini"), "utf8"), main);
+            assert.strictEqual(await fs.readFile(path.join(source, "GFX.ini"), "utf8"), graphics);
+        } else assert(!await fs.pathExists(path.join(home, "config/dolphin-emu/GFX.ini")));
         assert.strictEqual(read("Hotkeys").Hotkeys["General/Take Screenshot"], "equal");
         const used = new Set();
         for (let i = 0; i < 4; i++) {
             const pad = pads[metadata.config.controllers[i]];
             assert.strictEqual(pad.Device, "XInput2/0/Virtual core pointer");
             if (extension) {
+                const attachment = extensions && i < 3 ? extensions[i] : extension;
                 assert.strictEqual(pad.Source, "1");
-                assert.strictEqual(pad.Extension, extension);
-                assert.strictEqual(!!pad["Nunchuk/Buttons/C"], extension === "Nunchuk");
-                assert.strictEqual(!!pad["Classic/Buttons/A"], extension === "Classic");
-                assert.strictEqual(!!pad["IR/Left"], extension !== "Classic");
-            } else assert.strictEqual(read("Dolphin").Core["SIDevice" + i], "6");
+                assert.strictEqual(pad.Extension, attachment);
+                assert.strictEqual(!!pad["Nunchuk/Buttons/C"], attachment === "Nunchuk");
+                assert.strictEqual(!!pad["Classic/Buttons/A"], attachment === "Classic");
+                assert.strictEqual(!!pad["IR/Left"], attachment !== "Classic");
+            } else assert.strictEqual(dolphin.Core["SIDevice" + i], "6");
             for (const [name, key] of Object.entries(pad)) {
                 if (!name.includes("/")) continue;
                 assert(key && key !== "equal" && !used.has(key), "duplicate or missing " + name + " on " + system);
@@ -203,7 +238,8 @@ async function inputs() {
         child.stdin.end = () => child.emit("exit", 0);
         return child;
     }
-    const open = (system, keyboardProfile) => createShadowControls({system, keyboardProfile, env, spawn, onHome: () => homes++});
+    const open = (system, keyboardProfile, controllerProfiles) =>
+        createShadowControls({system, keyboardProfile, controllerProfiles, env, spawn, onHome: () => homes++});
     assert.throws(() => createShadowControls({env: {...env, DISPLAY: ":0"}, spawn}), /private display/);
     assert.throws(() => createShadowControls({env: {DISPLAY: ":207"}, spawn}), /private display/);
     let controls = open("snes");
@@ -330,6 +366,43 @@ async function inputs() {
     controls = open("snes", {A: "key(66),key(49)", Screenshot: "key(44)"});
     checkKeys([66, 49, 44], ["x", "equal"]);
     checkKeys([88, 187], []);
+    controls.close();
+
+    // The same incoming key can have a different purpose on each private port.
+    const players = shadowPadKeys("ngc");
+    controls = open("ngc", {A: "key(88)", B: "key(90)"}, [
+        {A: "key(90)", B: "key(88)", Screenshot: "key(44)"},
+        {A: "key(65)", B: "key(90)", Screenshot: "key(54)"},
+        {A: "button(1)-057e-0330", B: "", Screenshot: "key(187)"}
+    ]);
+    checkKeys([90, 88, 44], ["x", "z", "equal"]);
+    for (const down of [true, false]) {
+        input("buttons", {controllerNum: 1, buttons: [90, 54], down});
+        input("buttons", {controllerNum: 2, buttons: [90], down});
+    }
+    assert.deepStrictEqual(commands.splice(0), ["keydown", "keyup"].flatMap(event =>
+        [1, 2].map(index => event + " --delay 0 " + inputNames[players[index].B])));
+    controls.close();
+
+    // The virtual device uses button/axis indices. An already mapped physical
+    // event should bypass this translation, even on a mixed-device profile.
+    controls = open("ngc", null, [{
+        A: "button(1)-0003-0003,button(2)-057e-0330", B: "button(0)-0003-0003",
+        X: "", Y: "button(1)-0003-0003", "Axis X-": "axis(2+)-0003-0003", "Axis X+": "axis(2-)-0003-0003"
+    }]);
+    pad(0x130, true);
+    pad(0x133, true);
+    input("gamepad", {profileMapped: true, event: {type: 1, code: 0x130, value: 1}});
+    pad(0x131, true);
+    pad(0x131, false);
+    controls.release();
+    assert.deepStrictEqual(commands.splice(0), ["keydown --delay 0 z", "keydown --delay 0 x", "keydown --delay 0 a",
+        "keyup --delay 0 a", "keyup --delay 0 z", "keyup --delay 0 x"]);
+    pad(3, 128, 3);
+    pad(3, -128, 3);
+    pad(3, 0, 3);
+    assert.deepStrictEqual(commands.splice(0), ["keydown --delay 0 j", "keyup --delay 0 j",
+        "keydown --delay 0 l", "keyup --delay 0 l"]);
     controls.close();
     for (const system of ["browser", "media", "scummvm", "undertale"]) {
         controls = open(system);

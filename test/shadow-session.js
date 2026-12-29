@@ -202,8 +202,13 @@ function targetWithoutToken() {
 
 async function multiplayer() {
     const workers = [], launches = [], times = [];
+    const portProfiles = [{A: "key(70)"}, {A: "button(1)-057e-0330"}];
     const manager = createShadowSession({
-        tvSystem: () => "gba", busy: () => false, resolve: async item => item,
+        tvSystem: () => "gba", busy: () => false, resolve: async item => {
+            if (!item.profileNames) return item;
+            assert.deepStrictEqual(item.profileNames, ["First", "Second", null, null]);
+            return {...item, controllerProfiles: portProfiles};
+        },
         recordLaunch: async item => launches.push(item), recordTime: async item => times.push(item),
         guestTimeout: 100,
         worker() {
@@ -230,7 +235,9 @@ async function multiplayer() {
         assert.strictEqual(manager.playerCounts.wii, 4);
         assert((await join(two, 2)).missing);
         assert(!manager.running());
-        assert((await owner.request("shadow-start", target)).ok);
+        const start = await owner.request("shadow-start", {...target,
+            profileNames: ["First", "Second", {A: "key(67)"}, null, "Fifth"], padProfile: {A: "key(67)"}});
+        assert.deepStrictEqual(start, {ok: true, padProfile: portProfiles[0]});
         owner.send("shadow-watch", {token, waitForVideo: true});
         assert((await join(two, 2)).missing, "no guests before the first frame");
         owner.send("shadow-playing", {token});
@@ -243,7 +250,7 @@ async function multiplayer() {
         const second = await join(two, 2, {previousPlayer: 3, player: 3});
         const {sessionId} = second;
         assert(sessionId && sessionId !== token);
-        assert.deepStrictEqual(second, {ok: true, player: 1, sessionId});
+        assert.deepStrictEqual(second, {ok: true, player: 1, sessionId, padProfile: portProfiles[1]});
         assert.deepStrictEqual(await join(two, 2), second);
         assert((await join(two, 3)).error, "one pad per device");
         assert((await join(three, 2)).error, "an active guest token cannot occupy multiple slots");
@@ -291,9 +298,18 @@ async function multiplayer() {
         two.send("shadow-input", {path: "/screencast/buttons", body: {buttons: [27, 187], down: true}});
         await two.request("shadow-input", {path: "/screencast/pointer", body: {button: "left", down: true}});
         assert.strictEqual(sent("input").length, 0);
-        owner.send("shadow-input", packet(3));
-        for (const guest of [two, three, four]) guest.send("shadow-input", packet(0));
-        assert.deepStrictEqual(sent("input"), [packet(0), packet(1), packet(2), packet(3)]);
+        // Preserve the viewer's physical mapping flag while assigning the
+        // correct port. Ignore non-boolean values and client-supplied profiles.
+        const mapped = packet(3);
+        Object.assign(mapped.body, {profileMapped: true, padProfile: {A: "key(42)"}});
+        owner.send("shadow-input", mapped);
+        const unmapped = packet(0);
+        unmapped.body.profileMapped = "false";
+        two.send("shadow-input", unmapped);
+        for (const guest of [three, four]) guest.send("shadow-input", packet(0));
+        const expected = packet(0);
+        expected.body.profileMapped = true;
+        assert.deepStrictEqual(sent("input"), [expected, packet(1), packet(2), packet(3)]);
 
         const keyboard = (controllerNum, buttons) => ({path: "/screencast/buttons", body: {controllerNum, buttons, down: true}});
         owner.send("shadow-input", keyboard(3, [37]));
@@ -341,7 +357,7 @@ async function multiplayer() {
         watch(four, 4);
         owner.send("disconnect");
         assert.deepStrictEqual(four.events.slice(-1)[0], ["shadow-ended", {}]);
-        assert((await owner.request("shadow-start", {token, resumeOnly: true})).ok);
+        assert.deepStrictEqual(await owner.request("shadow-start", {token, resumeOnly: true, profileNames: ["Changed"]}), start);
         owner.send("shadow-watch", {token});
         assert((await join(five, 5)).ok);
         assert((await owner.request("shadow-quit", {token})).ok);
@@ -584,8 +600,18 @@ async function resolveCatalog() {
         const spec = await state.resolveShadowGame(request);
         assert(!spec.keyboardProfile);
         const profile = {A: "key(66)", Up: "key(73)"};
-        await fs.writeJson(state.EZ_CONTROL_PATH, {"Virtual Keyboard": profile, Other: {A: "key(65)"}});
+        const mapped = [{A: "key(65)", nunchuk: true}, {noExtension: true, nunchuk: true}, {A: "button(0)-0003-0003"}];
+        await fs.writeJson(state.EZ_CONTROL_PATH, {"Virtual Keyboard": profile, Other: mapped[0],
+            Remote: mapped[1], Classic: mapped[2]});
         assert.deepStrictEqual((await state.resolveShadowGame({...request, keyboardProfile: {A: "key(90)"}})).keyboardProfile, profile);
+        entries.wii = entries.snes;
+        const wii = await state.resolveShadowGame({...request, system: "wii",
+            profileNames: ["Other", "Remote", "Classic", "missing"], controllerProfiles: [{A: "key(70)"}]});
+        assert.deepStrictEqual(wii.controllerProfiles, mapped.concat(null));
+        assert.deepStrictEqual(wii.extensions, ["Nunchuk", "None", "Classic", null]);
+        assert.strictEqual(wii.extension, "Nunchuk");
+        assert.deepStrictEqual(wii.keyboardProfile, profile);
+        assert.deepStrictEqual((await state.resolveShadowGame({...request, profileNames: ["constructor", "__proto__"]})).controllerProfiles, [null, null]);
         assert.strictEqual(spec.metadata.command, process.execPath);
         assert.strictEqual(spec.save, save);
         assert.deepStrictEqual(spec.args, ["-sramdir", save, "-sshotdir", save + "/screenshots/", "-fullscreen", spec.rom]);

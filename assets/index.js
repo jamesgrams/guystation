@@ -5844,11 +5844,21 @@ function shadowLaunchTarget(row) {
         game: decodeURIComponent(row.getAttribute("data-game")),
         parents: parentsStringToArray(row.getAttribute("data-parents") || "")
     };
-    // Read the local preference without applying EZ Config to the TV's emulator.
-    if( target.system === "wii" ) {
+    // The server resolves these names once, without applying EZ Config to the TV.
+    if( !["browser", "media", "steam"].includes(target.system) ) {
         var profiles = getCurrentAutoloadProfiles();
-        var profile = profiles && profiles[0] && profiles[0].profile;
-        if( profile ) target.extension = profile.noExtension ? "None" : profile.nunchuk ? "Nunchuk" : "Classic";
+        if( profiles ) {
+            var names = [];
+            for( var i = 0; i < (shadowPlayerCounts[target.system] || 1); i++ ) {
+                if( profiles[i] && profiles[i].name ) names[i] = profiles[i].name;
+            }
+            if( names.length ) target.profileNames = names;
+            // Older saved selections can contain just the attachment and no profile name.
+            var profile = profiles[0] && profiles[0].profile;
+            if( target.system === "wii" && profile && !names[0] ) {
+                target.extension = profile.noExtension ? "None" : profile.nunchuk ? "Nunchuk" : "Classic";
+            }
+        }
     }
     return target;
 }
@@ -6053,6 +6063,7 @@ function openShadowLaunch(row, automatic, quitOnly) {
                 if( !guest && (!resumeOnly || (reply && reply.missing)) ) rememberShadowSession(null);
                 return fail(reply && reply.error || "Could not start Shadow Launch");
             }
+            viewer.padProfile = reply.padProfile;
             if( guest ) {
                 // A guest may rejoin this instance only. Never save an owner token for a guest.
                 target.sessionId = reply.sessionId;
@@ -9715,6 +9726,83 @@ function makeRequest(type, url, parameters, callback, errorCallback, useFormData
     }
 }
 
+// A Shadow emulator cannot see the viewer's physical pad. Translate its EZ
+// profile here, where we know which browser button or axis the device exposed.
+function shadowPhysicalPad(pad, profile, overrides, layout) {
+    if( !isLocalTvController(pad) ) return null;
+    var ids = /Vendor:\s*(\w+)\s+Product:\s*(\w+)/i.exec(pad.id) || /^([\da-f]{1,4})-([\da-f]{1,4})-/i.exec(pad.id);
+    var device = ids && ids.slice(1).map(id => id.padStart(4, "0").toLowerCase()).join("-");
+    if( !device && /Nintendo Wii Remote Pro Controller/i.test(pad.id) ) device = "057e-0330";
+    var buttons = Object.values(PADCODES).slice(0, -2); // Last two entries are the touch sticks.
+    var axes = Object.values(AXISCODES);
+    var names = EZ_EMULATOR_CONFIG_BUTTONS.slice(0, -1); // Screenshot is keyboard-only.
+    names.splice(10, 0, "Home");
+    var found = false, priorities = new Map(), outputs = new Map();
+    for( var [index, name] of names.entries() ) {
+        var axis = index - buttons.length;
+        var target = axis < 0 ? String(index) : "a" + Math.floor(axis / 2);
+        var sign = axis < 0 ? "" : name.slice(-1);
+        var sources = [];
+        var priority = 0;
+        if( name !== "Home" && typeof profile[name] === "string" ) {
+            priority = 1;
+            for( var binding of parseEzButtonString(profile[name]) ) {
+                if( binding.type !== "button" && binding.type !== "axis" ) continue;
+                if( binding.vendor ) {
+                    var id = (binding.vendor + "-" + binding.product).toLowerCase();
+                    if( id === "0003-0003" || id !== device ) continue;
+                }
+                var source = pad.mapping === "standard" && binding.chrome || binding.button;
+                if( !/^\d+[+-]?$/.test(source) ) continue;
+                sources.push(source);
+                found = true;
+            }
+        }
+        // Explicit virtual remaps take priority over EZ Config. An omitted
+        // control keeps its default, while a cleared control stays unbound.
+        if( overrides[target] !== undefined ) {
+            priority = 2;
+            sources = [String(overrides[target]).replace(/^a/, "") + sign];
+        } else if( !priority ) {
+            sources = [axis < 0 ? Object.keys(layout).find(key => layout[key] === index) || target : target.slice(1) + sign];
+        }
+        if( name === "Home" ) priority = 3;
+        if( !outputs.has(target) ) outputs.set(target, {
+            type: axis < 0 ? 1 : 3, code: axis < 0 ? buttons[index] : axes[Math.floor(axis / 2)], sources: [], value: 0
+        });
+        for( var input of sources ) {
+            priorities.set(input, Math.max(priorities.get(input) || 0, priority));
+            outputs.get(target).sources.push({input, sign, priority});
+        }
+    }
+    if( !found ) return null; // Keyboard, virtual controller or a different physical device.
+    for( var output of outputs.values() ) {
+        output.sources = output.sources.filter(source => source.priority === priorities.get(source.input));
+    }
+    // Combine multiple bindings so releasing one source doesn't drop an
+    // action another source still holds. Update both halves of a stick at once.
+    var levels = new Map();
+    return function(input, value, controllerNum) {
+        if( input.startsWith("a") ) {
+            levels.set(input.slice(1) + "-", Math.max(0, -value));
+            levels.set(input.slice(1) + "+", Math.max(0, value));
+        } else levels.set(input, value ? MAX_JOYSTICK_VALUE : 0);
+        for( var output of outputs.values() ) {
+            var low = 0, high = 0;
+            for( var source of output.sources ) {
+                var level = levels.get(source.input) || 0;
+                if( source.sign === "-" ) low = Math.max(low, level);
+                else high = Math.max(high, level);
+            }
+            var next = output.type === 3 ? high - low : Number(high >= AXIS_MIN_TO_BE_BUTTON * MAX_JOYSTICK_VALUE);
+            if( output.value === next ) continue;
+            output.value = next;
+            sendRTCMessage({path: "/screencast/gamepad", body: {controllerNum, profileMapped: true,
+                event: {type: output.type, code: output.code, value: next}, counter: screencastCounter++, timestamp: Date.now()}});
+        }
+    };
+}
+
 /**
  * Send screencast buttons to a server from a client gamepad (not the virtual gamepad).
  * This function translates the client gamepad button with the button mapping.
@@ -9731,9 +9819,25 @@ function sendButtonsToServer( clientButton, down, clientControllerNum, actualCon
     // i is the client controller button
     var slot = screencastPadSlots.indexOf(actualControllerNum);
     var screencastControllerMap = screencastControllerMaps[slot] || screencastControllerMaps[actualControllerNum] || [];
+    var switchMap = switch2ScreencastButtonMaps.get(actualControllerNum);
+    if( shadowViewer && shadowViewer.padProfile ) {
+        // The departing pad may already be absent from getGamepads() when
+        // we release its held inputs, so keep the map until the slot is freed.
+        if( shadowViewer.padIndex !== actualControllerNum ) {
+            shadowViewer.padIndex = actualControllerNum;
+            shadowViewer.mapPad = shadowPhysicalPad(getClientGamepads()[actualControllerNum],
+                shadowViewer.padProfile, screencastControllerMap, switchMap || {});
+        }
+        if( shadowViewer.mapPad ) {
+            var input = String(clientButton);
+            if( /[+-]$/.test(input) ) return; // The full axis event follows.
+            var value = input.startsWith("a") ? gamepadAxisLastValues[actualControllerNum][input.slice(1)] :
+                down !== undefined ? down : gamepadButtonsDown[actualControllerNum][input];
+            return shadowViewer.mapPad(input, value, clientControllerNum);
+        }
+    }
     var scMapKeys = Object.keys(screencastControllerMap); // the keys here are the buttons for the fake controller created on the server, the values are the buttons on the client controller
     var serverButtonsForClientButton = scMapKeys.filter( el => screencastControllerMap[el] == clientButton );
-    var switchMap = switch2ScreencastButtonMaps.get(actualControllerNum);
     // Shadow uses the same virtual button labels as touch. Translate physical
     // positions only for defaults. Remapping A must not move Home or the D-pad.
     var fallback = shadowViewer && switchMap && switchMap[clientButton] !== undefined ? switchMap[clientButton] : clientButton;
@@ -9790,6 +9894,10 @@ function releaseScreencastPad(slot, index, disconnected) {
     }
     delete gamepadButtonsDown[index];
     delete gamepadAxisLastValues[index];
+    if( shadowViewer && shadowViewer.padIndex === index ) {
+        delete shadowViewer.padIndex;
+        delete shadowViewer.mapPad;
+    }
     if( disconnected ) {
         delete screencastPadSlots[slot];
         switch2ScreencastButtonMaps.delete(index);

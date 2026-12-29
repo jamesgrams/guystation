@@ -11,6 +11,7 @@ const {createShadowDesktop} = require("./shadow-desktop");
 const {prepareShadowControls, createShadowControls, shadowPadKeys} = require("./shadow-controls");
 const {translateEzKey} = require("./ez-bindings");
 const {readEzNativeIni} = require("./ez-config-files");
+const {inheritSettings} = require("./shadow-preferences");
 const run = promisify(execFile);
 const wait = promisify(setTimeout);
 
@@ -43,18 +44,40 @@ async function close(error) {
     process.exit(0);
 }
 
-async function prepareDolphin({system, extension = "Classic", metadata, rom, sourceHome}, env) {
+async function prepareDolphin({system, extension, extensions, metadata, rom, sourceHome}, env) {
     const wii = system === "wii";
     const config = path.join(env.XDG_CONFIG_HOME, "dolphin-emu");
-    const device = "Device = XInput2/0/Virtual core pointer";
-    const pad = [], ports = ["[Core]"];
-    // Use the station's threading preference without importing its controllers,
-    // save paths or graphics settings. Per-game compatibility overrides still win.
-    if (sourceHome) {
-        const ini = await fs.readFile(path.join(sourceHome, ".config/dolphin-emu/Dolphin.ini"), "utf8").catch(() => "");
-        const {Core} = readEzNativeIni(ini, false, " = ").values;
-        if (Core && /^(true|false)$/i.test(Core.CPUThread)) ports.push("CPUThread = " + Core.CPUThread);
+    const inPrivateHome = dir => path.resolve(dir).startsWith(path.resolve(env.HOME) + path.sep);
+    if (!path.isAbsolute(env.HOME) || (sourceHome && path.resolve(env.HOME) === path.resolve(sourceHome)) ||
+        !inPrivateHome(config) || (wii && !inPrivateHome(env.XDG_DATA_HOME))) {
+        throw new Error("Dolphin requires the private Shadow Launch home.");
     }
+    const device = "Device = XInput2/0/Virtual core pointer";
+    const pad = [];
+    // Snapshot emulation and picture preferences. Device selection, save paths,
+    // window geometry and rendering/audio backends belong to the private desktop.
+    async function inherit(file, config, groups) {
+        if (!sourceHome) return;
+        const text = await fs.readFile(path.join(sourceHome, ".config/dolphin-emu", file), "utf8").catch(() => "");
+        inheritSettings(config.values, readEzNativeIni(text, false, " = ").values, groups);
+    }
+    const main = readEzNativeIni("[Core]\n[Interface]\nConfirmStop = False\n[Analytics]\nPermissionAsked = True\nEnabled = False\n", false, " = ");
+    const gfx = readEzNativeIni("", false, " = ");
+    await inherit("Dolphin.ini", main, {
+        Core: "CPUThread CPUCore Fastmem AccurateCPUCache SyncOnSkipIdle SyncGPU MMU FPRF AccurateNaNs AccurateFmadds " +
+            "TimingVariance EmulationSpeed OverclockEnable Overclock SelectedLanguage OverrideRegionSettings " +
+            "DSPHLE AudioStretch AudioStretchMaxLatency AudioFillGaps AudioPreservePitch AudioBufferSize AudioLatency",
+        DSP: "Volume EnableJIT",
+        Interface: "OnScreenDisplayMessages"
+    });
+    await inherit("GFX.ini", gfx, {
+        Settings: "AspectRatio CustomAspectRatioWidth CustomAspectRatioHeight Crop wideScreenHack InternalResolution " +
+            "MaxInternalResolution MSAA SSAA FastDepthCalc SafeTextureCacheColorSamples EnableGPUTextureDecoding " +
+            "EnablePixelLighting DisableFog BackendMultithreading ShaderCompilationMode ShaderCache SaveTextureCacheToState",
+        Enhancements: "ForceTextureFiltering MaxAnisotropy OutputResampling ForceTrueColor DisableCopyFilter ArbitraryMipmapDetection",
+        Hacks: "EFBAccessEnable EFBAccessDeferInvalidation BBoxEnable ForceProgressive EFBToTextureEnable XFBToTextureEnable " +
+            "DeferEFBCopies ImmediateXFBEnable SkipDuplicateXFBs EFBScaledCopy EFBEmulateFormatChanges VertexRounding"
+    });
     if (wii) {
         const tool = path.join(path.dirname(metadata.command), "dolphin-emu-nogui");
         const {stdout} = await run(tool, ["--save-path=" + rom], {env, timeout: 10000});
@@ -66,14 +89,17 @@ async function prepareDolphin({system, extension = "Classic", metadata, rom, sou
         await fs.ensureDir(path.dirname(target));
         await fs.symlink(path.join(env.HOME, "nand-data"), target, "dir");
     }
+    const allowed = ["Classic", "Nunchuk", "None"];
+    const fallback = allowed.includes(extension) ? extension : "Classic";
     for (const [index, buttons] of shadowPadKeys(system, metadata).entries()) {
+        const attachment = Array.isArray(extensions) && allowed.includes(extensions[index]) ? extensions[index] : fallback;
         pad.push("[" + metadata.config.controllers[index] + "]", device);
-        if (wii) pad.push("Source = 1", "Extension = " + extension);
-        else ports.push("SIDevice" + index + " = 6"); // standard GameCube controller
+        if (wii) pad.push("Source = 1", "Extension = " + attachment);
+        else main.values.Core["SIDevice" + index] = 6; // standard GameCube controller
         for (const [control, binding] of Object.entries(metadata.config.controls)) {
             if (!buttons[control]) continue;
-            const keys = wii && extension !== "Classic" ? binding.nunchukKeys : binding.keys;
-            if (!keys || (extension === "None" && keys[1].startsWith("Nunchuk/"))) continue;
+            const keys = wii && attachment !== "Classic" ? binding.nunchukKeys : binding.keys;
+            if (!keys || (attachment === "None" && keys[1].startsWith("Nunchuk/"))) continue;
             // Dolphin uses XKeysymToString's canonical names for page keys.
             const code = buttons[control];
             const name = code === 33 ? "Prior" : code === 34 ? "Next" : translateEzKey(system, code, false);
@@ -82,8 +108,9 @@ async function prepareDolphin({system, extension = "Classic", metadata, rom, sou
     }
     await fs.outputFile(path.join(config, wii ? "WiimoteNew.ini" : "GCPadNew.ini"), pad.join("\n") + "\n");
     await fs.outputFile(path.join(config, "Hotkeys.ini"), "[Hotkeys]\n" + device + "\nGeneral/Take Screenshot = equal\n");
-    await fs.outputFile(path.join(config, "Dolphin.ini"), ports.join("\n") +
-        "\n[Interface]\nConfirmStop = False\n[Analytics]\nPermissionAsked = True\nEnabled = False\n");
+    await fs.outputFile(path.join(config, "Dolphin.ini"), main.stringify());
+    const graphics = gfx.stringify();
+    if (graphics) await fs.outputFile(path.join(config, "GFX.ini"), graphics);
 }
 
 async function launchSteam({engine, directory, runtime}, env) {
@@ -284,6 +311,7 @@ async function launch(spec) {
     if (closing) return;
     controls = createShadowControls({
         system: spec.engine || spec.system, metadata: spec.metadata, keyboardProfile: spec.keyboardProfile,
+        controllerProfiles: spec.controllerProfiles,
         env: desktop.env, onHome: () => send("home"), onError: close
     });
     if (spec.system === "media") await launchMedia(spec);

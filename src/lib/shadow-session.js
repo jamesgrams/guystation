@@ -133,6 +133,10 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
     function endGuests(session, error) {
         for (const guest of session.guests.values()) leave(session, guest, true, error);
     }
+    function playerProfile(session, player) {
+        const padProfile = session.controllerProfiles && session.controllerProfiles[player];
+        return padProfile ? {padProfile} : {};
+    }
     function join(socket, request) {
         const session = active;
         if (!session || session.closing || session.started == null || !sameGame(session.item, request) ||
@@ -142,7 +146,7 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
         if (socket === session.socket || request.token === session.token) return {error: "The owner is already playing."};
         const limit = shadowPlayerCounts[session.item.system] || 1;
         if (limit < 2) return {error: "This system only supports one shadow player."};
-        const reply = player => ({ok: true, player, sessionId: session.id});
+        const reply = player => ({ok: true, player, sessionId: session.id, ...playerProfile(session, player)});
         const existing = session.guests.get(socket);
         if (existing) {
             return existing.token === request.token ? reply(existing.peer.player) : {error: "This device has already joined."};
@@ -188,7 +192,9 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
         const event = message.body && message.body.event;
         if (!event || !Number.isInteger(event.code)) return;
         if (guest && (event.code === 0x13c || event.code === shadowKeys.Screenshot)) return;
-        send(session, "input", {path: message.path, body: {controllerNum, event}});
+        const body = {controllerNum, event};
+        if (message.body.profileMapped === true) body.profileMapped = true;
+        send(session, "input", {path: message.path, body});
     }
     function stopClock(session) {
         clearInterval(session.tick);
@@ -260,6 +266,7 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
         try {
             const spec = await resolve(session.item);
             if (session.closing) return;
+            session.controllerProfiles = spec.controllerProfiles;
             if (spec.system === "browser") {
                 if (!browserWorker) throw new Error("The station's Chrome window is unavailable.");
                 session.child = browserWorker();
@@ -372,7 +379,7 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
             session.rejoined = false;
             if (session.ready && !session.watching) expire(session, 30000);
             await session.pending;
-            return {ok: true};
+            return {ok: true, ...playerProfile(session, 0)};
         }
         const error = launchError(request);
         if (error) return {error};
@@ -383,6 +390,10 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
         if (system === "wii" && ["Nunchuk", "Classic", "None"].includes(request.extension)) {
             session.item.extension = request.extension;
         }
+        if (Array.isArray(request.profileNames)) {
+            session.item.profileNames = request.profileNames.slice(0, shadowPlayerCounts[system] || 1)
+                .map(name => typeof name === "string" ? name : null);
+        }
         session.pending = new Promise((accept, reject) => Object.assign(session, {accept, reject}));
         session.done = new Promise(done => {
             session.finish = reason => release(session, reason).then(done);
@@ -391,7 +402,7 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
         onLocksChanged(locks());
         launch(session);
         await session.pending;
-        return {ok: true};
+        return {ok: true, ...playerProfile(session, 0)};
     }
     function attach(socket) {
         const owns = () => active && active.socket === socket && active.ready && !active.closing;

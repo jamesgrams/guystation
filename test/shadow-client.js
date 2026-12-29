@@ -327,8 +327,9 @@ async function checkGuest(page, ready, events) {
     assert.deepStrictEqual(request, {system: "n64", game: "Party", parents: ["Group"], token: request.token,
         join: true, resumeOnly: false});
     assert.strictEqual(await page.evaluate(() => sessionStorage.guystationShadow), undefined);
-    await page.evaluate(() => started({ok: true, player: 3, sessionId: "match"}));
+    await page.evaluate(() => started({ok: true, player: 3, sessionId: "match", padProfile: {A: "key(88)"}}));
     await ready();
+    assert.deepStrictEqual(await page.evaluate(() => shadowViewer.padProfile), {A: "key(88)"});
     assert.strictEqual(await page.$eval(".modal #shadow-status", el => el.textContent), "Party · Player 4");
     assert.strictEqual(await page.$(".modal #shadow-quit"), null);
     assert(await page.$(".modal #shadow-leave"));
@@ -352,6 +353,7 @@ async function checkGuest(page, ready, events) {
         {...request, resumeOnly: true, previousPlayer: 3, sessionId: "match"}]);
     await page.evaluate(() => started({ok: true, player: 2, sessionId: "match"}));
     await ready();
+    assert.strictEqual(await page.evaluate(() => shadowViewer.padProfile), undefined, "Never keep the previous port's profile");
     assert.strictEqual(await page.$eval(".modal #shadow-status", el => el.textContent), "Party · Player 3");
     await page.evaluate(() => click(".modal #shadow-leave"));
     assert.deepStrictEqual((await events()).pop(), ["shadow-home", {token: request.token}]);
@@ -482,6 +484,20 @@ async function checkClient() {
         });
         const ready = () => page.waitForFunction(() => shadowViewer && shadowViewer.ready);
         const events = () => page.evaluate(() => window.events);
+        const named = await page.evaluate(() => {
+            const previous = localStorage.guystationAutoloadEzProfiles;
+            shadowPlayerCounts.wii = 4;
+            localStorage.guystationAutoloadEzProfiles = JSON.stringify({
+                0: {name: "Remote", profile: {nunchuk: true, A: "stale"}},
+                2: {name: "Classic", profile: {A: "cached"}}
+            });
+            const request = shadowLaunchTarget(row);
+            localStorage.guystationAutoloadEzProfiles = previous;
+            return JSON.parse(JSON.stringify(request));
+        });
+        assert.deepStrictEqual(named.profileNames, ["Remote", null, "Classic"]);
+        assert.strictEqual(named.extension, undefined, "Resolve the named Wii profile on the server");
+        assert(!JSON.stringify(named).includes("stale"));
         assert.strictEqual(await page.$("#quick-shadow-launch, #quick-screencast"), null);
         // Cocoa's moon should ignore plain folders when no shadow game is paused.
         await page.evaluate(() => {
