@@ -31,7 +31,8 @@ function screensaverLibrary(systems) {
             for( var i = 0; i < files.length; i++ ) {
                 var file = files[(start + i) % files.length];
                 if( !validName(file) || !/\.(?:png|jpe?g|webp|avif)$/i.test(file) ) continue;
-                var parts = path.concat(name, "saves", save, "screenshots", file);
+                var owner = validName(entry.saveOwner) ? ["guystation-players", entry.saveOwner] : [];
+                var parts = path.concat(name, owner, "saves", save, "screenshots", file);
                 shots.push({title, src: "/" + parts.map(encodeURIComponent).join("/"), screenshot: true});
                 break;
             }

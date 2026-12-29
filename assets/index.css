@@ -13,6 +13,8 @@
 }
 
 body {
+    --profile-size: clamp(44px, 3.6vw, 68px);
+    --profile-space: calc(var(--profile-size) + 8px);
     margin: 0;
     overflow: hidden;
     font-family: 'blinker', sans-serif;
@@ -102,7 +104,7 @@ h1 {
     z-index: 100;
 }
 
-.system[data-is-recent] img {
+.system[data-is-recent] img, .system[data-is-favorites] img {
     box-sizing: border-box;
     padding: 10px;
 }
@@ -225,7 +227,7 @@ h1 {
         pointer-events: none;
     }
 
-    .loading-train #search-sort, .loading-train #time, .loading-train #ip {
+    .loading-train #search-sort, .loading-train #time, .loading-train #ip, .loading-train #open-players {
         opacity: 0.4;
     }
 }
@@ -286,12 +288,31 @@ h1 {
     position: absolute;
     padding: 10px;
     top: 0;
-    right: 0;
+    right: var(--profile-space);
 }
 
 #ip::before {
     content: "http://";
 }
+
+#open-players {
+    position: absolute;
+    z-index: 996;
+    top: 10px;
+    right: 10px;
+    display: grid;
+    place-items: center;
+    width: var(--profile-size);
+    height: var(--profile-size);
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    color: white;
+    background: transparent;
+    font-size: calc(.82 * var(--profile-size));
+    cursor: pointer;
+}
+#open-players:focus-visible { outline: 2px solid white; }
 
 #search-sort {
     position: absolute;
@@ -300,7 +321,7 @@ h1 {
     top: 0;
     z-index: 996;
     width: max-content;
-    max-width: calc(100% - 20px);
+    max-width: calc(100% - 20px - var(--profile-space));
     display: flex;
     align-items: center;
     text-align: center;
@@ -432,6 +453,105 @@ body:not(.bookshelf-mode) #time {
     margin-top: 12px;
 }
 
+#favorite-game[aria-pressed="false"] .fa-star {
+    -webkit-text-stroke: 1.8px currentColor;
+    -webkit-text-fill-color: transparent;
+}
+#player-profiles, #player-editor {
+    box-sizing: border-box;
+    width: min(570px, 100vw);
+}
+#pad-library button, #player-profiles button, #player-editor button {
+    margin: 6px 0 0;
+    width: 100%;
+    float: none;
+}
+#player-profiles select, #player-editor input:not([type=checkbox]), #player-profiles input {
+    width: min(310px, 100%);
+    box-sizing: border-box;
+    min-width: 0;
+}
+#player-profiles label[for="player-select"] {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+}
+#player-profiles label[for="player-select"] > span:first-child { width: auto; margin-right: auto; }
+#player-profiles .player-avatar, #player-editor .player-avatar {
+    width: 56px;
+    height: 56px;
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
+    font-size: 52px;
+}
+.player-animal, .player-photo {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    box-sizing: border-box;
+    border-radius: 50%;
+}
+.player-animal {
+    background: #f2e4cd;
+    object-fit: contain;
+    padding: 7%;
+}
+#player-editor .player-icon-actions {
+    display: grid;
+    grid-template-columns: auto 1fr 1fr;
+    align-items: center;
+    gap: 10px;
+    margin: 8px 5px 14px;
+}
+#player-editor .player-icon-actions button {
+    margin: 0;
+    background: #343434;
+    color: white;
+    font-size: clamp(17px, 4.5vw, 24px);
+    padding: 10px 4px;
+    min-height: 44px;
+}
+#player-editor #player-icons:not([hidden]) {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(54px, 1fr));
+    gap: 10px;
+    margin: 15px 5px;
+}
+#player-editor #player-icons button {
+    display: grid;
+    place-items: center;
+    font-size: 46px;
+    aspect-ratio: 1;
+    border-radius: 50%;
+    margin: 0;
+    padding: 3px;
+    color: white;
+    background: transparent;
+}
+#player-icons button[aria-pressed="true"] { box-shadow: 0 0 0 2px white; }
+#player-icons button:focus-visible, #player-icons button:hover {
+    outline: 2px solid white;
+    outline-offset: 2px;
+}
+#player-editor button:disabled { opacity: .5; }
+#player-profiles p, #player-editor p { overflow-wrap: anywhere; }
+@media (max-width: 560px) {
+    #player-profiles, #player-editor { font-size: 22px; padding: 14px; }
+    #player-editor .player-icon-actions { gap: 6px; margin-inline: 0; }
+    #player-profiles .player-avatar, #player-editor .player-avatar { width: 44px; height: 44px; font-size: 40px; }
+}
+#player-editor .player-systems {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+    gap: 4px;
+    margin: 6px 0 12px;
+}
+#player-editor .player-systems label { display: flex; align-items: center; gap: 10px; }
+#player-editor .player-systems input { flex-shrink: 0; }
+#player-profiles p, #player-editor p { max-width: 540px; font-size: .85em; color: #ccc; }
+
 #settings-form h3 {
     margin: 14px 5px 4px;
     font-size: 1em;
@@ -559,6 +679,29 @@ body:not(.bookshelf-mode) #time {
 #tv-remotes-form .tv-media-playback button { padding: 4px 0; font-size: clamp(16px, 5vw, 20px); }
 #tv-remotes-form .tv-media-playback [data-command=playPause] { background: white; color: #191919; }
 #tv-remotes-form .tv-media-pad { justify-content: center; }
+#tv-remotes-form #air-mouse::before {
+    content: "\f245";
+    font: 900 .9em 'Font Awesome 5 Free';
+    margin-right: 8px;
+}
+#tv-remotes-form #air-mouse[aria-pressed=true] { color: #191919; background: white; }
+#tv-remotes-form .tv-touchpad {
+    margin-top: var(--tv-gap);
+    height: clamp(115px, 18vh, 150px);
+    background: #202020;
+    border-style: dashed;
+    padding: 12px 18px;
+    touch-action: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+}
+#tv-remotes-form .tv-touchpad span {
+    display: block;
+    color: #ccc;
+    font-size: 17px;
+    line-height: 1.2;
+    margin-top: 6px;
+}
 #tv-remotes-form .tv-power { margin: 15px 0; }
 #tv-remotes-form [data-command=wake] { color: #a8efbd; }
 #tv-remotes-form [data-command=powerOff], #tv-remotes-form .tv-manage button:last-child { color: #ffaca5; }
@@ -604,7 +747,7 @@ body:not(.bookshelf-mode) #time {
 #tv-remotes-form i + .fa-pause { margin-left: 3px; }
 #tv-remotes-form .tv-numbers { display: grid; grid-template-columns: repeat(3, 1fr); }
 #tv-remotes-form .tv-numbers button:last-child { grid-column: 2; }
-#tv-remotes-form [hidden] { display: none; }
+#tv-remotes-form [hidden], #save-history-form [hidden] { display: none; }
 #tv-remotes-form button:disabled { cursor: default; opacity: 0.5; }
 #tv-remotes-form button:focus-visible { outline: 2px solid white; outline-offset: 2px; }
 @media (hover: hover) {
@@ -613,50 +756,39 @@ body:not(.bookshelf-mode) #time {
 #tv-remotes-form button:enabled:active { transform: scale(.94); background: #555; color: white; }
 
 #functions button {
-    display: inline-block;
+    display: grid;
+    place-items: center;
     float: none;
-    vertical-align: bottom;
+    width: var(--cocoa-button-size);
+    height: var(--cocoa-button-size);
+    margin: 0;
+    padding: 0;
     color: white;
     background-color: transparent;
 }
 
 #game-functions, #save-functions, #more-functions {
-    background-color: transparent;
-    text-align: center;
-    color: white;
-    margin-top: 2px;    
-    border-radius: 5px;
-    padding: 8px;
-    font-family: blinker;
-    font-size: 100%;
-    display: inline-block;
-    vertical-align: bottom;
-    margin-left: 10px;
-}
-
-#game-functions {
-    margin-left: 0;
+    display: grid;
+    grid-template-columns: repeat(2, max-content);
+    justify-content: center;
+    padding: 6px 0;
 }
 
 #functions #shadow-launch[hidden] {
     display: none;
 }
 
-@media only screen and (min-width: 1147px) {
-    #game-functions.has-shadow button {
-        width: 44px;
-    }
-}
-
 .function-title {
+    grid-column: 1 / -1;
     padding: 8px;
 }
 
 .function-row {
-    display: inline-flex;
+    display: flex;
+    justify-content: center;
 }
 
-#game-functions button, #save-functions button, #more-functions button, .black-background button {
+.black-background button {
     display: inline-block;
     width: 52px;
     margin-left: 0;
@@ -727,6 +859,11 @@ body:not(.bookshelf-mode) #time {
 }
 
 #functions {
+    --cocoa-button-size: 46px;
+    display: grid;
+    grid-template-columns: repeat(3, max-content);
+    justify-content: center;
+    column-gap: 28px;
     box-sizing: border-box;
     position: absolute;
     padding: 5px;
@@ -833,6 +970,14 @@ body {
 
 @media (max-width: 1146px) {
     body { --controls-width: 232px; }
+    #functions {
+        --cocoa-button-size: 52px;
+        grid-template-columns: 1fr;
+        column-gap: 0;
+    }
+    #game-functions, #save-functions, #more-functions {
+        grid-template-columns: 1fr;
+    }
 }
 
 .player-wrapper[aria-expanded="true"] {
@@ -1607,28 +1752,122 @@ body {
     opacity: 0.6;
 }
 
-#joypad-config-form label[for="ez-profile-select"] {
-    clear: both;
+#joypad-config-form {
+    box-sizing: border-box;
+    width: min(610px, 100vw);
+    font-size: 24px;
 }
 
-#joypad-config-form label[for="ez-profile-input"], #joypad-config-form label[for="ez-input-0"] {
-    clear: both;
-    margin-top: 70px;
+#joypad-config-form h2 { margin: 0 0 12px; }
+#joypad-config-form > .warning {
+    margin: 0 0 4px;
+    padding: 0;
+    font-size: 1em;
+    font-style: normal;
+    font-weight: bold;
+    overflow-wrap: anywhere;
+}
+#joypad-config-form > .warning.break {
+    margin-top: 22px;
+    border-top: 1px solid #484848;
+    padding-top: 16px;
 }
 
+#joypad-config-form label:not(.inline) {
+    display: grid;
+    grid-template-columns: min(32vw, 200px) minmax(0, 1fr);
+    align-items: center;
+    padding: 4px 0;
+}
+#joypad-config-form label:not(.inline) > span { width: auto; }
+#joypad-config-form label:not(.inline) :is(input, select) {
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+    margin: 0;
+    padding: 6px 10px;
+    font-size: inherit;
+}
 #joypad-config-form .ez-simple-view {
-    font-size: 14px;
-    margin-left: 205px;
-    max-width: 232px;
+    grid-column: 2;
+    font-size: 16px;
+    overflow-wrap: anywhere;
 }
 
+#joypad-config-form button {
+    float: none;
+    width: 100%;
+    margin: 0;
+}
+#joypad-config-form button:disabled { opacity: .5; cursor: default; }
+#joypad-config-form .ez-player {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 7.6em;
+    align-items: center;
+    gap: 8px;
+}
+#joypad-config-form #apply-ez-config { margin-bottom: 12px; }
+#joypad-config-form .ez-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    margin: 6px 0 12px;
+}
+#joypad-config-form .ez-actions button:first-child,
+#joypad-config-form .ez-player button,
+#joypad-config-form .controller-inputs-toggle {
+    background: #303030;
+    color: white;
+}
+#joypad-config-form .controller-inputs-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin: 6px 0;
+    padding: 9px 14px;
+}
+#joypad-config-form .controller-inputs-toggle::after {
+    content: "";
+    width: .34em;
+    height: .34em;
+    border: solid currentColor;
+    border-width: 0 3px 3px 0;
+    transform: translateY(-20%) rotate(45deg);
+}
+#joypad-config-form .controller-inputs-toggle[aria-expanded="true"]::after {
+    transform: translateY(20%) rotate(225deg);
+}
+#joypad-config-form .controller-inputs .warning { margin: 0 0 4px; }
 #joypad-config-form .systems-checkboxes {
-    width: 460px;
-    clear: both;
+    display: grid;
+    grid-template-columns: repeat(5, minmax(max-content, 1fr));
+    margin: 8px 0;
 }
+#joypad-config-form .systems-checkboxes label {
+    display: flex;
+    flex-direction: row-reverse;
+    justify-content: flex-end;
+    align-items: center;
+    padding: 5px;
+    margin: 0;
+    gap: 8px;
+    cursor: pointer;
+}
+#joypad-config-form .systems-checkboxes span { margin: 0; }
+#joypad-config-form .systems-checkboxes input { flex-shrink: 0; }
 
-#joypad-config-form label[for='connect-controller-checkbox'] {
-    clear: both;
+@media (min-width: 611px) and (max-height: 799px) {
+    #joypad-config-form { font-size: 22px; padding: 14px 20px; }
+    #joypad-config-form label:not(.inline) { padding: 3px 0; }
+}
+@media (max-width: 610px) {
+    #joypad-config-form { font-size: 20px; padding: 14px; }
+    #joypad-config-form .systems-checkboxes { grid-template-columns: repeat(3, 1fr); }
+    #joypad-config-form .systems-checkboxes label { padding: 7px 2px; gap: 5px; }
+}
+@media (max-width: 365px) {
+    #joypad-config-form { font-size: 18px; }
+    #joypad-config-form .systems-checkboxes label { padding: 4px 1px; }
 }
 
 #pip-form .pip-controls {
@@ -1669,6 +1908,8 @@ body {
 
 @media only screen and (max-width: 835px) and (max-height: 500px) and (min-width: 500px) {
     body { --controls-width: 472px; }
+    #functions { grid-template-columns: 1fr 1fr; }
+    #more-functions { grid-column: 1 / -1; }
     body:not(.bookshelf-mode) #search-sort {
         max-width: calc(50% - 145px);
         font-size: 22px;
@@ -1681,18 +1922,6 @@ body {
 }
 
 @media only screen and (max-width: 1146px) {
-    #more-functions .function-row button {
-        width: 51px;
-    }
-    #game-functions, #save-functions, #more-functions {
-        padding: 8px 0;
-        width: 220px;
-        margin-left: 0;
-    }
-    #game-functions {
-        margin-top: 0;
-        margin-left: 0;
-    }
     .game-preview {
         display: none !important;
     }
@@ -1700,6 +1929,9 @@ body {
 
 @media only screen and (min-width: 836px) {
     /* Classic places the clock above the logo, between search and the IP. */
+    body:not(.bookshelf-mode) #time, body:not(.bookshelf-mode) #ip {
+        font-size: min(30px, 2.45vw);
+    }
     body:not(.bookshelf-mode) #search-sort { max-width: calc(50% - 160px); }
     body:not(.bookshelf-mode) > h1 {
         /* Leave the clock a row above the logo on short displays. */
@@ -1750,9 +1982,6 @@ body {
         min-width: 280px;
         width: 100%;
     }
-    #joypad-config-form .systems-checkboxes {
-        width: initial;
-    }
     .modal > * > label > span, .dying-modal > * > label > span {
         display: block;
     }
@@ -1762,13 +1991,8 @@ body {
     .system img {
         width: 125px;
     }
-    .system[data-is-recent] img {
+    .system[data-is-recent] img, .system[data-is-favorites] img {
         padding: 7px;
-    }
-    #joypad-config-form .ez-simple-view {
-        font-size: 14px;
-        margin-left: 0;
-        max-width: initial;
     }
 }
 
@@ -1811,11 +2035,17 @@ body {
 
 .bookshelf-mode #time,
 .bookshelf-mode #ip {
-    right: var(--shelf-inset);
+    right: calc(var(--shelf-inset) + var(--profile-space));
     left: auto;
     padding: 0;
     font-size: var(--shelf-status-size);
     line-height: 1.15;
+}
+
+.bookshelf-mode #open-players {
+    right: var(--shelf-inset);
+    top: calc(var(--shelf-header-height) / 2);
+    transform: translateY(-50%);
 }
 
 .bookshelf-mode #time { top: calc(var(--shelf-header-height) / 2 - 1.15 * var(--shelf-status-size) - 1px); }
@@ -2297,10 +2527,10 @@ body {
 
 @media (max-width: 480px) {
     /* Share a single row on phones so the header leaves room for the shelves. */
-    .bookshelf-mode { --shelf-logo-size: 5.6vw; }
-    .bookshelf-mode > h1 { right: var(--shelf-inset); width: auto; }
+    .bookshelf-mode { --shelf-logo-size: 5vw; }
+    .bookshelf-mode > h1 { right: calc(var(--shelf-inset) + var(--profile-space)); width: auto; }
     .bookshelf-mode #search-sort {
-        max-width: calc(100% - 2 * var(--shelf-inset) - 8.5 * var(--shelf-logo-size) - 12px);
+        max-width: calc(100% - 2 * var(--shelf-inset) - 8.5 * var(--shelf-logo-size) - 12px - var(--profile-space));
     }
 }
 
@@ -2384,6 +2614,15 @@ body {
 readers do not read off random characters that represent icons */
 .fa-rocket:before {
     content: "\f135"; }
+
+.fa-star:before {
+    content: "\f005"; }
+
+.fa-user-circle:before {
+    content: "\f2bd"; }
+
+.fa-pause-circle:before {
+    content: "\f28b"; }
 
 .fa-moon:before {
     content: "\f186"; }

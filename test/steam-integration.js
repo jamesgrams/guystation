@@ -83,7 +83,9 @@ async function run() {
     const history = path.join(dir, "steam-history.json");
     const noop = () => {};
     const state = vm.createContext({
+        players: new (require("../src/lib/players"))(),
         shadowLaunch: {conflict: () => false, protects: () => false},
+        gameEz: {defaults: write => write(fs)},
         app, fs, fsExtra: fs, upload: multer({dest: uploads}), steamHistoryPath: history, SYSTEMS_DIR_FULL: systems,
         steamLibrary: {scan: async () => games, getClient: async () => ({launcher: "native", steamRoot: dir})},
         launchSteamSession: options => launchSteamSession(options, platform),

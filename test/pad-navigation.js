@@ -63,6 +63,11 @@ async function fixture(page, server, errors, remotes = []) {
                 // Leave Browser Controls' video preview waiting for its peer.
                 if (name === "request" && route === "/screencast/connect" && data.url.includes("numControllers=0")) return;
                 if (name === "request" && route === "/screencast/stop") return;
+                if (name === "request" && route === "/players" && data.method === "GET") {
+                    const players = {active: "default", profiles: [{id: "default", name: "Default", blocked: []}],
+                        hasPin: false, systems: ["nes", "snes"]};
+                    return setTimeout(() => reply(JSON.stringify({status: "success", players})), 0);
+                }
                 if (name === "request" && ["/browser/url", "/browser/tabs"].includes(route)) return;
                 if (name !== "request" || !["/data", "/system/has-updates", "/settings", "/message", "/profiles"].includes(route)) {
                     unexpected.push([name, data]);
@@ -158,6 +163,11 @@ async function check(page, server) {
         poll();
     });
     assert(await page.$("#functions.open #launch-game.pad-focus"), "X should open Cocoa on Launch");
+    assert(await page.$("#favorite-game + #add-game"));
+    assert(await page.$("#quick-resume + #add-save"));
+    assert(await page.$$eval("#favorite-game i, #quick-resume i", icons => icons.length === 2 &&
+        icons.every(icon => getComputedStyle(icon, "::before").content !== "none" &&
+            getComputedStyle(icon).color === "rgb(255, 255, 255)")));
     assert(await hints());
     await press("Right", "A", "B"); // Only the pad that opened Cocoa owns the tray.
     await focused("launch-game");
@@ -172,6 +182,8 @@ async function check(page, server) {
     assert.strictEqual(await page.$("#functions.open"), null);
     assert.deepStrictEqual(await selected(), start, "Another player's held direction must not cross Back");
     await press("X", "R");
+    await focused("quick-resume");
+    await press("Right");
     await focused("add-save");
     await page.evaluate(() => {
         document.hasFocus = () => false;
@@ -187,6 +199,63 @@ async function check(page, server) {
     assert(await page.$(".modal #add-save-form"), "A fresh A after release must still activate Cocoa");
     await press("B");
     await focused("add-save");
+    await page.evaluate(() => {
+        window.originalRequest = makeRequest;
+        window.historyChanges = [];
+        makeRequest = (type, url, values, callback, ...rest) => {
+            if (url === "/save/history") {
+                const versions = values.save === "two" ? [] : [
+                    {id: "new", time: 1700000000000, current: true},
+                    {id: "old", time: 1600000000000, current: false}
+                ];
+                return callback(JSON.stringify({versions}));
+            }
+            if (url === "/save/restore") {
+                historyChanges.push({type, ...values});
+                return callback(JSON.stringify({status: "success"}));
+            }
+            return originalRequest(type, url, values, callback, ...rest);
+        };
+    });
+    assert.strictEqual(await page.$("#save-functions #save-history"), null);
+    await press("Right");
+    await focused("update-save");
+    await press("A");
+    assert(await page.$(".modal #update-save-form"));
+    assert.strictEqual(await page.$(".modal #save-history"), null);
+    await press("B");
+    if (server) await press("Right");
+    else await press("Down", "Left");
+    await focused("change-save");
+    await press("A", "Down", "Down", "Down");
+    assert(await page.$(".modal #change-save-form #save-history"));
+    await focused("save-select");
+    await press("Right", "Down", "Left");
+    await focused("save-history");
+    await press("A");
+    assert.strictEqual(await value(".modal #save-select"), "two");
+    assert.strictEqual(await page.$eval(".modal #restore-save", button => button.offsetWidth), 0);
+    await press("B");
+    await focused("save-history");
+    assert.strictEqual(await value(".modal #save-select"), "two");
+    await press("A", "Down", "Down", "Down");
+    await focused("save-select");
+    await press("Left");
+    assert.strictEqual(await value(".modal #save-version"), "old");
+    await press("Down", "Down");
+    await focused("restore-save");
+    await press("A");
+    await focused("No");
+    await press("B");
+    await focused("restore-save");
+    assert.deepStrictEqual(await page.evaluate(() => historyChanges), []);
+    await press("A", "Left");
+    await focused("Yes");
+    await press("A");
+    assert.deepStrictEqual(await page.evaluate(() => historyChanges),
+        [{type: "POST", playerId: "default", system: "nes", parents: [], game: "Atlas", save: "one", version: "old"}]);
+    await page.evaluate(() => { makeRequest = originalRequest; });
+    await focused("change-save");
     await press("L");
     await focused("launch-game");
     await press("Y");
@@ -197,11 +266,45 @@ async function check(page, server) {
     await focused("launch-game");
     assert.strictEqual(await page.evaluate(() => localStorage.guystationMenuSort), "");
     assert.deepStrictEqual(await selected(), start);
+    await press("B", "X", "Y");
+    await focused("pad-sort");
+    await press("Down");
+    await focused("Players");
+    await press("A");
+    await page.waitForSelector(".modal #player-profiles #player-select.pad-focus");
+    assert.strictEqual(await value(".modal #player-select"), "default");
+    await press("Down", "Down", "A");
+    await focused("player-name");
+    await press("Down", "Left");
+    await focused("Choose Icon");
+    await press("A", "Down");
+    assert(await page.$(".modal #player-icons .pad-focus"));
+    await press("B");
+    await focused("Choose Icon");
+    assert(await page.$(".modal #player-icons[hidden]"));
+    await press("A", "Down", "Right", "A");
+    await focused("Choose Icon");
+    assert(await page.$(".modal .player-avatar img.player-animal"));
+    await press("B");
+    await focused("Edit Player");
+    await press("B");
+    await focused("Players");
+    await press("B");
+    await focused("launch-game");
+    assert.deepStrictEqual(await selected(), start);
     await press("R", "R", "R2");
     await focused("joypad-config");
     await press("A");
     await page.waitForSelector(".modal #ez-profile-select");
-    await press("Down", "Down", "Down", "Up");
+    await focused("ez-profile-select");
+    await press("Down", "Down", "Down");
+    await focused("ez-inputs-toggle");
+    assert(await page.$eval(".modal #ez-inputs", fields => fields.hidden));
+    await press("Down");
+    assert((await focus())[0].startsWith("ez-checkbox-"));
+    await press("Up", "A", "Down");
+    await focused("ez-input-0");
+    await press("Down", "Up");
     assert(await page.$$eval(".modal [data-ez-button] input", fields => fields.every(input => !input.value)),
         "Moving between fields should not record the D-pad as a binding");
     const [field] = await focus();
@@ -215,6 +318,12 @@ async function check(page, server) {
     await focused(field);
     assert.strictEqual(await value(".modal #" + field), "");
     await press("Y", "Right", "A");
+    await focused(field);
+    assert.strictEqual(await value(".modal #" + field), "key(9)");
+    await press("Up", "A");
+    await focused("ez-inputs-toggle");
+    assert(await page.$eval(".modal #ez-inputs", fields => fields.hidden));
+    await press("A", "Down");
     await focused(field);
     assert.strictEqual(await value(".modal #" + field), "key(9)");
     await press("B");
@@ -240,6 +349,8 @@ async function check(page, server) {
 
     await page.evaluate(() => { poll(["A"]); poll(["A"]); poll(); });
     await page.waitForSelector(".modal #power-options-form");
+    assert.strictEqual(await page.$$eval(".modal #power-options-form button", buttons =>
+        buttons.some(button => button.textContent.trim() === "Players")), false);
     await focused("open-settings");
     await press("Up", "A");
     await page.waitForSelector(".modal #are-you-sure");
@@ -299,7 +410,7 @@ async function check(page, server) {
     assert.deepStrictEqual(await selected(), start);
     assert.strictEqual(await page.evaluate(() => requireManualQuitBeforeSwitching()), false, "Back must discard the edit");
     assert.strictEqual(await page.evaluate(() => screensaverIdleMinutes()), 5, "Back must discard the screensaver edit");
-    await press("L", "A", "Down", "Down", "Down");
+    await press("L", "Right", "A", "Down", "Down", "Down");
     await focused("save-input");
     await press("A", "A", "B");
     await focused("save-input");

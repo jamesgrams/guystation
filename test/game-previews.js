@@ -22,6 +22,7 @@ async function check(root) {
     let image = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
     const searches = [], downloads = [];
     const server = vm.createContext({
+        players: new (require("../src/lib/players"))(),
         WORKING_DIR: root, SYSTEMS_DIR_FULL: path.join(root, "systems"), SEPARATOR: path.sep,
         GAMES_DIR: "games", METADATA_FILENAME: "metadata.json", COVER_FILENAME: "cover.jpg",
         PLATFORM_LOOKUP: {wii: [5]}, IGDB_CLIENT_ID: "test", IGDB_CLIENT_SECRET: "test",

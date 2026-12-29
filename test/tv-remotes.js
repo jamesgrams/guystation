@@ -18,10 +18,14 @@ async function run() {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "guystation-tvs-"));
     const file = path.join(dir, "remotes.json");
     let changes = 0;
-    const mediaCalls = [], mediaInputs = [];
+    const mediaCalls = [], mediaInputs = [], pointers = [];
     const mediaState = {title: "Film", paused: true, volume: 0.6};
     let mediaError;
-    const launch = () => createTvRemoteRouter(file, () => { changes++; }, undefined, async (action, value) => {
+    const launch = () => createTvRemoteRouter(file, () => { changes++; }, undefined, async (action, value, target) => {
+        if( action === "pointer" ) {
+            pointers.push({target, ...value});
+            return {sent: true};
+        }
         mediaCalls.push(action);
         if( action === "key" || action === "text" ) mediaInputs.push([action, value]);
         if( mediaError ) throw mediaError;
@@ -143,6 +147,26 @@ async function run() {
             assert.deepStrictEqual(JSON.parse(response.text), mediaState);
         }
         assert.deepStrictEqual(mediaCalls, actions);
+        const pointer = {...media("pointer"), target: "menu", dx: 0, dy: 0};
+        assert.strictEqual((await post(pointer, "https://example.org")).code, 403);
+        assert.strictEqual((await post({...pointer, id: "tv"})).code, 400);
+        for( const target of [undefined, null, 0, [], {}, "", "  ", "shadow", "browser:", "menu\\n", "game:1/2"] ) {
+            assert.strictEqual((await post({...pointer, target})).code, 400);
+        }
+        for( const delta of [undefined, null, "1", [1], {}, false, 0.5, 385, -385] ) {
+            for( const axis of ["dx", "dy"] ) assert.strictEqual((await post({...pointer, [axis]: delta})).code, 400);
+        }
+        for( const click of [null, false, 1, ["left"], "middle", "LEFT", "", "left\\n"] ) {
+            assert.strictEqual((await post({...pointer, click})).code, 400);
+        }
+        assert.deepStrictEqual(pointers, [], "Never pass invalid or cross-origin motion to the desktop");
+        for( const [target, click] of [["menu"], ["media", "left"], ["browser:123", "right"], ["pip"], ["game:42"], ["game:steam"]] ) {
+            const movement = {target, dx: -384, dy: 384, click};
+            const reply = await viaProxy({...pointer, ...movement});
+            assert.strictEqual(reply.code, 200);
+            assert.deepStrictEqual(JSON.parse(reply.text), {sent: true});
+            assert.deepStrictEqual(pointers.pop(), movement);
+        }
         const keyboard = (action, value) => ({...media(action), [action]: value});
         assert.strictEqual((await post(keyboard("key", "m"), "https://example.org")).code, 403);
         for( const key of [undefined, null, false, 77, ["m"], {}, "", " ", "\r", "m\n", "é", "Escape", "Control",

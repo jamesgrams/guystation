@@ -13,6 +13,7 @@ const localSystems = {
     ps2: { command: "/home/james/emulator previews/PCSX2" }
 };
 const server = vm.createContext({
+    players: new (require("../src/lib/players"))(),
     sambaOn: true, sambaSystemMetadata: null, sambaCatalogHash: null, sambaUrl: "storage", HTTP: "http://", PORT: 8080,
     desktopHome: "/srv/player home", desktopAccount: { username: "player" },
     generateMetaDataLocation: system => system,
@@ -116,7 +117,7 @@ async function run() {
         generateSavesDir: () => "/saves", generateScreenshotsDir: () => "/screenshots", getCurrentSave: () => false
     });
     server.fsExtra.readdir = name => {
-        if( name === "/screenshots" ) throw new Error("The save has no screenshots yet");
+        if( name === "/saves/Player save/screenshots" ) throw new Error("The save has no screenshots yet");
         return ["current", "Player save"].map(name => ({ name, isDirectory: () => true }));
     };
     const saves = await server.generateSaves("snes", "Example", []);
@@ -227,6 +228,7 @@ async function checkLocalCatalog() {
     const directory = (system, game, parents) => path.join(root, ...parents, game);
     const deleted = [], warnings = [];
     const catalog = vm.createContext({
+        players: new (require("../src/lib/players"))(),
         fsExtra, readMetadataFile, generateGameDir: directory, sambaOn: false, MEDIA: "media", METADATA_FILENAME: "metadata.json",
         SEPARATOR: path.sep, desktopHome: root, eligibleMediaVideo: async () => false,
         generateGameMetaDataLocation: (...args) => path.join(directory(...args), "metadata.json"),

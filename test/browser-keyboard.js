@@ -128,6 +128,8 @@ async function run() {
         await page.keyboard.type("abc");
         await page.keyboard.press("Escape");
         assert.strictEqual(await value("pw"), "");
+        // Closing the keyboard resets held buttons. Sample a neutral pad before the next press.
+        await sample();
         await page.focus("#n");
         await press(2);
         await click("9");

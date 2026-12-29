@@ -7,6 +7,7 @@ const {randomBytes} = require("crypto");
 const {fork, execFile} = require("child_process");
 const run = require("util").promisify(execFile);
 const {shadowPlayerCounts, shadowKeys} = require("./shadow-controls");
+const saveHistory = require("./save-history");
 
 const supported = new Set(["gba", "snes", "nes", "sg", "n64", "nds", "3ds", "ps1", "ps2", "psp", "ngc", "wii", "browser", "media", "steam"]);
 const shared = new Set(["browser", "media"]);
@@ -231,6 +232,9 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
         endGuests(session, error);
         session.releasing = (async () => {
             if (session.recording) await session.recording;
+            // The worker has exited and flushed its save. Keep the slot
+            // protected until the backup is complete.
+            if (session.saveSlot && session.child) await saveHistory.record(session.saveSlot);
             if (session.home) await fs.remove(session.home).catch(console.error);
             if (active === session) {
                 active = null;
@@ -277,6 +281,11 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
         try {
             const spec = await resolve(session.item);
             if (session.closing) return;
+            if (spec.save && spec.system !== "steam" && path.basename(spec.save) !== "current") {
+                session.saveSlot = spec.save;
+                await saveHistory.record(spec.save);
+                if (session.closing) return;
+            }
             session.controllerProfiles = spec.controllerProfiles;
             if (spec.system === "browser") {
                 if (!browserWorker) throw new Error("The station's Chrome window is unavailable.");
@@ -408,8 +417,16 @@ function createShadowSession({tvSystem, busy, resolve, recordLaunch, recordTime,
         // cannot take its emulator or change its save directory.
         const session = active = {token, socket, item: {system, game, parents},
             id: randomBytes(12).toString("hex"), guests: new Map(), generation: 0};
+        if (typeof request.playerId === "string") session.item.playerId = request.playerId;
         if (system === "wii" && ["Nunchuk", "Classic", "None"].includes(request.extension)) {
             session.item.extension = request.extension;
+        }
+        if (Array.isArray(request.gameProfiles)) {
+            session.item.gameProfiles = request.gameProfiles.slice(0, shadowPlayerCounts[system] || 1)
+                .map(pad => pad && ({
+                    name: typeof pad.name === "string" ? pad.name : null,
+                    extension: system === "wii" && ["Nunchuk", "Classic", "None"].includes(pad.extension) ? pad.extension : null
+                }));
         }
         if (Array.isArray(request.profileNames)) {
             session.item.profileNames = request.profileNames.slice(0, shadowPlayerCounts[system] || 1)

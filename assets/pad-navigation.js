@@ -182,12 +182,16 @@ window.padNavigation = (() => {
         if( !panel ) return;
         if( panel.querySelector("#remote-media-form") ||
             (panel.querySelector(".screencast-wrapper") && !panel.querySelector("#browser-controls-form")) ) return dismiss();
+        // startRequest temporarily disables modal buttons. Keep the return
+        // position until the next dialog has recorded its parent.
+        if( makingRequest && selected && panel.contains(selected) && selected.matches("button.inactive") ) return;
         const items = controls(panel);
         if( !items.includes(selected) || (selected.matches(".tv-close") && items.length > 1) ) {
             stopEditing(false);
             const tab = selected && selected.closest(".browser-tab");
             const replacement = tab && items.find(item => item.matches(".browser-tab") && item.dataset.id === tab.dataset.id);
-            highlight(replacement || initial(items));
+            const picker = selected && selected.closest("#player-icons") && panel.querySelector('[aria-controls="player-icons"]');
+            highlight(picker || replacement || initial(items));
         }
     });
 
@@ -223,9 +227,11 @@ window.padNavigation = (() => {
     // Only these dialogs replace another form. Reuse the actual form so
     // unsaved selections and listeners survive Back without relaunching it.
     function rememberParent(form) {
-        if( !panel || !panel.matches(".modal") || !["settings-form", "are-you-sure"].includes(form.id) ) return;
+        if( !panel || !panel.matches(".modal") || !["settings-form", "are-you-sure", "save-history-form",
+            "player-profiles", "player-editor"].includes(form.id) ) return;
         const previous = panel.firstElementChild;
-        if( previous && ["power-options-form", "delete-game-form", "delete-save-form"].includes(previous.id) ) {
+        if( previous && ["power-options-form", "delete-game-form", "delete-save-form", "change-save-form",
+            "save-history-form", "pad-library", "player-profiles"].includes(previous.id) ) {
             parents.set(form, {form: previous, selected, scroll: panel.scrollTop});
         }
     }
@@ -245,10 +251,10 @@ window.padNavigation = (() => {
         } else if( panel.id === "functions" ) {
             closeMenu();
         } else {
-            const numbers = panel.querySelector(".tv-row button[aria-expanded=true]");
-            if( numbers ) {
-                numbers.click();
-                return highlight(numbers);
+            const expanded = panel.querySelector('.tv-row button[aria-expanded=true], button[aria-controls="player-icons"][aria-expanded=true]');
+            if( expanded ) {
+                expanded.click();
+                return highlight(expanded);
             }
             const cancel = panel.querySelector(".pad-cancel") || panel.querySelector(".tv-editor button[type=button]");
             if( cancel ) return cancel.click();
@@ -292,8 +298,7 @@ window.padNavigation = (() => {
         }
     }
 
-    // These are the two library actions otherwise reached by clicking the
-    // sort icon or the selected system's heading, outside Cocoa's tray.
+    // Make the header and system actions outside Cocoa's tray accessible by controller.
     function library() {
         const shelf = document.querySelector(".system.selected");
         const form = document.createElement("div");
@@ -307,8 +312,10 @@ window.padNavigation = (() => {
         sort.value = localStorage.guystationMenuSort || "";
         sort.onchange = () => setMenuSort(sort.value);
         form.appendChild(addLabel(sort, "Sort By"));
-        const system = shelf.dataset.system;
-        if( !shelf.hasAttribute("data-is-recent") && system !== "media" && !remoteModeAppliesToSystem(system) ) {
+        if( window.playerProfiles ) form.appendChild(createButton("Players", window.playerProfiles.display));
+        const system = shelf && shelf.dataset.system;
+        if( shelf && !shelf.hasAttribute("data-is-recent") && !shelf.hasAttribute("data-is-favorites") &&
+            system !== "media" && !remoteModeAppliesToSystem(system) ) {
             form.appendChild(createButton("Open " + (shelfNames[system] || system), () => {
                 closeModal();
                 closeMenu();

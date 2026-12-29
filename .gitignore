@@ -5,6 +5,8 @@ systems/*/emulators
 systems/*/games/*
 systems/media/previews/
 profiles.json
+players.json
+players.json.*
 igdb.json
 twitch.json
 twitch-stream.json

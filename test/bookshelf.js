@@ -107,19 +107,20 @@ async function checkLoadingTrain(page) {
             const heading = getComputedStyle(el.parentElement);
             const controls = document.getElementById("search-sort");
             return rect.left < left - 3 && rect.right > 0 && rect.top === top && top >= 0 &&
-                ["#search-sort", "#time", "#ip"].every(selector => {
+                ["#search-sort", "#time", "#ip", "#open-players"].every(selector => {
                     const opacity = Number(getComputedStyle(document.querySelector(selector)).opacity);
                     return opacity > 0 && opacity < 1;
                 }) &&
                 heading.opacity === "1" && getComputedStyle(el).opacity === "1" &&
                 Number(heading.zIndex) > Number(getComputedStyle(controls).zIndex) &&
+                Number(heading.zIndex) > Number(getComputedStyle(document.getElementById("open-players")).zIndex) &&
                 heading.pointerEvents === "none";
         }, {}, resting);
     } finally {
         await page.evaluate(() => endRequest());
     }
-    assert.deepStrictEqual(await page.evaluate(() => ["#search-sort", "#time", "#ip"].map(selector =>
-        getComputedStyle(document.querySelector(selector)).opacity)), ["1", "1", "1"]);
+    assert.deepStrictEqual(await page.evaluate(() => ["#search-sort", "#time", "#ip", "#open-players"].map(selector =>
+        getComputedStyle(document.querySelector(selector)).opacity)), ["1", "1", "1", "1"]);
     assert.deepStrictEqual(await page.$eval("#wordmark", el => {
         const {left, top} = el.getBoundingClientRect();
         return {left, top};
@@ -130,7 +131,7 @@ async function checkBookshelfHeader(page) {
     const {boxes, width, libraryTop, inset, libraryBottomGap} = await page.evaluate(() => {
         const library = document.getElementById("systems");
         const libraryBounds = library.getBoundingClientRect();
-        const ids = ["wordmark", "search-sort", "time", "ip"];
+        const ids = ["wordmark", "search-sort", "time", "ip", "open-players"];
         const boxes = ids.map(id => {
             const rect = document.getElementById(id).getBoundingClientRect();
             return {id, left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom};
@@ -141,6 +142,15 @@ async function checkBookshelfHeader(page) {
     assert(boxes.some(box => box.id === "wordmark") && boxes.some(box => box.id === "search-sort"));
     const logo = boxes.find(box => box.id === "wordmark"), search = boxes.find(box => box.id === "search-sort");
     const near = (a, b) => Math.abs(a - b) <= 1;
+    const players = boxes.find(box => box.id === "open-players");
+    assert(players && near(width - players.right, inset) && near(players.top + players.bottom, libraryTop),
+        "Players should be centered at the right shelf edge at " + width + "px");
+    assert(await page.$eval("#open-players", button => {
+        const icon = button.querySelector(".fa-user-circle");
+        return icon && icon.offsetWidth > 0 && getComputedStyle(icon).color === "rgb(255, 255, 255)" &&
+            button.offsetWidth >= 44 && button.offsetWidth === button.offsetHeight &&
+            getComputedStyle(button).borderRadius === "50%" && button.getAttribute("aria-label").startsWith("Players");
+    }), "Players should have a white circular icon and a touch-sized button");
     assert(inset >= 8 && inset <= 16 && near(search.left, inset), "Search and sort should align with the left shelf edge");
     assert(near(libraryBottomGap, 0), "The bookshelf should extend behind Cocoa to the bottom of the window");
     assert(search.right < logo.left, "Search and sort should stay to the left of GuyStation");
@@ -149,14 +159,17 @@ async function checkBookshelfHeader(page) {
     if (width > 480) {
         assert(near((logo.left + logo.right) / 2, width / 2), "GuyStation should be centered on the screen");
     } else {
-        assert(near(width - logo.right, inset), "The phone logo should align with the right shelf edge");
+        assert(near(players.left - logo.right, 8), "The phone logo should sit just left of Players");
         assert(near(libraryTop, search.bottom - search.top + 2 * inset), "The phone header should only take one row");
     }
     const time = boxes.find(box => box.id === "time"), ip = boxes.find(box => box.id === "ip");
     if (time && ip) {
-        assert(near(width - time.right, inset) && near(width - ip.right, inset));
+        assert(near(players.left - time.right, 8) && near(players.left - ip.right, 8),
+            "Time and IP should align just left of Players at " + width + "px");
         assert(near((time.top + ip.bottom) / 2, libraryTop / 2), "Time and IP should be centered as a group");
     }
+    const rowHeight = Math.max(search.bottom - search.top, logo.bottom - logo.top, time && ip ? ip.bottom - time.top : 0);
+    assert(Math.abs(libraryTop - rowHeight - 2 * inset) < 2, "Players should not add header height at " + width + "px");
     for (const [i, box] of boxes.entries()) {
         assert(box.left >= -1 && box.right <= width + 1 && box.top >= 0 && box.bottom <= libraryTop + 1,
             box.id + " extends outside the header at " + width + "px");
@@ -672,10 +685,80 @@ async function openRemoteKeyboard(page, target) {
     return key => tapRemote(page, keyboardKey(key), {id: "guystation", action: "key", key, target});
 }
 
-async function checkStationKeyboard(page, station, media) {
+async function checkAirMouse(page, host) {
+    const moves = [], buttons = [];
+    let position = {x: 960, y: 540};
+    Object.assign(host, {
+        DOWN: "down", UP: "up", remotePointerWindow: async () => "456",
+        robot: {
+            getScreenSize: () => ({width: 1920, height: 1080}),
+            getMousePos: () => position,
+            moveMouse(x, y) { moves.push(position = {x, y}); },
+            mouseToggle(state, button) { buttons.push([state, button]); }
+        }
+    });
+    const pointer = {id: "guystation", action: "pointer", target: "menu", dx: 0, dy: 0};
+    await page.waitForSelector("#air-mouse:enabled");
+    await page.tap("#air-mouse");
+    assert(await page.$eval(".tv-touchpad", el => el.innerText.includes("HTTPS")), "HTTP should offer a touchpad");
+    await tapRemote(page, ".tv-touchpad", {...pointer, click: "left"});
+    await tapRemote(page, ".tv-air-controls .tv-row button:last-child", {...pointer, click: "right"});
+    assert.deepStrictEqual(buttons, [["down", "left"], ["up", "left"], ["down", "right"], ["up", "right"]]);
+    const pointerResponse = () => page.waitForResponse(res => res.url().endsWith("/tv-remote") &&
+        JSON.parse(res.request().postData()).action === "pointer");
+    const box = await (await page.$(".tv-touchpad")).boundingBox();
+    await page.mouse.move(box.x + 30, box.y + 30);
+    await page.mouse.down();
+    await page.waitForTimeout(380);
+    await page.mouse.up();
+    const swipe = pointerResponse();
+    await page.mouse.down();
+    await page.mouse.move(box.x + 45, box.y + 50);
+    await page.mouse.up();
+    assert((await swipe).ok());
+    assert(position.x > 960 && position.y > 540);
+    assert.strictEqual(buttons.length, 4, "Holding or swiping must not trigger a click");
+    position = {x: 960, y: 540};
+    await page.tap("#air-mouse");
+    await page.evaluate(() => {
+        Object.defineProperty(window, "isSecureContext", {configurable: true, value: true});
+        window.permissionsAsked = 0;
+        window.DeviceMotionEvent = {requestPermission: async () => ++permissionsAsked === 1 ? "denied" : "granted"};
+        window.turn = (alpha, beta, gamma) => {
+            const event = new Event("devicemotion");
+            event.rotationRate = {alpha, beta, gamma};
+            event.accelerationIncludingGravity = {x: 0, y: 0, z: 9.8};
+            window.dispatchEvent(event);
+        };
+    });
+    await page.tap("#air-mouse");
+    await page.waitForFunction(() => document.querySelector(".tv-touchpad").innerText.includes("denied"));
+    await page.tap("#air-mouse");
+    await page.tap("#air-mouse");
+    assert.strictEqual(await page.evaluate(() => permissionsAsked), 2);
+    assert(await page.$eval(".modal", el => el.scrollWidth <= el.clientWidth));
+    moves.length = 0;
+    const response = pointerResponse();
+    await page.evaluate(() => turn(25, 0, -35));
+    const result = await response;
+    assert(result.ok(), await result.text());
+    assert(position.x > 960 && position.y < 540, "A right and upward turn should move the station pointer right and up");
+    await page.evaluate(() => {
+        turn(.2, 0, -.2);
+        window.dispatchEvent(new Event("pagehide"));
+        turn(70, 70, 70);
+    });
+    assert.strictEqual(await page.$eval("#air-mouse", el => el.getAttribute("aria-pressed")), "false");
+    await page.evaluate(() => { delete window.isSecureContext; delete window.DeviceMotionEvent; });
+    await page.waitForTimeout(70);
+    assert.strictEqual(moves.length, 1, "Motion should stop when the phone leaves the page");
+}
+
+async function checkStationKeyboard(page, station, media, host) {
     // The phone and the station are separate devices, each with its own focused window.
     const session = await station.target().createCDPSession();
     await session.send("Emulation.setFocusEmulationEnabled", {enabled: true});
+    await checkAirMouse(page, host);
     const selected = () => station.$eval(".system.selected", el => el.dataset.system);
     const initial = await selected();
     await media("down");
@@ -767,7 +850,7 @@ async function checkTvRemotes(page, station, host) {
     await page.waitForSelector(keyboardButton + ":enabled");
     assert.strictEqual(await page.$$eval(".tv-pad button:enabled", buttons => buttons.length), 5);
     const media = action => press(action, "guystation");
-    await checkStationKeyboard(page, station, media);
+    await checkStationKeyboard(page, station, media, host);
     await station.evaluate(() => tvRemotes.open());
     assert.strictEqual((await host.sendMediaCommand("status")).target, null, "A remote cannot type into itself");
     await station.evaluate(() => closeModal(true));
@@ -848,6 +931,7 @@ async function checkTvRemotes(page, station, host) {
     await page.waitForSelector(".tv-toolbar");
     const roku = await page.evaluate(() => tvRemotes.list().find(r => r.type === "roku"));
     assert.strictEqual(roku.name, "Den");
+    assert.strictEqual(await page.$("#air-mouse"), null);
     assert.strictEqual(await page.$(keyboardButton), null);
     await press("volumeUp", roku.id);
     await page.tap('[aria-label="Add Remote"]');
@@ -1022,7 +1106,7 @@ async function run() {
     let rejectSettingsSave = false;
     const app = express();
     const server = http.createServer(app);
-    const io = require("socket.io")(server);
+    const io = require("../src/lib/socket-server")(server);
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "gs-tv-browser-"));
     const file = path.join(directory, "tv-remotes.json");
     const clip = path.join(directory, "remote.webm");
@@ -1231,6 +1315,16 @@ async function run() {
         async function checkOpenCocoa() {
             const size = await page.evaluate(() => [innerWidth, innerHeight].join("x"));
             assert.deepStrictEqual(await cocoaLayout(), classicCocoa.get(size), "Cocoa should match Classic at " + size);
+            assert(await page.$eval("#functions", tray => {
+                const buttons = [...tray.querySelectorAll("button")].filter(button => button.offsetWidth);
+                const size = buttons[0].offsetWidth;
+                return tray.scrollWidth === tray.clientWidth && buttons.every(button => {
+                    const rect = button.getBoundingClientRect();
+                    const icon = button.firstElementChild.getBoundingClientRect();
+                    return rect.width === size && rect.height === size &&
+                        Math.abs(rect.left + rect.right - icon.left - icon.right) < 2;
+                });
+            }), "Cocoa buttons should be uniform and centered at " + size);
             const ids = await page.$$eval("#functions button", buttons => buttons.map(button => button.id));
             for (const id of ids) {
                 const selector = "#" + id;
@@ -1245,6 +1339,8 @@ async function run() {
             await page.click("#power-options");
             await page.waitForSelector(".modal-shown #power-options-form #open-settings");
             assert.strictEqual(await page.$("#power-options-form #classic-view"), null);
+            assert.strictEqual(await page.$$eval("#power-options-form button", buttons =>
+                buttons.some(button => button.textContent.trim() === "Players")), false);
             assert(await page.$eval("#open-settings", button => {
                 const gapAbove = el => el.getBoundingClientRect().top - el.previousElementSibling.getBoundingClientRect().bottom;
                 return gapAbove(button) > gapAbove(button.previousElementSibling);
@@ -1571,9 +1667,14 @@ async function run() {
             assert(await page.evaluate(() => {
                 const bounds = id => document.getElementById(id).getBoundingClientRect();
                 const logo = bounds("wordmark"), search = bounds("search-sort"), clock = bounds("time");
+                const players = bounds("open-players"), ip = bounds("ip");
+                const ipTextRight = ip.right - parseFloat(getComputedStyle(document.getElementById("ip")).paddingRight);
                 return Math.abs(logo.left + logo.right - innerWidth) <= 1 && search.left === 10 &&
+                    players.width >= 44 && players.right === innerWidth - 10 && players.top === 10 &&
+                    search.right <= players.left && (logo.right <= players.left || players.bottom <= logo.top) &&
                     (search.right < logo.left || search.bottom <= logo.top) &&
-                    (!clock.width || (search.right <= clock.left && clock.right <= bounds("ip").left && clock.bottom <= logo.top));
+                    (!clock.width || (search.right <= clock.left && clock.right <= ip.left &&
+                        clock.bottom <= logo.top && ipTextRight < players.left));
             }), "Classic header alignment at " + width + "px");
             classicCocoa.set(width + "x" + height, await cocoaLayout());
         }

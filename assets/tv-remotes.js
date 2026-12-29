@@ -120,6 +120,189 @@ window.tvRemotes = (() => {
         if( remotes.some(remote => remote.id === id) ) await request({id, action: "powerOff"});
     }
 
+    // Motion is relative. Combine samples while a request is in flight, but
+    // preserve the pointer position at the time of each tap.
+    function pointerSender(target, signal, fail) {
+        let x = 0, y = 0, frame = 0, busy = false;
+        const clicks = [];
+        const limit = n => Math.max(-384, Math.min(384, n));
+        function packet(click) {
+            const dx = Math.trunc(x), dy = Math.trunc(y);
+            x -= dx;
+            y -= dy;
+            return {id: mediaRemote.id, action: "pointer", target, dx, dy, click};
+        }
+        function schedule() {
+            if( !signal.aborted && !busy && !frame && (clicks.length || Math.abs(x) >= 1 || Math.abs(y) >= 1) ) {
+                frame = requestAnimationFrame(flush);
+            }
+        }
+        async function flush() {
+            frame = 0;
+            if( signal.aborted ) return;
+            const command = clicks.shift() || packet();
+            if( !command.click && !command.dx && !command.dy ) return;
+            busy = true;
+            const timeout = setTimeout(() => fail("Air Mouse lost its connection."), 2000);
+            try {
+                const result = await request(command, signal);
+                if( !signal.aborted && !result.sent ) fail("The player changed. Reopen Air Mouse.");
+            } catch(err) {
+                if( !signal.aborted ) fail(err.message);
+            } finally {
+                clearTimeout(timeout);
+                busy = false;
+                schedule();
+            }
+        }
+        signal.addEventListener("abort", () => cancelAnimationFrame(frame));
+        return (dx, dy, click) => {
+            x = limit(x + dx);
+            y = limit(y + dy);
+            if( click && clicks.length < 4 ) clicks.push(packet(click));
+            schedule();
+        };
+    }
+
+    function airMouse(padRow, buttonRow, signal, notify) {
+        let target, session, send, contact, contactMoved, pressTime, quietUntil;
+        const toggle = createButton("Air Mouse", () => session ? stop() : start());
+        toggle.id = "air-mouse";
+        toggle.setAttribute("aria-pressed", "false");
+        buttonRow.appendChild(toggle);
+        const controls = document.createElement("div");
+        controls.className = "tv-air-controls";
+        controls.hidden = true;
+        const pad = createButton("Tap to Click", event => {
+            if( !event.detail || (!contactMoved && performance.now() - pressTime < 350) ) click("left");
+        });
+        pad.className = "tv-touchpad";
+        const hint = document.createElement("span");
+        hint.setAttribute("role", "status");
+        pad.appendChild(hint);
+        const buttons = document.createElement("div");
+        buttons.className = "tv-row";
+        buttons.append(createButton("Left Click", () => click("left")), createButton("Right Click", () => click("right")));
+        controls.append(pad, buttons);
+        padRow.after(controls);
+
+        // Hold a finger still to reposition the phone without moving the cursor.
+        function click(button) {
+            quietUntil = performance.now() + 150;
+            if( session ) send(0, 0, button);
+        }
+        pad.oncontextmenu = event => event.preventDefault();
+        controls.onpointerdown = event => {
+            if( !event.isPrimary || event.button !== 0 ) return;
+            const button = event.target.closest("button");
+            if( !button ) return;
+            button.setPointerCapture(event.pointerId);
+            pressTime = performance.now();
+            contact = {id: event.pointerId, x: event.clientX, y: event.clientY};
+            contactMoved = false;
+        };
+        pad.onpointermove = event => {
+            if( !session || !contact || contact.id !== event.pointerId ) return;
+            const dx = event.clientX - contact.x, dy = event.clientY - contact.y;
+            if( !contactMoved && Math.hypot(dx, dy) < 5 ) return;
+            contactMoved = true;
+            contact.x = event.clientX;
+            contact.y = event.clientY;
+            send(dx * 3, dy * 3);
+        };
+        controls.onlostpointercapture = event => {
+            if( contact && contact.id === event.pointerId ) {
+                contact = null;
+                quietUntil = performance.now() + 150;
+            }
+        };
+        function stop() {
+            if( !session ) return;
+            session.abort();
+            session = contact = send = null;
+            toggle.textContent = "Air Mouse";
+            toggle.setAttribute("aria-pressed", "false");
+            controls.hidden = true;
+            padRow.hidden = false;
+        }
+        signal.addEventListener("abort", stop);
+        async function start() {
+            if( !target || signal.aborted || document.hidden ) return;
+            session = new AbortController();
+            quietUntil = 0;
+            const active = session.signal;
+            send = pointerSender(target, active, message => {
+                if( active.aborted ) return;
+                stop();
+                notify(message);
+            });
+            toggle.textContent = "Exit Air Mouse";
+            toggle.setAttribute("aria-pressed", "true");
+            controls.hidden = false;
+            padRow.hidden = true;
+            pad.scrollIntoView({block: "nearest"});
+            window.addEventListener("pagehide", stop);
+            document.addEventListener("visibilitychange", stop);
+            active.addEventListener("abort", () => {
+                window.removeEventListener("pagehide", stop);
+                document.removeEventListener("visibilitychange", stop);
+            });
+
+            // Request iOS motion access directly from the button gesture. A
+            // phone on an HTTP LAN address can still use the touchpad.
+            hint.textContent = "Swipe to move.";
+            if( !window.isSecureContext ) {
+                hint.textContent = "Swipe to move. Open GuyStation over HTTPS for motion controls.";
+                return;
+            }
+            if( !window.DeviceMotionEvent ) return;
+            try {
+                if( DeviceMotionEvent.requestPermission && await DeviceMotionEvent.requestPermission() !== "granted" ) {
+                    throw new Error();
+                }
+            } catch(err) {
+                if( !active.aborted ) hint.textContent = "Motion access denied. Swipe to move.";
+                return;
+            }
+            if( active.aborted ) return;
+            let last, moving = false;
+            function motion(event) {
+                const rate = event.rotationRate;
+                if( !rate || ![rate.alpha, rate.beta, rate.gamma].every(Number.isFinite) ) return;
+                if( !moving ) {
+                    hint.textContent = "Point your phone or swipe to move. Hold here to steady the cursor.";
+                    moving = true;
+                }
+                const dt = last === undefined ? 1 / 60 : (event.timeStamp - last) / 1000;
+                last = event.timeStamp;
+                if( dt <= 0 || dt > .1 || contact || performance.now() < quietUntil ) return;
+                // rotationRate supplies X, Y and Z in degrees per second.
+                // Rotate into screen coordinates, then project yaw onto the
+                // vertical axis so the phone works flat or tilted upright.
+                const angle = (screen.orientation ? screen.orientation.angle : window.orientation || 0) * Math.PI / 180;
+                const c = Math.cos(angle), s = Math.sin(angle);
+                const gravity = event.accelerationIncludingGravity || {};
+                const up = Math.abs(gravity.x * s + gravity.y * c) || 0;
+                const out = Math.abs(gravity.z) || 0;
+                const tilt = Math.atan2(up, out);
+                const yaw = (rate.alpha * s + rate.beta * c) * Math.sin(tilt) + rate.gamma * Math.cos(tilt);
+                const pitch = rate.alpha * c - rate.beta * s;
+                function travel(speed) {
+                    const magnitude = Math.max(0, Math.abs(speed) - 1.5);
+                    return -Math.sign(speed) * magnitude * dt * Math.min(40, 14 + magnitude * .55);
+                }
+                send(travel(yaw), travel(pitch));
+            }
+            window.addEventListener("devicemotion", motion);
+            active.addEventListener("abort", () => window.removeEventListener("devicemotion", motion));
+        }
+        return {stop, update(next) {
+            if( target !== next ) stop();
+            target = next;
+            toggle.disabled = !target;
+        }};
+    }
+
     async function open() {
         const form = document.createElement("div");
         form.id = "tv-remotes-form";
@@ -332,6 +515,7 @@ window.tvRemotes = (() => {
                 panel.appendChild(draft);
                 let target, keyboardOpen = false;
                 const keyboard = iconButton("keyboard", "Keyboard", () => {
+                    mouse.stop();
                     const destination = target;
                     keyboardOpen = padKeyboard.open(draft, () => { keyboardOpen = false; }, {
                         title: "Keyboard", done: "Send",
@@ -361,12 +545,14 @@ window.tvRemotes = (() => {
                 const quieter = control(volume, "volumeDown", "Volume Down", "volume-low");
                 const mute = control(volume, "mute", "Mute", "volume-xmark");
                 const louder = control(volume, "volumeUp", "Volume Up", "volume-high");
+                const mouse = airMouse(pad.parentElement, row(), signal, notify);
                 function setIcon(button, label, icon) {
                     button.title = label;
                     button.setAttribute("aria-label", label);
                     button.firstElementChild.className = "fas fa-" + icon;
                 }
                 updateMedia = state => {
+                    mouse.update(state.target);
                     if( target !== state.target ) {
                         if( keyboardOpen ) padKeyboard.cancel();
                         draft.value = "";

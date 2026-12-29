@@ -5,6 +5,7 @@
         <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
         <script src="/assets/socket.io.js"></script>
         <script src="/assets/index.js"></script>
+        <script src="/assets/players.js"></script>
         <script src="/assets/pad-keyboard.js"></script>
         <script src="/assets/pad-navigation.js"></script>
         <script src="/assets/tv-remotes.js"></script>
@@ -46,6 +47,9 @@
             </div>
             <input tabindex="-1" type="search" id="search" placeholder="Search"/>
         </div>
+        <button id="open-players" type="button" title="Players" aria-label="Players" aria-haspopup="dialog">
+            <i class="fas fa-user-circle" aria-hidden="true"></i>
+        </button>
         <div id="systems"></div>
         <div id="ip"></div>
         <div id="functions">
@@ -58,6 +62,7 @@
                     <button id="go-home"><i class="fas fa-home"></i></button>
                 </div>
                 <div class="function-row">
+                    <button id="favorite-game" title="Add to Favorites" aria-label="Add to Favorites"><i class="fas fa-star" aria-hidden="true"></i></button>
                     <button id="add-game"><i class="fas fa-plus"></i></button>
                     <button id="update-game"><i class="fas fa-sync"></i></button>
                     <button id="delete-game"><i class="fas fa-trash"></i></button>
@@ -66,6 +71,7 @@
             <div id="save-functions">
                 <div class="function-title">Save</div>
                 <div class="function-row">
+                    <button id="quick-resume" title="Quick Resume" aria-label="Quick Resume"><i class="fas fa-pause-circle" aria-hidden="true"></i></button>
                     <button id="add-save"><i class="fas fa-plus"></i></button>
                     <button id="update-save"><i class="fas fa-sync"></i></button>
                 </div>

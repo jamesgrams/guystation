@@ -704,6 +704,11 @@ async function resolveCatalog() {
         assert.deepStrictEqual(wii.extensions, ["Nunchuk", "None", "Classic", null]);
         assert.strictEqual(wii.extension, "Nunchuk");
         assert.deepStrictEqual(wii.keyboardProfile, profile);
+        const perGame = await state.resolveShadowGame({...request, system: "wii", profileNames: ["Other", "Remote"],
+            gameProfiles: [{name: "Classic", extension: "None"}, {name: "Deleted"}, {extension: "Nunchuk"}]});
+        assert.deepStrictEqual(perGame.controllerProfiles, [mapped[2], mapped[1], null]);
+        assert.deepStrictEqual(perGame.extensions, ["None", "None", "Nunchuk"]);
+        assert.strictEqual(perGame.extension, "None");
         assert.deepStrictEqual((await state.resolveShadowGame({...request, profileNames: ["constructor", "__proto__"]})).controllerProfiles, [null, null]);
         assert.strictEqual(spec.metadata.command, process.execPath);
         assert.strictEqual(spec.save, save);

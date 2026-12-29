@@ -12,11 +12,13 @@ const fsExtra = require('fs-extra');
 const { findLaunchRom, selectSaveLink, readMetadataFile, updateMetadataFile, emulatorArguments,
     restoreCitraMetadata, ensureVbamSaveOverrides } = require("./lib/game-files");
 const { createShadowSession } = require("./lib/shadow-session");
+const saveHistory = require("./lib/save-history");
+const quickResume = require("./lib/quick-resume");
 const {startShadowBrowser, isShadowTarget, tabCaptureFlag, createStationPage} = require("./lib/shadow-browser");
 const {createMediaPreviews} = require("./lib/media-previews");
 const {createPipVideo} = require("./lib/pip-video");
 const {createSwitch2Stream} = require("./lib/switch2-stream");
-const {createTvRemoteRouter, controlBrowserMedia, navigationKeys, remoteGameKeyArgs} = require("./lib/tv-remotes");
+const {createTvRemoteRouter, controlBrowserMedia, navigationKeys, remoteGameKeyArgs, remotePointerWindow} = require("./lib/tv-remotes");
 const {watchLocalTvGamepads} = require("./lib/local-tv-gamepads");
 const {createSteamLibrary} = require("./lib/steam-library");
 const {launchSteamSession, launchSteamLibrary, readSteamAccount} = require("./lib/steam-session");
@@ -26,7 +28,8 @@ const util = require('util');
 const exec = util.promisify(proc.exec);
 const execFile = util.promisify(proc.execFile);
 const path = require('path');
-const ip = require('ip');
+const {pipeline} = require('stream');
+const os = require('os');
 const headlessSession = process.env.GUYSTATION_HEADLESS === "1";
 const desktopAccount = headlessSession
     ? require("./lib/headless-account")(process.cwd())
@@ -36,31 +39,19 @@ if( headlessSession ) {
     process.env.GUYSTATION_USER = desktopAccount.username;
     process.env.HOME = desktopHome;
 }
-const ioHook = require('iohook');
-const rimraf = require('rimraf');
-const rimrafPromise = util.promisify(rimraf);
-const ks = require("node-key-sender");
 const multer = require('multer');
-const upload = multer({ dest: '/tmp/' });
+const upload = multer({ dest: '/tmp/', defParamCharset: 'utf8' });
 // IO Sockets server for screen
 const server = require('http').createServer();
-const io = require('socket.io')(server);
+const io = require('./lib/socket-server')(server);
 const axios = require('axios');
-const robot = require("robotjs");
-if( process.env.DISPLAY ) robot.setXDisplayName(process.env.DISPLAY);
-robot.setMouseDelay(0); // The client already paces pointer movement to its display.
-let moveRelativePointer;
-try {
-    moveRelativePointer = require("../node_modules/.guystation/screencast-pointer.node");
-} catch(err) {
-    // Keep pointer input available on older installations until their next build.
-    console.warn("Using basic screencast mouse input. Run npm run install to rebuild the pointer helper.", err.message);
-}
+const robot = require("../node_modules/.guystation/screencast-pointer.node");
+const {moveRelativePointer} = robot;
+if( !moveRelativePointer ) throw new Error("Run sh scripts/build-native.sh to update GuyStation's X11 input helpers.");
 const ioctl = require("ioctl");
 const uinput = require("./lib/uinput");
 const ScreencastInputQueue = require("./lib/screencast-input");
 const uinputStructs = require("./lib/uinput_structs");
-const ua = require('all-unpacker');
 const youtubedl = require('ytdl-core');
 const urlLib = require('url');
 const isBinaryFile = require("isbinaryfile").isBinaryFile;
@@ -103,6 +94,8 @@ const METADATA_FILENAME = "metadata.json";
 const SYSTEMS_DIR_FULL = WORKING_DIR + SEPARATOR + SYSTEMS_DIR;
 const steamLibrary = createSteamLibrary(desktopHome);
 const steamHistoryPath = path.join(WORKING_DIR, "steam-history.json");
+const Players = require("./lib/players");
+const players = new Players(path.join(WORKING_DIR, "players.json"));
 let steamCatalogRevision;
 let catalogPreviewsChanged = false;
 const mediaPreview = createMediaPreviews(path.join(SYSTEMS_DIR_FULL, "media", "previews"), () => { catalogPreviewsChanged = true; });
@@ -118,7 +111,6 @@ const LOCALHOST = "localhost";
 let IP = "";
 const IP_TRIES = 10;
 const IP_WAIT = 2000;
-const ESCAPE_KEY = 1;
 const ESCAPE_DOUBLE_TAP_MS = 500;
 const KILL_COMMAND = "kill -9 ";
 const KILL_FIRST_COMMAND = "kill ";
@@ -130,7 +122,6 @@ const MAX_ACTIVATE_TRIES = 30;
 const STARTUP_ACTIVATE_TRIES = MAX_ACTIVATE_TRIES + 9;
 const FOCUS_CHROMIUM_COMMAND = "wmctrl -a 'Chrom'";
 const TMP_ROM_LOCATION = "/tmp/tmprom";
-const TMP_SAVE_LOCATION = "/tmp/save";
 const NAND_ROM_FILE_PLACEHOLDER = "ROM_FILE_PLACEHOLDER";
 const BROWSER = "browser";
 const MEDIA = "media";
@@ -257,15 +248,12 @@ const CARD_PROFILE_OFF = " off";
 const GOOGLE_CHROME_AUDIO_IDENTIFIER = "google-chrome";
 const PACMD_PREFIX = headlessSession ? "" : 'export PULSE_RUNTIME_PATH="/run/user/$(id --user $(logname))/pulse/" && sudo -u $(logname) -E ';
 const DOWNLOAD_ROM_PREFIX = "/tmp/download_rom_";
-const DOWNLOAD_PC_PREFIX = "/tmp/download_pc";
-const PC_BACKUP_LOCATION = "/tmp/pc_backup";
 const STATUS_DOWNLOADING = "downloading";
 const STATUS_ROM_FAILED = "failed";
 const STRING_TYPE = "string";
 const OBJECT_TYPE = "object";
 const CHROMIUM_ARG = "--chromium";
 const SAMBA_FLAG = "--smb";
-const TMP_FOLDER_EXTENSION = "_folder";
 const REQUEST_LOCKED_CHECK_TIME = 100;
 const UPDATE_PERCENT_MINIMUM = 1;
 const RELOAD_MENU_PAGE_INTERVAL = 14400000; // 4 hours
@@ -487,6 +475,15 @@ let systemsDict = {};
 let systemsDictHash = "";
 let systemsDictHashNoPlaytimeInfo = "";
 let profilesDict = {};
+const gameEz = require("./lib/game-ez").createGameEz({
+    journal: path.join(desktopHome, ".local/state/guystation/ez-restore.json"),
+    configFor: async system => {
+        // A different player can hide this system after a station restart.
+        if( systemsDict[system] ) return systemsDict[system].config;
+        if( typeof system === "string" && /^[a-z0-9]+$/.test(system) ) return (await readSystemMetadata(system)).config;
+    },
+    setControls
+});
 
 let browser = null;
 let menuPage = null;
@@ -590,6 +587,68 @@ for( const router of [app, staticApp] ) {
 
 app.use( express.json({limit: '20000mb'}) );
 
+// A browser can be a catalog refresh behind another player using the TV.
+// Refuse edits from a stale dialog instead of writing to the new player's slot.
+app.use(["/launch", "/save", "/media", "/recent", "/favorite", "/players"], (req, res, next) => {
+    if( req.body && req.body.playerId && req.body.playerId !== players.current.id ) {
+        return writeActionResponse(req, res, "The active player changed. Refresh GuyStation and try again.");
+    }
+    next();
+});
+
+app.get("/players", async (req, res) => {
+    try {
+        const list = sambaOn ? (await axios.get(HTTP + sambaUrl + ":" + PORT + "/players?omitSystems=true",
+            {timeout: 4000})).data.players : players.list();
+        writeActionResponse(req, res, false, {players: list});
+    } catch(err) {
+        writeActionResponse(req, res, "Could not load players from the shared library.");
+    }
+});
+
+app.post("/players", async (req, res) => {
+    if( requestLocked ) return writeLockedResponse(req, res);
+    if( currentEmulator || pendingGameLaunches || shadowLaunch.running() ) {
+        return writeActionResponse(req, res, "Quit the game and any Shadow game before changing players.");
+    }
+    requestLocked = true;
+    try {
+        if( sambaOn ) {
+            await axios.post(HTTP + sambaUrl + ":" + PORT + "/players", {...req.body, omitSystems: true}, {timeout: 30000});
+        } else {
+            await players.change(req.body);
+        }
+        await getData();
+        writeActionResponse(req, res, false);
+    } catch(err) {
+        const remote = err.response && err.response.data;
+        writeActionResponse(req, res, remote && remote.message || (err.code ? "Could not update players." : err.message));
+    } finally {
+        requestLocked = false;
+    }
+});
+
+app.post("/favorite", async (req, res) => {
+    if( requestLocked ) return writeLockedResponse(req, res);
+    const {system, game, parents, favorite} = req.body;
+    if( typeof favorite !== "boolean" || !Array.isArray(parents) ||
+        ![system, game, ...parents].every(name => typeof name === "string" && name && name !== "." && name !== ".." && !/[\/\0]/.test(name)) ||
+        !Object.prototype.hasOwnProperty.call(systemsDict, system) || isInvalidGame(system, game, parents) ||
+        getGameDictEntry(system, game, parents).game !== game ) {
+        return writeActionResponse(req, res, ERROR_MESSAGES.noGame);
+    }
+    requestLocked = true;
+    try {
+        await updateGameMetaData(system, game, parents, () => ({favorite: favorite || null}));
+        await getData();
+        writeActionResponse(req, res, false);
+    } catch(err) {
+        writeActionResponse(req, res, "Could not update Favorites.");
+    } finally {
+        requestLocked = false;
+    }
+});
+
 // Endpoint to serve the basic HTML needed to run this app
 app.get("/", async function(request, response) {
     console.log("app serving / (GET)");
@@ -633,12 +692,18 @@ app.post("/launch", async function(request, response) {
             if( sambaOn && request.body.game && request.body.system !== "steam" ) await refreshSambaLaunchData();
             // Another client may have launched a game since this browser checked.
             let errorMessage = request.body.requireManualQuit === true && manualQuitConflict(request.body);
-            if( !errorMessage ) errorMessage = await launchGame( request.body.system, request.body.game, null, request.body.parents );
+            if( request.body.playerId && request.body.playerId !== players.current.id ) {
+                errorMessage = "The active player changed. Refresh GuyStation and try again.";
+            }
+            if( !errorMessage ) errorMessage = await launchGame(request.body.system, request.body.game, null, request.body.parents, false, false, request.body.gameControls, request.body.resumeToken);
             // A native emulator can exit or fail to spawn while its window is being activated.
             const running = currentEmulator && (currentEmulator === true || (currentSystem === "steam"
                 ? currentEmulator.running
                 : currentEmulator.pid && currentEmulator.exitCode === null && !currentEmulator.signalCode));
             const itemLaunched = Boolean(!errorMessage && request.body.game && currentSystem === request.body.system && running);
+            if( !itemLaunched && !errorMessage && request.body.resumeToken !== undefined ) {
+                errorMessage = "The emulator closed before Quick Resume finished. Your state has been kept.";
+            }
             if( itemLaunched ) {
                 await recordItemLaunch(request.body.system, request.body.game, request.body.parents)
                     .catch(err => console.error("Could not save recent launch", err));
@@ -656,6 +721,36 @@ app.post("/launch", async function(request, response) {
     else {
         writeLockedResponse( request, response );
     }
+});
+
+// Read the list only when Cocoa opens it. No catalog polling or ROM hashing
+// is needed to maintain a second index of suspended games.
+app.post("/quick-resume", async function(request, response) {
+    if( requestLocked || pendingGameLaunches ) return writeLockedResponse(request, response);
+    requestLocked = true;
+    try {
+        const {action, token} = request.body;
+        if( action === "list" ) {
+            const session = currentEmulator && currentEmulator.quickResume;
+            const running = session && {id: session.id, system: session.system, game: currentGame};
+            return writeActionResponse(request, response, false, {running, playing: !!currentEmulator, items: await suspendedGames()});
+        }
+        if( action === "suspend" ) {
+            const error = await suspendCurrentGame(token);
+            await getData();
+            return writeActionResponse(request, response, error);
+        }
+        if( action === "discard" ) {
+            const item = (await suspendedGames()).find(entry => entry.token === token);
+            if( !item ) return writeActionResponse(request, response, "Quick Resume changed. Reopen Quick Resume.");
+            await quickResume.discard(await activeResumeSave(item.system, item.game, item.parents), token);
+            return writeActionResponse(request, response, false);
+        }
+        return writeActionResponse(request, response, ERROR_MESSAGES.noGame);
+    } catch(err) {
+        console.warn("Quick Resume:", err.message);
+        writeActionResponse(request, response, err.code ? "Could not access Quick Resume. Check your save folder." : err.message);
+    } finally { requestLocked = false; }
 });
 
 // Quit a game
@@ -711,11 +806,25 @@ app.post("/home", async function(request, response) {
 // A Samba menu sends the write to the storage host, but the shadow game
 // using this slot belongs to the player station. Check both ends.
 app.post("/game/check-edit", rejectProtectedEdit, function(request, response) {
+    const {system, game, parents, restoreSave} = request.body;
+    if( restoreSave && Array.isArray(parents) && isBeingPlayed(system, game, parents) ) {
+        return writeActionResponse(request, response, ERROR_MESSAGES.gameBeingPlayed);
+    }
     writeActionResponse(request, response, false);
 });
 
-// Add a save
+// Listing is read-only and works while the emulator is paused. Restoring
+// also goes through the same shadow and Samba guards as the other save edits.
+app.post("/save/history", async function(request, response) {
+    await handleSaveHistory(request, response, false);
+});
+
 app.use("/save", rejectProtectedEdit);
+app.post("/save/restore", async function(request, response) {
+    await handleSaveHistory(request, response, true);
+});
+
+// Add a save
 app.post("/save", async function(request, response) {
     console.log("app serving /save (POST) with body: " + JSON.stringify(request.body));
     if( ! requestLocked ) {
@@ -1147,7 +1256,8 @@ app.post("/controls", async function(request, response) {
     if( ! requestLocked ) {
         requestLocked = true;
         try {
-            let errorMessage = await setControls( request.body.systems, request.body.values, request.body.controller, request.body.nunchuk, request.body.noExtension );
+            let errorMessage = await gameEz.defaults(io => setControls(request.body.systems, request.body.values,
+                request.body.controller, request.body.nunchuk, request.body.noExtension, io));
             requestLocked = false;
             writeActionResponse( request, response, errorMessage );
         }
@@ -1168,7 +1278,7 @@ app.post("/controls-multiple", async function(request, response) {
     if( ! requestLocked ) {
         requestLocked = true;
         try {
-            let errorMessage = await setMultipleControls( request.body.controllers );
+            let errorMessage = await gameEz.defaults(io => setMultipleControls(request.body.controllers, io));
             requestLocked = false;
             writeActionResponse( request, response, errorMessage );
         }
@@ -1472,7 +1582,9 @@ startGuystation().catch(err => {
 
 async function startGuystation() {
     IP = await getIp();
+    if( !sambaOn ) await players.load();
     await getData(true);
+    await gameEz.recover().catch(err => console.warn("Could not restore game controls:", err.message));
     await launchBrowser();
     // Only this machine's menu owns its physical controllers and TV choices.
     // A Bluetooth pad can use its first press to connect before Chrome sees it.
@@ -1519,7 +1631,7 @@ async function stopGuystation() {
         if( browser && browser.isConnected() ) await browser.close();
     }
     finally {
-        // The native input hook can hang Node's exit handlers after Chrome has closed.
+        // Restore the default signal handler before terminating the server.
         process.removeListener(SIGTERM, stopGuystation);
         process.kill(process.pid, SIGTERM);
     }
@@ -1550,7 +1662,8 @@ function rejectProtectedEdit(request, response, next) {
     const {system, game, oldSystem, oldGame} = request.body;
     let {parents, oldParents} = request.body;
     let error;
-    if( system === "steam" || oldSystem === "steam" ) error = "Manage Steam games and saves in Steam";
+    if( players.current.blocked.length && request.path === "/game" ) error = "Switch to an unrestricted player to edit the library.";
+    else if( system === "steam" || oldSystem === "steam" ) error = "Manage Steam games and saves in Steam";
     else {
         try {
             if( typeof parents === "string" ) parents = JSON.parse(parents);
@@ -1587,7 +1700,7 @@ function isInvalidName( name ) {
  * @returns {(boolean|string)} False if the name is ok, or an error message if it is not.
  */
 function isInvalidFileName( file ) {
-    if( file == METADATA_FILENAME || file == COVER_FILENAME ) {
+    if( file == METADATA_FILENAME || file == COVER_FILENAME || file === "guystation-players" || file === ".save-history" ) {
         return ERROR_MESSAGES.invalidFileName;
     }
     return false;
@@ -1638,6 +1751,7 @@ function writeResponse( request, response, status, object, code, contentType ) {
     let responseSystemsDict = omitSystems || libraryUnchanged ? null : systemsDict;
 
     let responseObject = Object.assign( {status:status, systems: responseSystemsDict, systemsDictHash: systemsDictHash, systemsDictHashNoPlaytimeInfo: systemsDictHashNoPlaytimeInfo, fullscreenPip: fullscreenPip, ip: IP}, object );
+    if( responseSystemsDict ) responseObject.player = players.published || players.current;
     response.end(JSON.stringify(responseObject));
 }
 
@@ -1704,8 +1818,15 @@ async function launchBrowser() {
     }
     if( headlessSession ) options.args.push("--disable-gpu");
     if( !settings.windowed ) options.args.push("--start-fullscreen");
-    if(process.argv.indexOf(CHROMIUM_ARG) == -1) {
-        options.executablePath = LINUX_CHROME_PATH;
+    options.executablePath = LINUX_CHROME_PATH;
+    if( process.argv.includes(CHROMIUM_ARG) ) {
+        // puppeteer-core uses the installed browser. Keep earlier local Chromium installs usable.
+        const cache = path.join(__dirname, "../node_modules/puppeteer/.local-chromium");
+        const bundled = fs.existsSync(cache) ? fs.readdirSync(cache).sort().reverse()
+            .map(dir => path.join(cache, dir, "chrome-linux/chrome")) : [];
+        options.executablePath = [process.env.CHROMIUM_BIN, "/usr/bin/chromium", "/usr/bin/chromium-browser",
+            "/snap/bin/chromium", ...bundled].find(file => file && fs.existsSync(file));
+        if( !options.executablePath ) throw new Error("Install Chromium or set CHROMIUM_BIN to use --chromium.");
     }
     browser = await puppeteer.launch(options);
     let context = await browser.defaultBrowserContext();
@@ -1744,7 +1865,7 @@ async function launchBrowser() {
     });
 
     if( !dedicatedMenuWindow ) await menuPage.goto(menuUrl.href);
-    ks.sendKey('tab');
+    await menuPage.keyboard.press("Tab");
 
     browser.on("targetdestroyed", async target => {
         if( stoppingGuystation || isShadowTarget(target) || (target.type() !== "page" && target.type() !== "other") ) return;
@@ -2448,7 +2569,7 @@ async function launchBrowseTab( url, script, cover ) {
 async function runScript( page, script ) {
     for( let scriptLine of script ) {
         for( let i=0; i<BROWSE_LINE_TRIES; i++ ) {
-            await page.waitFor(BROWSE_SCRIPT_INTERVAL);
+            await page.waitForTimeout(BROWSE_SCRIPT_INTERVAL);
             try {
                 await page.evaluate(scriptLine);
                 break;
@@ -2600,6 +2721,7 @@ async function refreshSambaLaunchData() {
  */
 async function getData( startup, noPlaying, nonessential ) {
     let newSystemsDict = {};
+    const scanningFor = players.current;
     async function scanSteam() {
         return steamLibrary.scan().catch(err => {
             console.warn("Could not scan the local Steam library", err.message);
@@ -2626,8 +2748,9 @@ async function getData( startup, noPlaying, nonessential ) {
             catch(err) { if( err.code !== "ENOENT" ) console.warn("Could not read Steam playtime", err.message); }
             const games = {};
             for( const {appId, name, coverPath} of installedSteam ) {
-                const metadata = history[appId] || {};
+                const metadata = players.progress(history[appId] || {});
                 const item = {game: appId, title: name, playtimeInfo: getTotalPlaytime(metadata)};
+                if( metadata.favorite ) item.favorite = true;
                 if( Number.isFinite(metadata.lastLaunched) ) item.lastLaunched = metadata.lastLaunched;
                 if( coverPath ) item.cover = {url: "/steam/art/" + appId, width: 600, height: 900};
                 if( !noPlaying && isBeingPlayed("steam", appId, []) ) item.playing = true;
@@ -2637,13 +2760,16 @@ async function getData( startup, noPlaying, nonessential ) {
             if( !noPlaying && isBeingPlayed("steam", null, []) ) shelf.playing = true;
             newSystemsDict.steam = shelf;
         }
+        // A slow scan from before a profile switch must never replace the new catalog.
+        if( !sambaOn && scanningFor !== players.current ) return;
+        players.catalog(newSystemsDict);
         systemsDict = newSystemsDict;
         setSystemsDictHash();
         steamCatalogRevision = JSON.stringify(installedSteam);
     }
 
     function setSystemsDictHash() {
-        systemsDictHash = hash(systemsDict);
+        systemsDictHash = hash([players.current, systemsDict]);
         let systemsDictNoPlaytimeInfo = JSON.parse(JSON.stringify(systemsDict));
         for( let system in systemsDictNoPlaytimeInfo ) {
             deleteKeyRecursive(systemsDictNoPlaytimeInfo[system].games, "playtimeInfo");
@@ -2651,7 +2777,7 @@ async function getData( startup, noPlaying, nonessential ) {
             deleteKeyRecursive(systemsDictNoPlaytimeInfo[system].games, "seconds");
             deleteKeyRecursive(systemsDictNoPlaytimeInfo[system].games, "track");
         }
-        systemsDictHashNoPlaytimeInfo = hash( systemsDictNoPlaytimeInfo );
+        systemsDictHashNoPlaytimeInfo = hash([players.current, systemsDictNoPlaytimeInfo]);
     }
 
     function setCurrentPlaying() {
@@ -2678,6 +2804,11 @@ async function getData( startup, noPlaying, nonessential ) {
         try {
             const {data: json} = await axios.get( HTTP + sambaUrl + ":" + PORT + "/data" + (nonessential ? "?nonessential=1" : ""), { timeout: 5000 } );
             const sharedSystems = Object.keys(json.systems).filter(system => system !== "steam");
+            if( json.player && json.player.id !== players.current.id && (currentEmulator || shadowLaunch.running()) ) {
+                // The TV on this station still owns its original save until Quit.
+                return;
+            }
+            players.follow(json.player);
             // Use the server's game catalog and resolve emulator commands and settings for this player.
             let metadata = sambaSystemMetadata;
             if( !metadata || !sambaCatalogHash || sambaCatalogHash !== json.systemsDictHash ) {
@@ -2817,12 +2948,12 @@ async function generateGames(system, games, parents=[], startup, noPlaying) {
             gameData.installer = metadataFileContents.installer;
             gameData.romCandidates = metadataFileContents.romCandidates;
             gameData.isPlaylist = metadataFileContents.isPlaylist;
-            // gameData.sessions = metadataFileContents.sessions;
-            // sessions themselves takes up too much memory, and we only actually need the playtime info
-            gameData.playtimeInfo = getTotalPlaytime(metadataFileContents);
-            if( Number.isFinite(metadataFileContents.lastLaunched) ) gameData.lastLaunched = metadataFileContents.lastLaunched;
-            if( metadataFileContents.seconds ) gameData.seconds = metadataFileContents.seconds;
-            if( metadataFileContents.track ) gameData.track = metadataFileContents.track;
+            const progress = players.progress(metadataFileContents);
+            gameData.playtimeInfo = getTotalPlaytime(progress);
+            if( progress.favorite ) gameData.favorite = true;
+            if( Number.isFinite(progress.lastLaunched) ) gameData.lastLaunched = progress.lastLaunched;
+            if( progress.seconds ) gameData.seconds = progress.seconds;
+            if( progress.track ) gameData.track = progress.track;
             if( metadataFileContents.siteUrl ) {
                 gameData.siteUrl = metadataFileContents.siteUrl;
                 if( metadataFileContents.script ) {
@@ -2870,6 +3001,7 @@ async function generateGames(system, games, parents=[], startup, noPlaying) {
             let savesInfo = await generateSaves(system, game, curParents);
             gameData.currentSave = savesInfo.currentSave;
             gameData.saves = savesInfo.savesDict;
+            if( players.current.id !== "default" ) gameData.saveOwner = players.current.id;
 
             // If this game is being played, indicate as such
             if( !noPlaying && isBeingPlayed( system, game, curParents ) ) {
@@ -2904,7 +3036,9 @@ async function generateGames(system, games, parents=[], startup, noPlaying) {
  * @returns {Promise<Object>} A promise containing an object with a currentSave key containing the current save and a savesDict key containing the saves information.
  */
 async function generateSaves( system, game, parents ) {
-    let savesDir = generateSavesDir(system, game, parents);
+    // Pin the entire scan to this path, including repairs if a profile switches mid-read.
+    const savesDir = generateSavesDir(system, game, parents);
+    const current = path.join(savesDir, CURRENT_SAVE_DIR);
     let saves = [];
     // Try to read all the saves in the saves directory
     // save states are handled from within the emulator itself
@@ -2917,9 +3051,7 @@ async function generateSaves( system, game, parents ) {
     }
     // We need at least one save
     if( !sambaOn && !saves.length ) {
-        // Force the save update, becase systemsDict won't be updated to pass the error check yet,
-        // and since we're doing it, there won't be any errors.
-        await newSave( system, game, DEFAULT_SAVE_DIR, true, parents ); // create a default save directory
+        await fsExtra.ensureDir(path.join(savesDir, DEFAULT_SAVE_DIR, SCREENSHOTS_DIR));
         saves.push( DEFAULT_SAVE_DIR );
     }
 
@@ -2927,7 +3059,7 @@ async function generateSaves( system, game, parents ) {
     let savesDict = {};
     // Get the contents of the screenshots for the save
     for( let save of saves ) {
-        let screenshotsDir = generateScreenshotsDir(system, game, save, parents);
+        let screenshotsDir = path.join(savesDir, save, SCREENSHOTS_DIR);
         let saveData = {};
         saveData.save = save;
         saveData.screenshots = [];
@@ -2945,7 +3077,7 @@ async function generateSaves( system, game, parents ) {
         savesDict[save] = saveData;
     }
 
-    let currentSave = await getCurrentSave(system, game, parents);
+    let currentSave = await getCurrentSave(system, game, parents, current);
     // if the current save isn't working -- i.e. the symlink is messed up, get another one.
     // we know there will be at least one, since if there were 0 we already created one
     if( !currentSave && sambaOn ) {
@@ -2954,7 +3086,7 @@ async function generateSaves( system, game, parents ) {
         if( previous && saves.includes(previous.currentSave) ) currentSave = previous.currentSave;
         else if( saves.length === 1 ) currentSave = saves[0];
     } else if( !currentSave ) {
-        currentSave = await selectSaveLink(generateSaveDir(system, game, CURRENT_SAVE_DIR, parents), saves[0], saves);
+        currentSave = await selectSaveLink(current, saves[0], saves);
     }
 
     return Promise.resolve({ savesDict: savesDict, currentSave: currentSave });
@@ -3044,6 +3176,7 @@ function generateGameMetaDataLocation(system, game, parents) {
  * @returns {Promise} A promise containing false.
  */
 function updateGameMetaData(system, game, parents, content) {
+    content = players.changes(content);
     if( system === "steam" ) {
         return updateMetadataFile(steamHistoryPath, history => {
             const metadata = history[game] || {};
@@ -3077,7 +3210,9 @@ function recordItemLaunch(system, game, parents = []) {
  * @returns {string} The directory of the game saves (e.g. /home/user/guystation/systems/gba/games/super-mario-world/saves).
  */
 function generateSavesDir(system, game, parents) {
-    return generateGameDir(system, game, parents) + SEPARATOR + SAVES_DIR;
+    const root = generateGameDir(system, game, parents);
+    const id = players.current.id;
+    return id === "default" ? root + SEPARATOR + SAVES_DIR : path.join(root, "guystation-players", id, SAVES_DIR);
 }
 
 /**
@@ -3210,8 +3345,9 @@ async function syncMenuInput() {
 
 // Resolve all paths and commands from this station's catalog. A remote player
 // can request an item and saved profiles, never supply a file or command.
-async function resolveShadowGame({system, game, parents, extension, profileNames}) {
+async function resolveShadowGame({system, game, parents, extension, profileNames = [], gameProfiles = [], playerId}) {
     if( sambaOn && system !== "steam" ) await refreshSambaLaunchData();
+    if( playerId && playerId !== players.current.id ) throw new Error("The active player changed. Refresh GuyStation and try again.");
     const invalid = isInvalidGame(system, game, parents);
     if( invalid ) throw new Error(invalid);
     if( system === "steam" ) {
@@ -3254,13 +3390,18 @@ async function resolveShadowGame({system, game, parents, extension, profileNames
     // host emulator configuration or accept a binding object from a viewer.
     const profiles = await fsExtra.readJson(EZ_CONTROL_PATH).catch(() => null);
     const keyboardProfile = profiles && profiles["Virtual Keyboard"];
-    const controllerProfiles = (profileNames || []).map(name => {
+    function savedProfile(name) {
         if( !name || !profiles || !Object.prototype.hasOwnProperty.call(profiles, name) ) return null;
         const profile = profiles[name];
         return profile && typeof profile === "object" && !Array.isArray(profile) ? profile : null;
-    });
-    const extensions = system === "wii" ? controllerProfiles.map(profile => profile &&
-        (profile.noExtension ? "None" : profile.nunchuk ? "Nunchuk" : "Classic")) : undefined;
+    }
+    const controllerProfiles = profileNames.map(savedProfile);
+    for( let i = 0; i < gameProfiles.length; i++ ) {
+        controllerProfiles[i] = savedProfile(gameProfiles[i] && gameProfiles[i].name) || controllerProfiles[i] || null;
+    }
+    const extensions = system === "wii" ? controllerProfiles.map((profile, i) =>
+        (gameProfiles[i] && gameProfiles[i].extension) ||
+        (profile && (profile.noExtension ? "None" : profile.nunchuk ? "Nunchuk" : "Classic"))) : undefined;
     if( extensions && extensions[0] ) extension = extensions[0];
     return {system, rom, metadata, save, args, extension, extensions, keyboardProfile, controllerProfiles, sourceHome: desktopHome};
 }
@@ -3296,9 +3437,81 @@ function stopLaunchCover(cover = launchCover) {
     cover.stdin.end();
 }
 
+async function activeResumeSave(system, game, parents) {
+    const entry = getGameDictEntry(system, game, parents);
+    const save = await saveHistory.activeSlot(generateSavesDir(system, game, parents), entry && entry.currentSave);
+    if( !entry || path.basename(save) !== entry.currentSave ) {
+        throw new Error("Select a valid save for Quick Resume.");
+    }
+    return save;
+}
+
+async function suspendedGames() {
+    const items = [];
+    async function visit(system, games, parents) {
+        for( const [game, entry] of Object.entries(games) ) {
+            if( entry.isFolder ) await visit(system, entry.games, parents.concat(game));
+            else if( entry.currentSave && quickResume.supports(system, systemsDict[system].command, entry.rom) &&
+                !isInvalidGame(system, game, parents) ) {
+                const dir = generateSaveDir(system, game, entry.currentSave, parents);
+                const info = await quickResume.info(dir).catch(() => null);
+                if( info ) items.push({system, game, parents, save: entry.currentSave, ...info});
+            }
+        }
+    }
+    for( const system of ["snes", "gba", "n64"] ) {
+        if( systemsDict[system] && !players.current.blocked.includes(system) ) await visit(system, systemsDict[system].games, []);
+    }
+    return items.sort((a, b) => b.savedAt - a.savedAt);
+}
+
+async function suspendCurrentGame(token) {
+    const emulator = currentEmulator;
+    const session = emulator && emulator.quickResume;
+    if( !session || session.id !== token ) return "The running game changed. Reopen Quick Resume.";
+    const parents = currentParentsString.split(SEPARATOR).filter(Boolean);
+    const save = await activeResumeSave(currentSystem, currentGame, parents);
+    if( session.save !== save ) return "The active save changed. Your game is still open.";
+    const playing = () => emulator === currentEmulator && emulator.exitCode === null && !emulator.signalCode;
+    const paused = emulator.menuRequested;
+    pendingGameLaunches++;
+    try {
+        await syncMenuInput();
+        await quickResume.suspend(session, async keys => {
+            // Home stops the emulator with SIGSTOP. Wake only this process
+            // and verify its focused window before sending the save shortcut.
+            if( !playing() ) throw new Error("The running game changed.");
+            if( paused ) emulator.kill("SIGCONT");
+            // SDL minimizes Mupen on focus loss. The window manager also
+            // lists minimized top-level windows, unlike a visible-only search.
+            const {stdout} = await execFile("wmctrl", ["-lp"]);
+            const windows = stdout.trim().split("\n").map(row => row.trim().split(/\s+/))
+                .filter(fields => Number(fields[2]) === emulator.pid);
+            if( windows.length !== 1 ) throw new Error("Open the game and close any emulator dialogs first.");
+            const window = windows[0][0];
+            await execFile("xdotool", ["windowactivate", "--sync", window], {timeout: 2000});
+            if( !await activeGameWindow(emulator, true) || !playing() ) throw new Error("Could not focus the running game.");
+            await execFile("xdotool", ["key", "--clearmodifiers", "--delay", "65", ...keys]);
+        }, playing);
+        if( !playing() ) return "The game closed while suspending.";
+        return await quitGame();
+    } catch(err) {
+        if( paused && playing() ) {
+            emulator.kill("SIGSTOP");
+            await menuPage.bringToFront().catch(console.error);
+        }
+        if( err.code ) return "Couldn't suspend this game. Check the emulator window and save folder.";
+        throw err;
+    } finally {
+        pendingGameLaunches--;
+        await syncMenuInput();
+    }
+}
+
 // Cover validation, slow startups, resumes and the gap between games. Playlists
 // and NAND setup can recursively launch a game before the outer call completes.
 async function launchGame(...args) {
+    if( players.current.blocked.includes(args[0]) ) return "This system is blocked for the current player.";
     const unavailable = shadowLaunch.conflict(args[0]);
     if( unavailable ) return unavailable;
     pendingGameLaunches++;
@@ -3324,7 +3537,10 @@ async function launchGame(...args) {
  * @param {boolean} [forceNoNand] - Do not update nand symlinks.
  * @returns {Promise<(boolean|string)>} A promise containing an error message if there was an error, or false if there was not.
  */
-async function openGame(system, game, restart=false, parents=[], dontSaveResolution, forceNoNand) {
+async function openGame(system, game, restart=false, parents=[], dontSaveResolution, forceNoNand, gameControls, resumeToken) {
+    if( resumeToken !== undefined && (!game || !Array.isArray(parents) ||
+        ![system, game, ...parents].every(part => typeof part === "string" && part && part !== "." && part !== ".." && !/[\/\0]/.test(part)) ||
+        !["snes", "gba", "n64"].includes(system)) ) return ERROR_MESSAGES.noGame;
     if( system === "steam" ) return launchSteam(game, parents);
 
     let launchRom;
@@ -3365,6 +3581,19 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
         catch(err) { return "Install PlayStation support on this station with sh scripts/install-ps1.sh"; }
     }
 
+    // Verify the requested save and the actual cartridge before replacing a running game.
+    let resumeState, resumeSave;
+    if( resumeToken !== undefined ) {
+        if( !launchRom || !quickResume.supports(system, systemsDict[system].command, launchRom.name) ) return ERROR_MESSAGES.noGame;
+        if( isBeingPlayed(system, game, parents) ) return "Quit or suspend the running game before loading its Quick Resume.";
+        try {
+            resumeSave = await activeResumeSave(system, game, parents);
+            resumeState = await quickResume.load(resumeSave, resumeToken, system, launchRom.location);
+        } catch(err) {
+            return err.code ? "Couldn't read Quick Resume for this save." : err.message;
+        }
+    }
+
     // Call on the first child if this is a playlist
     if( !noGame && gameDictEntry.isPlaylist ) {
         const trackParents = parents.concat(game);
@@ -3381,7 +3610,7 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
         let ps1LaunchDir, ps1Discs;
         if( system === SYSTEM_PS1 && !noGame ) {
             try {
-                ps1LaunchDir = await fsExtra.mkdtemp(path.join(require("os").tmpdir(), "guystation-ps1-"));
+                ps1LaunchDir = await fsExtra.mkdtemp(path.join(os.tmpdir(), "guystation-ps1-"));
                 const {stdout} = await execFile("python3", [path.join(__dirname, "../scripts/ps1-media.py"), launchRom.location, ps1LaunchDir]);
                 ps1Discs = JSON.parse(stdout);
             }
@@ -3448,9 +3677,9 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
         // Also update it if it uses NAND symlinks at all. This will account for if we've
         // copied files onto a system or used SAMBA to share files and we're starting a game.
         let nandPromise = null;
-        if( !forceNoNand && !noGame && systemsDict[system].nandPathCommand ) {
-            nandPromise = await updateNandSymlinks( system, game, null, parents, async () => {
-                await launchGame(system, game, true, parents, dontSaveResolution, true);
+        if( (!forceNoNand || system === SYSTEM_WII) && !noGame && systemsDict[system].nandPathCommand ) {
+            nandPromise = await updateNandSymlinks( system, game, null, parents, forceNoNand ? null : async () => {
+                await launchGame(system, game, true, parents, dontSaveResolution, true, gameControls);
                 return Promise.resolve(false);
             } );
         }
@@ -3494,6 +3723,10 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
                 LD_PRELOAD: [library, env.LD_PRELOAD].filter(Boolean).join(" ")
             };
         }
+        const wiiSave = nandPromise && nandPromise.wiiSave;
+        const historySlot = wiiSave ? wiiSave.slot : !noGame && system !== SYSTEM_PC && system !== SYSTEM_DOS &&
+            await saveHistory.begin(generateSavesDir(system, game, parents), gameDictEntry.currentSave);
+        if( wiiSave ) await saveHistory.record(historySlot);
         if( !noGame ) {
             const dolphin = system === SYSTEM_NGC || system === SYSTEM_WII;
             // Batch mode opens only the renderer. Selecting the system itself
@@ -3501,7 +3734,54 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
             if( dolphin ) arguments.unshift("-b");
             await startLaunchCover(dolphin ? "dolphin" : undefined);
         }
-        currentEmulator = proc.spawn( command, arguments, {detached: true, stdio: 'ignore', env} );
+        // Stage controls after quitting the previous game, including its final
+        // config writes. A refocus never touches the running game's bindings.
+        let restoreControls, resumeSession;
+        try {
+            if( systemsDict[system].config ) restoreControls = await gameEz.apply(system, noGame ? null : gameControls);
+            if( launchRom && quickResume.supports(system, command, launchRom.name) ) {
+                try {
+                    const save = await activeResumeSave(system, game, parents);
+                    if( resumeState && save !== resumeSave ) throw new Error("Your active save changed. Reopen Quick Resume.");
+                    resumeSession = await quickResume.prepare({system, save, home: desktopHome, rom: launchRom.location, state: resumeState});
+                    if( system === SYSTEM_GBA ) arguments.push(...resumeSession.args);
+                    else arguments.unshift(...resumeSession.args);
+                    env = {...env, ...resumeSession.env};
+                } catch(err) {
+                    // Ordinary launches still work with custom emulator profiles.
+                    if( resumeState ) {
+                        if( restoreControls ) await restoreControls();
+                        stopLaunchCover();
+                        return err.code === "EEXIST" ? "VBA-M slot 9 is occupied. Your state has been kept." :
+                            err.code ? "Couldn't prepare Quick Resume. Your state has been kept." : err.message;
+                    }
+                    console.warn("Quick Resume unavailable:", err.message);
+                }
+            }
+            currentEmulator = proc.spawn( command, arguments, {detached: true, stdio: 'ignore', env} );
+            if( resumeSession ) {
+                currentEmulator.quickResume = resumeSession;
+                currentEmulator.once("close", () => resumeSession.close().catch(console.error));
+            }
+        } catch(err) {
+            if( resumeSession ) await resumeSession.close();
+            if( restoreControls ) await restoreControls();
+            if( ps1LaunchDir ) await fsExtra.remove(ps1LaunchDir);
+            throw err;
+        }
+        if( restoreControls ) {
+            currentEmulator.restoreControls = restoreControls;
+            currentEmulator.once("exit", () => restoreControls().catch(console.error));
+            currentEmulator.once("error", function() {
+                if( !this.pid ) restoreControls().catch(console.error);
+            });
+        }
+        if( historySlot && currentEmulator.pid ) {
+            // Keep this listener on explicit Quit too. Some emulators only
+            // flush SRAM or memory cards during shutdown.
+            const emulator = currentEmulator;
+            emulator.historyDone = new Promise(done => emulator.once("exit", () => done(saveHistory.record(historySlot, wiiSave))));
+        }
         currentEmulator.menuRequested = false;
         if( env.GUYSTATION_GAME_WINDOW ) currentEmulator.windowEnv = env;
         if( system === SYSTEM_PC && !noGame ) {
@@ -3549,7 +3829,9 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
                     await execPromise( systemsDict[system].activateCommand );
                     if( emulator !== currentEmulator || emulator.menuRequested ) return false;
                     if( systemsDict[system].fullScreenButtons ) {
-                        ks.sendCombination( systemsDict[system].fullScreenButtons );
+                        const keys = systemsDict[system].fullScreenButtons.map(key =>
+                            /^f\d+$/i.test(key) ? key.toUpperCase() : key.toLowerCase() === "enter" ? "Return" : key);
+                        await execFile("xdotool", ["key", keys.join("+")]);
                     }
                     break;
                 }
@@ -3557,7 +3839,7 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
             }
         }
 
-        if( nandPromise ) { // This will essentially relaunch the game
+        if( nandPromise && nandPromise.promise ) { // This will essentially relaunch the game
             let val = await nandPromise.promise;
             return val;
         }
@@ -3694,6 +3976,8 @@ async function quitGame(keepMediaPlayer = false) {
                 console.log(err);
                 /* This is probably because the process quit without us knowing */
             }
+            if( currentEmulator.restoreControls ) await currentEmulator.restoreControls();
+            if( currentEmulator.historyDone ) await Promise.race([currentEmulator.historyDone, sleep(3000)]);
             await ensureProperResolution();
         }
         else if( currentSystem == MEDIA ) {
@@ -3882,6 +4166,46 @@ function isBeingPlayedRecursive(system, folder, parents) {
     return false;
 }
 
+async function handleSaveHistory(request, response, restore) {
+    const {system, game, parents, save, version} = request.body;
+    const valid = part => typeof part === "string" && part && part !== "." && part !== ".." && !/[\/\0]/.test(part);
+    const fail = message => writeActionResponse(request, response, message);
+    if( !Array.isArray(parents) || ![system, game, save, ...parents].every(valid) ||
+        save === CURRENT_SAVE_DIR || [BROWSER, MEDIA, SYSTEM_PC, SYSTEM_DOS, "steam"].includes(system) ||
+        !Object.prototype.hasOwnProperty.call(systemsDict, system) || systemsDict[system].readOnly ) {
+        return fail(ERROR_MESSAGES.saveDoesNotExist);
+    }
+    const entry = getGameDictEntry(system, game, parents);
+    if( !entry || entry.isFolder || entry.isPlaylist || !entry.saves ||
+        !Object.prototype.hasOwnProperty.call(entry.saves, save) ) return fail(ERROR_MESSAGES.saveDoesNotExist);
+    if( restore ) {
+        if( requestLocked || pendingGameLaunches ) return writeLockedResponse(request, response);
+        if( isBeingPlayed(system, game, parents) || shadowLaunch.protects(system, game, parents) ) {
+            return fail(ERROR_MESSAGES.gameBeingPlayed);
+        }
+        requestLocked = true;
+    }
+    try {
+        const slot = generateSaveDir(system, game, save, parents);
+        const relative = path.relative(SYSTEMS_DIR_FULL, slot);
+        if( relative.startsWith(".." + path.sep) ||
+            await fsExtra.realpath(slot) !== path.join(await fsExtra.realpath(SYSTEMS_DIR_FULL), relative) ) {
+            return fail(ERROR_MESSAGES.saveDoesNotExist);
+        }
+        if( !restore ) {
+            const versions = await saveHistory.list(slot);
+            return writeActionResponse(request, response, false, {versions});
+        }
+        await saveHistory.restore(slot, version);
+        writeActionResponse(request, response, false);
+    } catch(err) {
+        console.warn("Save history:", err.message);
+        fail(restore ? "Could not restore this version. Check the save history and try again." : "Could not read save history.");
+    } finally {
+        if( restore ) requestLocked = false;
+    }
+}
+
 /**
  * Get the current save for a game.
  * @param {string} system - The system the game is for.
@@ -3889,9 +4213,7 @@ function isBeingPlayedRecursive(system, folder, parents) {
  * @param {Array<string>} parents - An array of parent folders for a game.
  * @returns {Promise<(boolean|string)>} A promise containing the name of the current save or false if the save couldn't be fetched.
  */
-async function getCurrentSave(system, game, parents) {
-
-    let currentSaveDir = generateSaveDir( system, game, CURRENT_SAVE_DIR, parents );
+async function getCurrentSave(system, game, parents, currentSaveDir = generateSaveDir(system, game, CURRENT_SAVE_DIR, parents)) {
 
     try {
         let readLink = await fsExtra.readlink( currentSaveDir );
@@ -3967,6 +4289,7 @@ async function updateSave(system, game, parents=[], oldSave, save) {
     // Make sure the game is valid
     let isInvalid = isInvalidGame( system, game, parents );
     if( isInvalid ) return Promise.resolve(isInvalid);
+    if( isBeingPlayed(system, game, parents) ) return ERROR_MESSAGES.gameBeingPlayed;
     // This name is reserved (current)
     if( save == CURRENT_SAVE_DIR ) {
         return Promise.resolve(ERROR_MESSAGES.usingReservedSaveName);
@@ -3989,6 +4312,12 @@ async function updateSave(system, game, parents=[], oldSave, save) {
     let oldSaveDir = generateSaveDir( system, game, oldSave, parents );
     let saveDir = generateSaveDir( system, game, save, parents );
     await fsExtra.move( oldSaveDir, saveDir );
+    try {
+        await saveHistory.rename(oldSaveDir, saveDir);
+    } catch(err) {
+        await fsExtra.move(saveDir, oldSaveDir);
+        throw err;
+    }
 
     if( currentSave == oldSave ) {
         // force is true since gamedict hasn't been updated
@@ -4064,7 +4393,8 @@ async function deleteSave(system, game, save, parents=[]) {
     let saveDir = generateSaveDir( system, game, save, parents );
 
     // Delete the save
-    await rimrafPromise( saveDir );
+    await fsExtra.remove( saveDir );
+    await saveHistory.remove(saveDir);
         
     // Check if the symbolic link is now broken
     let currentSave = await getCurrentSave( system, game, parents );
@@ -4182,7 +4512,7 @@ async function addGame( system, game, file, parents=[], isFolder, isPlaylist, pl
             }
             if( errorMessage ) {
                 // Delete the game directory
-                await rimrafPromise( gameDir );
+                await fsExtra.remove( gameDir );
                 // Return the error message
                 return Promise.resolve(errorMessage);
             }
@@ -4398,7 +4728,7 @@ async function updateNandSymlinks( system, game, oldRomNandPath, parents, relaun
                     await fsExtra.move( nandSavePath + SEPARATOR + currentFile, currentSaveDir + SEPARATOR + currentFile );
                 }
                 // Delete the current directory, we'll add a symlink
-                await rimrafPromise( nandSavePath );
+                await fsExtra.remove( nandSavePath );
             }
             else {
                 // Unlink the old broken symlink
@@ -4437,18 +4767,12 @@ async function updateNandSymlinks( system, game, oldRomNandPath, parents, relaun
         }
         // Now, create the symlink
         // With Wii, there is a limited NAND memory size. We can't symlink the screenshots directory as that gets us too big.
-        let linkSaveDir = currentSaveDir;
+        let linkSaveDir = currentSaveDir, wiiSave;
         if( system == SYSTEM_WII ) {
-            let nandTmpDir = currentSaveDir.replace(SEPARATOR+SYSTEMS_DIR+SEPARATOR, SEPARATOR+SYSTEMS_TMP_DIR+SEPARATOR);
-            nandTmpDir = nandTmpDir + SEPARATOR + NAND_TMP_DIR;
-            if( await fsExtra.exists(nandTmpDir) ) await rimrafPromise(nandTmpDir);
-            await fsExtra.mkdir(nandTmpDir, {recursive: true});
-            let saves = (await fsExtra.readdir(currentSaveDir, {withFileTypes: true})).filter(file => file.name != SCREENSHOTS_DIR && file.name != NAND_TMP_DIR).map(dir => dir.name);
-            for( let save of saves ) {
-                await fsExtra.symlink( currentSaveDir + SEPARATOR + save, nandTmpDir + SEPARATOR + save );
-            }
-
-            linkSaveDir = nandTmpDir;
+            const entry = getGameDictEntry(system, game, parents);
+            wiiSave = await saveHistory.prepareWii(generateSavesDir(system, game, parents),
+                entry && entry.currentSave, path.join(WORKING_DIR, SYSTEMS_TMP_DIR));
+            linkSaveDir = wiiSave.folder;
         }
         await fsExtra.symlink( linkSaveDir, nandSavePath, 'dir');
 
@@ -4466,37 +4790,36 @@ async function updateNandSymlinks( system, game, oldRomNandPath, parents, relaun
             monitorFolder.pop();
             monitorFolder = monitorFolder.join(SEPARATOR);
             let startingLength = (await fsExtra.readdir(monitorFolder)).length;
-            let realSaveDir = await fsExtra.realpath( currentSaveDir );
-            await rimrafPromise( TMP_SAVE_LOCATION );
-            await fsExtra.copy( realSaveDir, TMP_SAVE_LOCATION );
-            let tries = 0;
-            let promise = new Promise( (resolve, reject) => {
-                let monitor = async () => {
-                    let contentLength = (await fsExtra.readdir(monitorFolder)).length;
-                    if( startingLength != contentLength ) {
-                        try {
+            const realSaveDir = wiiSave ? wiiSave.slot : await fsExtra.realpath(currentSaveDir);
+            const backup = await fsExtra.mkdtemp(path.join(os.tmpdir(), "guystation-nand-"));
+            try {
+                await fsExtra.copy(realSaveDir, backup, {
+                    filter: source => source !== path.join(realSaveDir, SCREENSHOTS_DIR)
+                });
+            } catch(err) {
+                await fsExtra.remove(backup);
+                throw err;
+            }
+            const promise = (async () => {
+                try {
+                    for( let tries = 0; tries <= SAMBA_SAVE_NAND_TRIES; tries++ ) {
+                        if( (await fsExtra.readdir(monitorFolder)).length !== startingLength ) {
                             await quitGame();
-                            await fsExtra.copy( TMP_SAVE_LOCATION, realSaveDir );
+                            await fsExtra.copy(backup, realSaveDir);
                             await relaunch();
+                            break;
                         }
-                        catch(err) {
-                            console.log(err);
-                        }
-                        resolve(false);
+                        if( tries < SAMBA_SAVE_NAND_TRIES ) await sleep(SAMBA_SAVE_NAND_TIME);
                     }
-                    else if( tries < SAMBA_SAVE_NAND_TRIES ) {
-                        // don't have to worry about clearing this since it will be awaited
-                        setTimeout( monitor, SAMBA_SAVE_NAND_TIME )
-                    }
-                    else {
-                        resolve(false);
-                    }
-                    tries++;
-                };
-                monitor();
-            } );
-            return Promise.resolve({promise: promise});
+                    await fsExtra.remove(backup);
+                } catch(err) {
+                    console.warn("Could not finish NAND recovery. Retained backup at", backup, err.message);
+                }
+                return false;
+            })();
+            return {promise, wiiSave};
         }
+        if( wiiSave ) return {wiiSave};
     }
 
     return Promise.resolve(false);
@@ -4524,27 +4847,14 @@ async function saveUploadedRom( file, system, game, parents ) {
 
     await updateGameMetaData( system, game, parents, {rom: file.originalname, status: null} );
     if( (system === SYSTEM_PC || system === SYSTEM_DOS) && !shouldNotExtract(file.originalname) ) { // PC games may be zipped as they require multiple files.
-        // copy files
-        await fsExtra.rename( romLocation, DOWNLOAD_PC_PREFIX );
-        await fsExtra.copyFile( DOWNLOAD_PC_PREFIX, PC_BACKUP_LOCATION );
+        // Keep the original playable until we have a replacement installer.
         pcUnpacking = true;
-        // this will not leave zip, but we'll copy it back if we don't find an installer candidate, so there is still a rom
-        unpackGetLargestFile( DOWNLOAD_PC_PREFIX, DOWNLOAD_PC_PREFIX + TMP_FOLDER_EXTENSION, false, true, generateGameDir(system, game, parents) ).then( async (obj) => {
-            if( obj.filename ) {
-                let writeObj = {
-                    rom: obj.filename
-                };
-                if( obj.candidates && obj.candidates.length ) writeObj.romCandidates = obj.candidates;
-                await updateGameMetaData( system, game, parents, writeObj );
-                await fsExtra.unlink( PC_BACKUP_LOCATION );
-            }
-            else {
-                // if we never got round to deleting it due to error, do it now
-                if( await fsExtra.exists(DOWNLOAD_PC_PREFIX) ) await fsExtra.unlink( DOWNLOAD_PC_PREFIX );
-                await fsExtra.unlink( PC_BACKUP_LOCATION, romLocation );
-            }
-            pcUnpacking = false;
-        } );
+        unpackGetLargestFile(romLocation, generateGameDir(system, game, parents)).then(async ({filename, candidates}) => {
+            if( !filename ) return;
+            await updateGameMetaData(system, game, parents, {rom: filename, romCandidates: candidates});
+            await fsExtra.unlink(romLocation);
+        }).catch(err => console.warn("Could not unpack uploaded game", err.message))
+            .finally(() => { pcUnpacking = false; });
     }
 
     return Promise.resolve(false);
@@ -4653,8 +4963,7 @@ async function downloadRomBackground( url, system, game, parents, callback, wait
     });
 
     let errorFunction = async function() {
-        tmpFileStream.close();
-        await fsExtra.unlink(tmpFilePath); // Delete the file
+        await fsExtra.remove(tmpFilePath);
         await updateGameMetaData( system, game, parents, {status: STATUS_ROM_FAILED});
         // Note that although for addGame we usually would check for the force option before calling getData
         // we know that force is only ever true when adding a symlink, and a symlink will never have a download
@@ -4665,29 +4974,20 @@ async function downloadRomBackground( url, system, game, parents, callback, wait
         requestLocked = false;
     }
 
-    rom.on("error", errorFunction);
-
-    rom.pipe(tmpFileStream);
-
-    // we've downloaded a YouTube video, so save it to the right location
-    rom.on("end", async function() {
-        tmpFileStream.end();
+    // unar needs the complete file, including any pending writes after the input ends.
+    pipeline(rom, tmpFileStream, async function(error) {
+        if( error ) return errorFunction();
 
         try {
-            let tmpFolderPath = tmpFilePath + TMP_FOLDER_EXTENSION;
-
             // PS1 archives contain companion tracks and are opened together on the player.
             if( system !== SYSTEM_PS1 && !shouldNotExtract(url) ) {
-                let obj = null;
-                if( system === SYSTEM_PC || system === SYSTEM_DOS ) {
-                    obj = await unpackGetLargestFile( tmpFilePath, tmpFolderPath, false, true, generateGameDir(system, game, parents) );
-                    if( obj.candidates && obj.candidates.length ) {
-                        candidates = obj.candidates;
-                    }
+                const installer = system === SYSTEM_PC || system === SYSTEM_DOS;
+                const obj = await unpackGetLargestFile(tmpFilePath, installer && generateGameDir(system, game, parents));
+                if( installer && obj.filename ) {
+                    await fsExtra.unlink(tmpFilePath);
+                    candidates = obj.candidates;
                 }
-                else obj = await unpackGetLargestFile( tmpFilePath, tmpFolderPath, true );
-                filename = obj.filename;
-
+                if( obj.filename ) filename = obj.filename;
             }
         }
         catch(err) {
@@ -4742,95 +5042,62 @@ function shouldNotExtract( file ) {
 }
 
 /**
- * Unzip an archive file and return the largest file in the folder.
- * @param {String} file - The file to unzip. 
- * @param {String} folder - The folder to place the files.
- * @param {boolean} [deleteFolder] - true if the folder should be deleted and largest file extracted to the original location of file
- * @param {boolean} [installersOnly] - true if only pc installers should be considered.
- * @param {string} [copyFolderContentsPath] - the folder contents should be copied to this location, and the file and folder deleted
- * @returns {Promise<Object>} - A promise containing and object with keys for the filename and an array of candidates.
+ * Unpack a downloaded ROM, or copy a PC/DOS installer and its companion files.
+ * A plain file or an archive with no eligible binary stays intact.
  */
-async function unpackGetLargestFile( file, folder, deleteFolder=false, installersOnly=false, copyFolderContentsPath ) {
-
+async function unpackGetLargestFile(file, gameDir) {
+    const temporary = await fsExtra.mkdtemp(path.join(os.tmpdir(), "guystation-unpack-"));
+    const candidates = [];
     let filename = null;
-    let candidates = [];
-    let extractPromise = new Promise( function(resolve, reject) {
+    try {
+        try {
+            // Pass names directly to unar, including spaces and shell punctuation.
+            await execFile("unar", ["-q", "-D", "-s", "-p", "", "-o", temporary, path.resolve(file)]);
+        } catch(err) {
+            if( err.code === "ENOENT" ) console.warn("Install unar to unpack games.");
+            return {filename, candidates};
+        }
 
-        ua.unpack( file, {
-            targetDir: folder,
-            noDirectory: true
-        }, async function(err, files, text) {
-            if( err ) {
-                // perfectly fine, we expect this for non archive files.
+        // A wrapper directory may have the same name as the file inside it.
+        // Descend in place so nothing needs to be moved over its own parent.
+        let folder = temporary;
+        let entries = await fsExtra.readdir(folder, {withFileTypes: true});
+        while( entries.length === 1 && entries[0].isDirectory() ) {
+            folder = path.join(folder, entries[0].name);
+            entries = await fsExtra.readdir(folder, {withFileTypes: true});
+        }
+
+        // Keep station metadata, cover art and saves out of the extracted files.
+        entries = entries.filter(({name}) => !isInvalidFileName(name) && name !== SAVES_DIR);
+        let largest = -1;
+        for( const entry of entries ) {
+            if( !entry.isFile() || (gameDir && !/\.(exe|msi)$/i.test(entry.name)) ) continue;
+            const source = path.join(folder, entry.name);
+            if( !await isBinaryFile(source) ) continue;
+            candidates.push(entry.name);
+            const {size} = await fsExtra.stat(source);
+            if( size > largest ) {
+                largest = size;
+                filename = entry.name;
             }
-            else if( files ) {
-                let largestBinaryPath = null;
-                let largestBinarySize = 0;
-                let tmpFiles = await fsExtra.readdir(folder, {withFileTypes: true});
-                // sometimes zip files have a sole directory, if that is the case, enter it
-                while( tmpFiles.length === 1 && tmpFiles[0].isDirectory() ) {
-                    let loneFolderPath = folder + SEPARATOR + tmpFiles[0].name;
-                    let subfiles = await fsExtra.readdir(loneFolderPath);
-                    let rename = null;
-                    for( let subfile of subfiles ) {
-                        // they have the same name
-                        let newLocation = folder + SEPARATOR + subfile;
-                        if( newLocation === loneFolderPath ) {
-                            newLocation += "1";
-                            rename = newLocation;
-                        }
-                        await fsExtra.move( loneFolderPath + SEPARATOR + subfile, newLocation );
-                    }
-                    await rimrafPromise( loneFolderPath );
-                    if( rename ) {
-                        await fsExtra.move( newLocation, loneFolderPath );
-                    }
-                    tmpFiles = await fsExtra.readdir(folder, {withFileTypes: true});
-                }
-                // Get the largest binary file
-                for( let tmpFile of tmpFiles.map(el => el.name) ) {
-                    let curPath = folder + SEPARATOR + tmpFile;
-                    try {
-                        if( copyFolderContentsPath ) {
-                            await fsExtra.copy( curPath, copyFolderContentsPath + SEPARATOR + tmpFile );
-                        }
-                        if( !installersOnly || tmpFile.match(/\.exe$/i) || tmpFile.match(/\.msi$/i) ) {
-                            let stats = await fsExtra.stat(curPath);
-                            if( await isBinaryFile(curPath) ) {
-                                if( !largestBinaryPath || stats["size"] > largestBinarySize ) {
-                                    largestBinaryPath = curPath;
-                                    largestBinarySize = stats["size"];
-                                    filename = tmpFile;
-                                }
-                                candidates.push(tmpFile);
-                            }
-                        }
-                    }
-                    catch(err) {} // ok
-                }
-
-                if( copyFolderContentsPath ) {
-                    await fsExtra.unlink(file);
-                    await rimrafPromise(folder);
-                }
-                else if( deleteFolder ) {
-                    // Move the actual rom over the zip file
-                    if( largestBinaryPath ) {
-                        await fsExtra.rename( largestBinaryPath, file );
-                    }
-                    await rimrafPromise(folder); // Delete the temp folder
-                }
+        }
+        if( filename && gameDir ) {
+            const filter = async source => {
+                const stat = await fsExtra.lstat(source);
+                return stat.isFile() || stat.isDirectory();
+            };
+            for( const {name} of entries ) {
+                const target = path.join(gameDir, name);
+                if( target === file ) continue;
+                await fsExtra.copy(path.join(folder, name), target, {filter});
             }
-            resolve();
-        } );
-
-    } );
-    await extractPromise;
-
-    return Promise.resolve({
-        filename: filename,
-        candidates: candidates
-    });
+        } else if( filename ) {
+            await fsExtra.rename(path.join(folder, filename), file);
+        }
+        return {filename, candidates};
+    } finally {
+        await fsExtra.remove(temporary);
+    }
 }
 
 /**
@@ -5342,7 +5609,7 @@ async function deleteGame( system, game, parents=[], force, isPlaylist=false ) {
         }
     }
     
-    await rimrafPromise( generateGameDir( system, game, parents ) );
+    await fsExtra.remove( generateGameDir( system, game, parents ) );
     
     if( !force ) await getData();
 
@@ -5423,8 +5690,10 @@ async function resumeGame() {
 
 // Navigation and keyboard input follow the station's foreground activity.
 // Playback buttons can still operate a player minimized behind the menu.
-async function sendMediaCommand(action, value, target) {
+async function sendMediaCommand(action, value, target, cancelled = () => false) {
     if( !menuPage || menuPage.isClosed() ) throw new Error(ERROR_MESSAGES.menuPageClosed);
+    const pointer = action === "pointer";
+    if( pointer && (!target || pendingGameLaunches) ) throw new Error("The player changed. Reopen the air mouse.");
     if( pendingGameLaunches ) return {active: false};
     const menu = menuPage;
     const pip = fullscreenPip ? pipPage : null;
@@ -5435,13 +5704,57 @@ async function sendMediaCommand(action, value, target) {
     const unchanged = () => !pendingGameLaunches && menuPage === menu && (fullscreenPip ? pipPage : null) === pip && currentEmulator === emulator &&
         currentGameStart === started && gameHasInput() === playing;
     function checkTarget(destination) {
-        if( !unchanged() || !destination || (target !== undefined && target !== destination) ) {
-            throw new Error("The player changed. Reopen the keyboard.");
+        if( !unchanged() || !destination || (target !== undefined && target !== destination) || (pointer && cancelled()) ) {
+            throw new Error(pointer ? "The player changed. Reopen the air mouse." : "The player changed. Reopen the keyboard.");
         }
+    }
+    async function pointAt(destination, page) {
+        const unavailable = () => new Error("Bring the selected window to the front on GuyStation first.");
+        const focused = () => page.evaluate(() => document.hasFocus()).catch(() => false);
+        // Chrome can keep a tab visible behind another window. Native games
+        // use the X11 helper, which checks the cached focus ID on every move.
+        if( page ) {
+            if( !await focused() ) throw unavailable();
+        } else if( !emulator.pointerFocus ) {
+            emulator.pointerFocus = await activeGameWindow(emulator, true).catch(() => null);
+            if( !emulator.pointerFocus ) throw unavailable();
+        }
+        checkTarget(destination);
+        const {dx, dy, click} = value;
+        const position = robot.getMousePos();
+        const {width, height} = robot.getScreenSize();
+        const scale = width / 1920;
+        const x = Math.max(0, Math.min(width - 1, Math.round(position.x + dx * scale)));
+        const y = Math.max(0, Math.min(height - 1, Math.round(position.y + dy * scale)));
+        if( page ) {
+            if( position.x !== x || position.y !== y ) robot.moveMouse(x, y);
+        } else if( emulator.menuRequested || !robot.moveRelativePointer(Number(emulator.pointerFocus), x, y, 0, 0, false) ) {
+            emulator.pointerFocus = null;
+            throw unavailable();
+        }
+        if( click ) {
+            // Hovering can change focus or bring up an overlay. Recheck the
+            // actual window, player and pointer before sending either button.
+            const hit = await remotePointerWindow(x, y).catch(() => null);
+            if( !hit || (page ? !await focused() : hit !== await activeGameWindow(emulator).catch(() => null)) ) throw unavailable();
+            if( page === menu ) checkTarget((await station("status")).target);
+            checkTarget(destination);
+            const now = robot.getMousePos();
+            if( now.x !== x || now.y !== y || (!page && emulator.menuRequested) ) throw unavailable();
+            try { robot.mouseToggle(DOWN, click); }
+            finally { robot.mouseToggle(UP, click); }
+        }
+        return {sent: true};
     }
     if( pip || (playing && isBrowserOrClone(currentSystem)) ) {
         const destination = pip ? "pip" : "browser:" + started;
         checkTarget(destination);
+        if( pointer ) {
+            for( const page of pip ? [pip] : await browseTabs() ) {
+                if( await isActivePage(page) ) return pointAt(destination, page);
+            }
+            throw new Error("Bring the Browser tab to the front on GuyStation first.");
+        }
         if( action === "text" ) {
             if( pip ) throw new Error("Use individual keys in fullscreen PiP.");
             const error = await sendBrowserText(value, unchanged);
@@ -5464,6 +5777,7 @@ async function sendMediaCommand(action, value, target) {
     if( playing ) {
         const state = {active: false, target: "game:" + (started || currentSystem), title: currentGame || currentSystem};
         checkTarget(state.target);
+        if( pointer ) return pointAt(state.target);
         if( action === "text" ) throw new Error("Use individual keys in this game.");
         if( key ) {
             const window = await activeGameWindow(emulator, true).catch(() => null);
@@ -5478,9 +5792,10 @@ async function sendMediaCommand(action, value, target) {
     const station = command => menu.evaluate(action => controlStationMedia(action), command).catch(() => {
         throw new Error("Could not control the GuyStation menu. Try again.");
     });
-    if( !key && action !== "text" ) return station(action);
+    if( !key && action !== "text" && !pointer ) return station(action);
     const state = await station("status");
     checkTarget(state.target);
+    if( pointer ) return pointAt(state.target, menu);
     if( action === "text" ) {
         if( state.target !== "menu" || !await menu.evaluate(browserTextTarget, true) ) {
             throw new Error("Select a text field in the GuyStation menu first.");
@@ -5662,7 +5977,7 @@ async function hideSharingPrompt() {
             await execPromise(SHARING_PROMPT_TRANSPARENT_COMMAND);
             break;
         }
-        await menuPage.waitFor(SHARING_PROMPT_DELAY_TIME);
+        await menuPage.waitForTimeout(SHARING_PROMPT_DELAY_TIME);
     }
 }
 
@@ -6058,10 +6373,10 @@ function generateMessageUserName( id ) {
  * @param {Array} controllers - An array with values that can be used for setControls.
  * @returns {Promise} A promise containing false.
  */
-async function setMultipleControls( controllers ) {
+async function setMultipleControls( controllers, io ) {
     controllers = controllers.slice().sort((a, b) => b.controller - a.controller);
     for( let controller of controllers ) {
-        const error = await setControls( controller.systems, controller.values, controller.controller, controller.nunchuk, controller.noExtension );
+        const error = await setControls( controller.systems, controller.values, controller.controller, controller.nunchuk, controller.noExtension, io );
         if( error ) return error;
     }
     return Promise.resolve(false);
@@ -6100,7 +6415,7 @@ async function setMultipleControls( controllers ) {
  * @param {boolean} [noExtension] - True if there should be no Wii extension.
  * @returns {Promise<boolean|string>} A promise containing an error message if there is an error, false if not.
  */
-async function setControls( systems, values, controller=0, nunchuk=false, noExtension=false ) {
+async function setControls( systems, values, controller=0, nunchuk=false, noExtension=false, io=fsExtra ) {
     if( systems.includes("steam") ) return "Configure Steam controllers with Steam Input";
 
     for( let system of systems ) {
@@ -6147,8 +6462,8 @@ async function setControls( systems, values, controller=0, nunchuk=false, noExte
 
         // Read all the config files
         let configFiles = await Promise.all(systemsDict[system].config.files.map( async file => {
-            if( !(await fsExtra.exists(file)) ) {
-                await fsExtra.ensureDir(path.dirname(file));
+            if( !(await io.exists(file)) ) {
+                await io.ensureDir(path.dirname(file));
                 if( system === SYSTEM_SG ) {
                     const defaults = path.join(path.dirname(systemsDict[system].command), "default.cfg");
                     if( await fsExtra.pathExists(defaults) ) return fsExtra.readFile(defaults, "utf8");
@@ -6156,7 +6471,7 @@ async function setControls( systems, values, controller=0, nunchuk=false, noExte
                 return "";
             }
 
-            return fsExtra.readFile(file, "utf8");
+            return io.readFile(file, "utf8");
         } ));
 
         const rootOnly = system === SYSTEM_NES || system === SYSTEM_PS2;
@@ -6167,7 +6482,7 @@ async function setControls( systems, values, controller=0, nunchuk=false, noExte
         if( system === SYSTEM_PS1 ) {
             setPcsxrControls(configs[0], controls, values, Number(controller));
             const result = documents[0].stringify();
-            if( result !== configFiles[0] ) await fsExtra.writeFile(systemsDict[system].config.files[0], result);
+            if( result !== configFiles[0] ) await io.writeFile(systemsDict[system].config.files[0], result);
             continue;
         }
         // control formats will map the common user expect values of "key", "button", and "axis" to whatever they are listed as in the ini file (e.g. "Keyboard")
@@ -6384,7 +6699,7 @@ async function setControls( systems, values, controller=0, nunchuk=false, noExte
             if( system === SYSTEM_PS2 && index === 0 && Object.keys(values).some(key => controls[key] && controls[key].values) ) {
                 result = orderOnepadConfig(result);
             }
-            if( result !== configFiles[index] ) await fsExtra.writeFile(systemsDict[system].config.files[index], result);
+            if( result !== configFiles[index] ) await io.writeFile(systemsDict[system].config.files[index], result);
         }
 
     }
@@ -6850,7 +7165,7 @@ function doubleGameEscape(source) {
 }
 
 function localEscape(down) {
-    // ioHook observes the real keyboard and the X11 events we send for a viewer.
+    // XInput observes the real keyboard and the X11 events we send for a viewer.
     if( (down && sendingGameEscape) || down === localEscapeDown ) return;
     localEscapeDown = down;
     if( down && (!gameUsesEscape() || doubleGameEscape(localEscapeSource)) ) return homeFromEscape();
@@ -6866,13 +7181,16 @@ async function homeFromEscape() {
     finally { hookLocked = false; }
 }
 
-ioHook.on("keydown", function(event) {
-    if( event.keycode == ESCAPE_KEY ) localEscape(true);
+// One byte per Escape transition. Closing the parent pipe stops the helper.
+const escapeMonitor = proc.spawn(path.resolve("node_modules/.guystation/escape-monitor"), [],
+    {stdio: ["pipe", "pipe", "inherit"]});
+escapeMonitor.stdout.on("data", states => {
+    for( const state of states ) localEscape(state === 1);
 });
-ioHook.on("keyup", function(event) {
-    if( event.keycode == ESCAPE_KEY ) localEscape(false);
+escapeMonitor.on("error", err => console.error("Cannot monitor Escape. Run npm run install to rebuild the helper.", err));
+escapeMonitor.on("exit", () => {
+    if( !stoppingGuystation ) console.error("Escape monitor stopped. Check the X11 display and XInput extension.");
 });
-ioHook.start();
 
 // Signal server section
 let streamerMediaReady = false;
@@ -7297,7 +7615,7 @@ async function stopScreencast(id) {
     return Promise.resolve(false);
 }
 
-// Use the primary output's bounds. RobotJS reports the whole X11 desktop on multi-monitor hosts.
+// Use the primary output's bounds on multi-monitor hosts.
 let pointerDisplayBounds;
 let pointerBoundsReadAt = 0;
 async function getScreencastPoint(xPercent, yPercent) {
@@ -7352,7 +7670,7 @@ async function applyScreencastPointer(id, pointer, event) {
         xPercent < 0 || xPercent > 1 || yPercent < 0 || yPercent > 1 ) return;
     const wheel = wheelX !== undefined || wheelY !== undefined;
     if( wheel ) {
-        // RobotJS emits a native button press and release for every wheel step.
+        // Each wheel step emits a native button press and release.
         if( button !== undefined || down !== undefined || !Number.isInteger(wheelX) || !Number.isInteger(wheelY) ||
             Math.abs(wheelX) > 8 || Math.abs(wheelY) > 8 || (!wheelX && !wheelY) ) return;
     } else if( button !== undefined || down !== undefined ) {
@@ -7366,7 +7684,7 @@ async function applyScreencastPointer(id, pointer, event) {
         // On X11 a position change also drags any buttons already held.
         moveScreencastMouse(x, y);
         if( wheel ) {
-            // DOM positive deltas scroll right/down. RobotJS positive steps scroll left/up.
+            // DOM positive deltas scroll right/down. The X11 helper uses left/up.
             robot.scrollMouse(-wheelX, -wheelY);
         } else if( down && !pointer.heldButtons.has(button) ) {
             robot.mouseToggle(DOWN, button);
@@ -8489,16 +8807,16 @@ async function execPromise( command ) {
  * Get the current IP address
  * @returns {Promise<string>} A promise containing an IP address.
  */
- function getIp() {
+function getIp() {
     return new Promise( (resolve, reject) => {
         let ipTries = 0;
         let waitForIp = async function() {
             ipTries++;
             try {
-                let ipAddr = ip.address();
-                if( !ip.isLoopback(ipAddr) ) {
-                    resolve(ipAddr);
-                    return;
+                for( const addresses of Object.values(os.networkInterfaces()) ) {
+                    const ipv4 = (addresses || []).find(addr => !addr.internal &&
+                        (addr.family === "IPv4" || addr.family === 4) && !addr.address.startsWith("127."));
+                    if( ipv4 ) return resolve(ipv4.address);
                 }
             }
             catch(err) {}

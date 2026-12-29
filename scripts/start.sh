@@ -1,6 +1,13 @@
 #!/bin/sh
 set -eu
 
+# npm 6 can skip the project's install script during a root-owned update.
+helpers=node_modules/.guystation
+if [ ! -x "$helpers/escape-monitor" ] || [ src/lib/escape-monitor.c -nt "$helpers/escape-monitor" ] ||
+    [ ! -f "$helpers/screencast-pointer.node" ] || [ src/lib/screencast-pointer.c -nt "$helpers/screencast-pointer.node" ]; then
+    sh scripts/build-native.sh
+fi
+
 headless=false
 for arg do
     if [ "$arg" = "--headless" ]; then headless=true; fi

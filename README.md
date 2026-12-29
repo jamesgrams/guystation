@@ -33,7 +33,18 @@ GuyStation is designed to run on Ubuntu (working on version 18.04) and to basica
 
 Quick and Full Build both install Steam and configure its controller settings. Follow the [Steam sign-in steps](#steam) on each station that will play Steam games.
 
-On an existing installation, run `sh scripts/build-native.sh` after updating and restart GuyStation. This keeps the last menu frame visible while a game opens and hides the cursor after five seconds of inactivity on virtual displays. If the build needs X11 headers, install them with `sudo apt install libxext-dev libxcomposite-dev`.
+On an existing installation, run these commands after updating, then restart GuyStation.
+
+```sh
+cd ~/guystation
+sudo apt install unar libx11-dev libxi-dev libxtst-dev libxext-dev libxcomposite-dev libxinerama-dev libxrandr-dev
+if [ -d node_modules/.guystation ] && [ ! -w node_modules/.guystation ]; then
+    sudo chown "$(id -u):$(id -g)" node_modules/.guystation
+fi
+npm install
+```
+
+Use `npm install` to keep the local Switch 2 and Shadow Launch files in `node_modules/.guystation`. GuyStation uses the installed Google Chrome. To use `--chromium`, install Chromium or set `CHROMIUM_BIN` to its executable.
 
 With the server menu focused, press **F11** to enter or leave fullscreen. In the dedicated menu window, open **More → Power** and choose **Enter fullscreen** or **Exit fullscreen**.
 
@@ -61,6 +72,7 @@ With the server menu focused, press **F11** to enter or leave fullscreen. In the
 * **Screensaver** — After five minutes on an idle menu, Cocoa drives a train carrying covers and screenshots from your library. Press a controller button or key, move the mouse, or tap to return to the same selection. Open **More → Power Options → Settings → Browser → Screensaver** to preview it, change the delay, or turn it off for this browser.
 * **Bookshelf view** is the default. Move left or right through a shelf and up or down between systems. Scrolling or swiping vertically selects the next or previous system and centers its shelf. Each shelf opens at its saved game and keeps your place when you switch systems. On a touchscreen, drag across the covers or flick to scroll farther. When scrolling stops, the nearest cover snaps into place. Tap the highlighted game to launch it, or tap a highlighted folder to expand or collapse it. Clicking or tapping a different cover highlights it and shows its title, current save, and playtime where available. Enter or A opens the selected item. A lighter background groups each open folder’s contents. Nested folders use progressively lighter shades. When artwork is missing, a cartoon animal or website icon rides in a train that matches the cover background. The system, title, and folder path keep each cover consistent in search and Recent. To use the carousel, enable **Classic View** under **More → Power Options → Settings**. Each browser remembers its view and open folders.
 * **GuyStation Media remote** — Open **More → Remotes → GuyStation Media** on another device. The arrows and **OK** send arrow keys and Enter to the station’s menu, active game, Browser tab, or media player. Tap the keyboard icon to send individual keys. To enter text in a menu or Browser field, focus the field and choose **Text**, then **Send**. When you minimize media, the arrows navigate the menu and the playback and volume buttons still control the player.
+    * For **Air Mouse**, open GuyStation over HTTPS on your phone and allow motion access when prompted. Point the top of the phone toward the TV and turn your wrist to move the pointer. Tap the pad to click or hold a finger on it while you reposition your phone. You can also swipe on the pad, including over HTTP or without a gyroscope. Choose **Exit Air Mouse** to bring back the arrows.
 * **TV remotes** — Turn the TV on, open Cocoa’s menu and click the remote icon under **More**. Choose the TV type and enter its local IP address. Use **+** for another TV. The GuyStation server stores pairing details and sends all commands to the TV. Your phone only needs to reach GuyStation. All browsers share the remote list, and each remembers its last remote and controller wake setting.
     * **Roku TV** — Enable **Control by mobile apps** under **Settings → System → Advanced system settings** and **Fast TV Start** under **System → Power**.
     * **LG webOS** — Accept the prompt on the TV. Enable **Turn On via Wi-Fi** under **General → Mobile TV On** or **TV On With Mobile**. Some models use **Wake on LAN** instead. If the TV stays offline, check that **Edit Remote** shows the MAC address of the TV’s active Wi-Fi or Ethernet connection. GuyStation also sends a wake signal directly to that address on Linux when the TV ignores broadcasts. This uses Python 3 and requires raw socket access. Some models need Ethernet for network wake.
@@ -69,6 +81,13 @@ With the server menu focused, press **F11** to enter or leave fullscreen. In the
     * **Power Off TV When All Controllers Disconnect** lets each browser choose a TV to turn off after its last local controller disconnects. It defaults to **Off** and works independently of the wake setting. A quick reconnect cancels the power-off.
     * On a connected device with **Remote Mode** enabled, press **Minus + R** (Select + right shoulder) together on one controller to turn off the TV selected under **Power Off TV When All Controllers Disconnect**. This works without AntiMicro, even if the controller stays connected.
 * **Recent** is the first shelf on every device. It shows the last 20 items launched across all systems, including websites and media opened on a connected device. Launching an item again moves it to the top. Search shows each item in its original system, and changing the menu sort keeps Recent in launch order.
+* **Players** — Select the profile icon in the top-right corner to add or switch players. With a controller, press **X**, then **Y**, and choose **Players**. **Default** keeps your existing saves and playtime. Each player has separate GuyStation save slots, screenshots, playtime, media positions, Recent and Favorites. Steam, PC and DOS still manage their own saves. Quit TV and Shadow games before switching. Samba clients follow the storage station's player.
+    * In **Add Player** or **Edit Player**, use **Choose Icon** to pick a train animal or restore the default icon. **Upload Photo** previews a square crop and saves only the thumbnail with the profile.
+    * Select an item and press the star under **Game** to add or remove it from **Favorites**. The shelf appears with your first favorite.
+    * Set a **Parent PIN**, then use **Edit Player** to choose which systems appear and can launch. Leaving a restricted player or editing players requires the PIN. These are GuyStation menu controls. Keep the server on a trusted network.
+* **Save History** — GuyStation keeps up to 10 distinct versions of each emulator save slot, checking at launch and exit on the TV and in Shadow Launch. Quit the game, open **Save → Change Save**, choose the slot, then select **Save History** to restore a version. Restoring backs up your current progress, keeps screenshots and clears the slot's Quick Resume. Deleting a slot also deletes its history.
+* **Quick Resume** — For TV games on GBA (`.gba`), SNES (`.smc`, `.sfc`) and N64 (`.n64`, `.v64`, `.z64`), press **Home** and choose **Save → Quick Resume → Suspend Game**. GuyStation verifies the state before quitting. You can suspend several games and pick one from the same menu to **Resume**. Each active save keeps one snapshot until you replace or discard it. Existing emulator states or custom shortcuts can prevent suspension.
+* **Per-game controls** — Select a game and open **More → Joypad Configuration → EZ Config**. Choose the controller port, **Game Profile** and optional **Wii Extension**, then press **Save for Game**. Your choice applies on the next TV or Shadow launch for that player in this browser. Choose **Default** to use your usual settings again.
 * Internet Browser - you can remotely control a browser running on your GuyStation
     * You can control remotely by opening the menu and clicking the globe icon under "More".
     * Note: It is recommended to close the Browser controls when not using them (this will turn off streaming and help with speeds).
@@ -209,7 +228,7 @@ Here are some recommendedations to make your experience better on Ubuntu.
 ## Emulator Specific Setup
 To configure controllers in an emulator, select its shelf in Bookshelf view, then click its system name or icon to open the emulator without a game. In Classic view, click the selected system’s icon.
 
-Note: there is also limited support for setting up controls for each emulator all at once by using the EZ Controller Configuration section of the Joypad Configuration (available by clicking the gamepad icon in the menu). EZ Controller buttons correspond to their positions on a Nintendo Wii U Pro Controller.
+Open **More → Joypad Configuration** to use **EZ Config**. Pick a profile, player and systems, then choose **Apply EZ Config**. To create a profile, select **New Profile**, expand **Controller Inputs**, assign the buttons, enter a name and choose **Save Profile**. The buttons correspond to their positions on a Nintendo Wii U Pro Controller.
 
 ### Short Summary
 
@@ -304,7 +323,7 @@ Press **Escape** to return Home from a game. In **Windows (Wine), DOS, and Steam
 
 Use the D-pad, left stick or arrow keys to move around the library. **A**, **Start** or **Enter** launches a game or toggles a folder. On a remote device, double-tap or hold for five seconds to open a screencast. **Space** is a shortcut to open remote media.
 
-* **X** opens Cocoa’s menu. Move the highlight with the D-pad or left stick, press **L/R** to jump between Game, Save and More, and press **A** to choose an action. **B** backs out one step. Press **Y** in Cocoa’s menu to change the sort order or open the selected system.
+* **X** opens Cocoa’s menu. Move the highlight with the D-pad or left stick, press **L/R** to jump between Game, Save and More, and press **A** to choose an action. **B** backs out one step. Press **Y** in Cocoa’s menu to change the sort order, manage players or open the selected system.
 * In the library, **B** clears a search or returns to the parent folder. **Y** opens Search. On the on-screen keyboard, use **A** to type, **X** to delete, **Y** for a space, **L/R** to move the cursor, **Start** to finish and **B** to cancel.
 * In a dialog, use **A** to toggle a checkbox or edit a field. Use **Left/Right** to change a setting. Press **A** on a dropdown to browse choices, then **A** to apply or **B** to cancel. Use a mouse, touchscreen or keyboard for the browser’s file picker.
 * In EZ Config, press **A** on a binding before pressing the button you want to assign. Use **X** to clear a binding or **Y** to choose a keyboard key. Screenshot takes a keyboard key.

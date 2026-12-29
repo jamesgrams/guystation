@@ -190,4 +190,57 @@ async function run() {
     }
 }
 
-run().catch(error => { console.error(error); process.exitCode = 1; });
+// Exercise the real file overlay on copies of all twelve native configurations.
+// Defaults must survive manual edits, spontaneous exits and a station restart.
+async function gameOverrides() {
+    const disk = require("fs-extra");
+    const {createGameEz} = require("../src/lib/game-ez");
+    const dir = await disk.mkdtemp(path.join(require("os").tmpdir(), "guystation-game-ez-"));
+    const journal = path.join(dir, "restore.json");
+    const make = () => createGameEz({journal, configFor: system => systemsDict[system].config, setControls: server.setControls});
+    const ez = make();
+    try {
+        for( const system of systems ) {
+            const metadata = systemsDict[system];
+            const paths = metadata.config.files.map(file => path.join(dir, path.basename(file)));
+            systemsDict[system] = {...metadata, config: {...metadata.config, files: paths}};
+            const original = system === "sg" ? "video {\n size 2\n}\n" : "# keep comment\n";
+            for( const file of paths ) await disk.writeFile(file, original);
+            await ez.defaults(io => server.setControls([system], {A: [key(65)]}, 0, false, false, io));
+            const read = () => paths.map(file => disk.readFileSync(file, "utf8"));
+            const before = read();
+            const restore = await ez.apply(system, [{values: {A: [key(66)]}}]);
+            assert.notDeepStrictEqual(read(), before, system);
+            await restore();
+            assert.deepStrictEqual(read(), before, system + " leaked its game override");
+            assert.strictEqual(await disk.pathExists(journal), false);
+        }
+        const read = () => ini.parse(disk.readFileSync(config("wii"), "utf8"));
+        const restore = await ez.apply("wii", [{extension: "None"}, {extension: "Nunchuk"}]);
+        assert.strictEqual(read().Wiimote1.Extension, "None");
+        assert.strictEqual(read().Wiimote2.Extension, "Nunchuk");
+        assert.strictEqual(read().Wiimote1["Classic/Buttons/A"], "A");
+        // Existing autoload writes before the old session quits. Update the
+        // saved baseline without changing the running game's settings.
+        await ez.defaults(io => server.setControls(["wii"], {A: [key(67)]}, 0, false, false, io));
+        assert.strictEqual(read().Wiimote1.Extension, "None");
+        await disk.appendFile(config("wii"), "[Unrelated]\nVolume = 63\n");
+        await restore();
+        assert.strictEqual(read().Wiimote1["Classic/Buttons/A"], "C");
+        assert.strictEqual(read().Wiimote1.Extension, "Classic");
+        assert.strictEqual(read().Unrelated.Volume, "63");
+        const next = await ez.apply("wii", [{extension: "Nunchuk", values: {A: [key(68)]}}]);
+        await restore(); // A late exit from a previous emulator cannot undo its successor.
+        assert.strictEqual(read().Wiimote1.Extension, "Nunchuk");
+        assert.strictEqual(read().Wiimote1["Buttons/A"], "D");
+        assert(next);
+        await make().recover();
+        assert.strictEqual(read().Wiimote1.Extension, "Classic");
+        assert.strictEqual(read().Wiimote1["Classic/Buttons/A"], "C");
+        assert.strictEqual(await disk.pathExists(journal), false);
+    } finally {
+        await disk.remove(dir);
+    }
+}
+
+run().then(gameOverrides).catch(error => { console.error(error); process.exitCode = 1; });

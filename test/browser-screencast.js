@@ -17,7 +17,7 @@ async function run() {
     const wm = child.spawn("openbox", ["--sm-disable"], {stdio: "ignore"});
     const app = require("express")();
     const server = require("http").createServer(app);
-    const io = require("socket.io")(server);
+    const io = require("../src/lib/socket-server")(server);
     let host, client;
     try {
         app.use("/assets", require("express").static("assets"));
@@ -48,9 +48,10 @@ async function run() {
             });
         }
         const state = controls(page, []);
-        const robot = require("robotjs");
-        robot.setXDisplayName(process.env.DISPLAY);
-        robot.setMouseDelay(0);
+        const robot = require("../node_modules/.guystation/screencast-pointer.node");
+        assert.deepStrictEqual(robot.getScreenSize(), {width: 1024, height: 720});
+        robot.moveMouse(52, 128);
+        assert.deepStrictEqual(robot.getMousePos(), {x: 52, y: 128});
         let clickDelay = 0;
         Object.assign(state, {
             robot, console, process, currentEmulator: true, alignedMouseWindow: null, pointerBoundsReadAt: 0,
@@ -165,6 +166,18 @@ async function run() {
         await remote.evaluate(() => { press(13); press(0); }); // Send Text on the narrow layout.
         await page.waitForFunction(() => first.value.endsWith("qw"));
         assert.strictEqual(await page.evaluate(() => edits.length), 5);
+        await page.evaluate(() => {
+            window.wheels = [];
+            document.addEventListener("wheel", e => wheels.push([Math.sign(e.deltaX), Math.sign(e.deltaY)]));
+        });
+        robot.moveMouse(512, 360);
+        for (const [x, y] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+            const count = await page.evaluate(() => wheels.length);
+            robot.scrollMouse(x, y);
+            await page.waitForFunction(n => wheels.length > n, {}, count);
+            assert.deepStrictEqual(await page.evaluate(() => wheels.pop()), [-x || 0, -y || 0]);
+        }
+        assert.throws(() => robot.scrollMouse(0, 9), RangeError);
         assert.deepStrictEqual(errors, []);
         console.log("Live Browser preview passed mouse, WebRTC typing, Tab, touch, ordered Send Text and Unicode checks");
     } finally {
@@ -175,7 +188,7 @@ async function run() {
     }
 }
 
-// RobotJS closes the display on process exit, before xvfb-run tears it down.
+// Close the pointer helper's display on process exit, before xvfb-run tears it down.
 if( process.argv[2] === "--private-display" ) {
     run().catch(error => { console.error(error); process.exitCode = 1; });
 } else {

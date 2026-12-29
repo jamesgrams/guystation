@@ -752,7 +752,8 @@ function getAllScreenshots(system, game, parents) {
                     var currentParents = gameDictEntry.parents;
                     var screenshots = gameDictEntry.saves[currentSave].screenshots;
                     for( var j=0; j<screenshots.length; j++ ) {
-                        urls.push( ["systems", system, "games"].concat(currentParents, currentGame, "saves", currentSave, "screenshots", screenshots[j]).map(encodeURIComponent).join("/") );
+                        var owner = gameDictEntry.saveOwner ? ["guystation-players", gameDictEntry.saveOwner] : [];
+                        urls.push( ["systems", system, "games"].concat(currentParents, currentGame, owner, "saves", currentSave, "screenshots", screenshots[j]).map(encodeURIComponent).join("/") );
                     }
 
                 }
@@ -1012,6 +1013,7 @@ function load() {
     makeRequest( "GET", "/data", {}, function(responseText) {
         var response = JSON.parse(responseText);
         systemsDict = response.systems; // we know it will be defined since hash was previously blank
+        if( window.playerProfiles ) window.playerProfiles.sync(response.player);
         systemsDictHash = response.systemsDictHash;
         systemsDictHashNoPlaytimeInfo = response.systemsDictHashNoPlaytimeInfo;
         fullscreenPip = response.fullscreenPip;
@@ -1039,6 +1041,13 @@ function load() {
         startTime();
         gamepadPollTimeout = setTimeout(manageGamepadInput, GAMEPAD_INTERVAL);
         addDog();
+        if( window.playerProfiles ) {
+            document.getElementById("open-players").onclick = function() {
+                if( disableMenuControls || gameInputActive ) return;
+                this.blur();
+                window.playerProfiles.display();
+            };
+        }
         if( window.guystationScreensaver ) window.guystationScreensaver.watch();
         document.body.onclick = closeMenu;
         document.querySelector("#functions").onclick = function(e) {
@@ -1110,7 +1119,8 @@ function load() {
         }
         setTimeout( reloadMessages, RELOAD_MESSAGES_INTERVAL );
 
-        socket = io.connect( window.location.protocol+"//"+window.location.hostname+":3000");
+        // Preserve HTTP authentication on the public proxy's signaling port.
+        socket = io.connect(window.location.protocol + "//" + window.location.hostname + ":3000", {withCredentials: true});
         socket.on("switch2-controller-active", setSwitch2ScreencastActive);
         socket.on("shadow-systems", function(systems) { shadowSystems = new Set(systems); });
         socket.on("shadow-players", function(counts) { shadowPlayerCounts = counts; });
@@ -1129,7 +1139,8 @@ function load() {
         });
         if( window.tvRemotes ) {
             socket.on("tv-remotes-changed", window.tvRemotes.changed);
-            socket.on("reconnect", window.tvRemotes.changed);
+            // Reconnection events belong to the Socket.IO manager in v4.
+            if( socket.io ) socket.io.on("reconnect", window.tvRemotes.changed);
         }
         socket.on("connect", function() {
             console.log("socket connected")
@@ -1171,6 +1182,7 @@ function refreshMenuCatalog(responseText, requestedHash) {
     if( requestedHash !== systemsDictHash ) return;
     var response = JSON.parse(responseText);
     if( response.systems ) {
+        if( window.playerProfiles ) window.playerProfiles.sync(response.player);
         if( response.systemsDictHashNoPlaytimeInfo !== systemsDictHashNoPlaytimeInfo ) {
             createToast( CHANGES_DETECTED );
         }
@@ -1568,7 +1580,7 @@ function goToPlayingGame(shadow) {
 }
 
 // Build shortcuts from the real catalog so renames, moves and deletions are reflected on redraw.
-function getRecentGames(catalog) {
+function getRecentGames(catalog, favorites) {
     var recent = [];
     function visit(system, games, parents) {
         for( var game of Object.values(games) ) {
@@ -1576,6 +1588,7 @@ function getRecentGames(catalog) {
                 visit(system, game.games, parents.concat(game.game));
             } else {
                 // Playlist children are aliases of tracks already in the catalog.
+                if( favorites && game.favorite && !game.status ) favorites.push({system, game, parents});
                 var time = Number.isFinite(game.lastLaunched) ? game.lastLaunched : game.playtimeInfo && game.playtimeInfo.mostRecentPlaytime;
                 if( time > 0 && !game.status ) recent.push({system, game, parents, time});
             }
@@ -2210,11 +2223,17 @@ function draw( startSystem ) {
     var systemKeys = Object.keys(systemsDict);
     // Keep the shortcut shelf distinct from a real system named "recent".
     var recentKey = systemKeys.includes(RECENT_SYSTEM) ? "/" + RECENT_SYSTEM : RECENT_SYSTEM;
+    var favoriteKey = systemKeys.includes("favorites") ? "/favorites" : "favorites";
+    var favorites = [];
+    var recent = !currentSearch && getRecentGames(systemsDict, favorites);
+    favorites.sort((a, b) => menuGameTitle(a.game).localeCompare(menuGameTitle(b.game)));
     function displayName(key) {
-        return key === recentKey ? "Recent" : shelfNames[key] || key;
+        return key === recentKey ? "Recent" : key === favoriteKey ? "Favorites" : shelfNames[key] || key;
     }
     if( !currentSearch && !bookshelf ) systemKeys.push(recentKey);
+    if( favorites.length && !bookshelf ) systemKeys.push(favoriteKey);
     systemKeys.sort((a, b) => displayName(a).localeCompare(displayName(b)));
+    if( favorites.length && bookshelf ) systemKeys.unshift(favoriteKey);
     if( !currentSearch && bookshelf ) systemKeys.unshift(recentKey);
     var systemElements = [];
     var search = currentSearch && normalizeSearchTerm(currentSearch);
@@ -2224,17 +2243,20 @@ function draw( startSystem ) {
         var systemKey = systemKeys[i];
         var system = systemsDict[systemKey];
         var recentSystem = systemKey === recentKey;
+        var favoriteSystem = systemKey === favoriteKey;
 
         // Create the element for the system
         var systemElement = document.createElement("div");
         systemElement.classList.add("system");
         systemElement.setAttribute("data-system", systemKey);
         if( recentSystem ) systemElement.setAttribute("data-is-recent", "");
+        if( favoriteSystem ) systemElement.setAttribute("data-is-favorites", "");
         if( system && system.playing ) systemElement.classList.add("playing");
 
         // Get the icon
         var icon = "/systems/" + systemKey + "/icon.png";
         if( recentSystem ) icon = "/assets/recent.png";
+        else if( favoriteSystem ) icon = "/assets/favorites.svg";
         else if( systemKey === "steam" ) icon = "/assets/steam.svg";
         var img = document.createElement("img");
         img.setAttribute("src", icon);
@@ -2249,9 +2271,9 @@ function draw( startSystem ) {
         // Create the element for the list of games
         var gamesElement = document.createElement("div");
         gamesElement.classList.add("games");
-        if( recentSystem ) {
+        if( recentSystem || favoriteSystem ) {
             var selection = startSystem && startSystem.games && startSystem.games[systemKey];
-            for( var entry of getRecentGames(systemsDict) ) {
+            for( var entry of (recentSystem ? recent : favorites) ) {
                 var shortcut = createGameElement(entry.system, entry.game, entry.parents, entry.system);
                 shortcut.setAttribute("data-source-system", entry.system);
                 if( selection && selection.sourceSystem === entry.system && selection.game === entry.game.game && selection.parents === shortcut.getAttribute("data-parents") ) {
@@ -2683,6 +2705,7 @@ function createGameElement(system, game, parents, sourceLabel) {
     var gameElement = document.createElement("div");
     gameElement.classList.add("game");
     gameElement.setAttribute("data-game", encodeURIComponent(game.game));
+    if( game.favorite ) gameElement.setAttribute("data-favorite", "");
     gameElement.setAttribute("data-parents", parentsArrayToString( parents ) );
     if( system === "browser" && isLocalBrowserLink(game.siteUrl) ) gameElement.setAttribute("data-local-link", "");
 
@@ -3119,6 +3142,7 @@ function toggleButtons() {
     var selectedSystem = document.querySelector(".system.selected");
     var selectedGame = selectedSystem.querySelector(".game.selected:not([data-status])");
     var sourceSystem = selectedGame ? gameSourceSystem(selectedGame) : selectedSystem.getAttribute("data-system");
+    if( window.playerProfiles ) window.playerProfiles.selection(selectedGame, sourceSystem);
     var launchGameButton = document.getElementById("launch-game");
     launchGameButton.title = selectedGame && selectedGame.hasAttribute("data-is-folder") ? "Toggle Folder" : "Launch on TV";
     // Only allow a game to be launched if one is selected
@@ -3164,11 +3188,7 @@ function toggleButtons() {
 
     // Only allow browser if we are "playing" it
     var browserControlsButton = document.getElementById("browser-controls");
-    var isPlaying = false;
-    var browserGameKeys = Object.keys(systemsDict["browser"].games);
-    for( var i=0; i<browserGameKeys.length; i++ ) {
-        if( systemsDict["browser"].games[browserGameKeys[i]].playing ) isPlaying = true;
-    }
+    var isPlaying = systemsDict.browser && Object.values(systemsDict.browser.games).some(game => game.playing);
     if( !isPlaying ) {
         browserControlsButton.onclick = null;
         browserControlsButton.classList.add("inactive");
@@ -3207,7 +3227,8 @@ function toggleButtons() {
     }
 
     var readOnly = systemsDict[sourceSystem] && systemsDict[sourceSystem].readOnly;
-    var editableGame = !readOnly && Object.values(systemsDict).some(system => !system.readOnly && Object.keys(system.games).length);
+    var restricted = window.playerProfiles && window.playerProfiles.restricted();
+    var editableGame = !restricted && !readOnly && Object.values(systemsDict).some(system => !system.readOnly && Object.keys(system.games).length);
     var anySave = !readOnly && document.querySelector(".game .current-save");
     var updateGameButton = document.getElementById("update-game");
     var deleteGameButton = document.getElementById("delete-game");
@@ -3215,6 +3236,10 @@ function toggleButtons() {
     var changeSaveButton = document.getElementById("change-save");
     var updateSaveButton = document.getElementById("update-save");
     var deleteSaveButton = document.getElementById("delete-save");
+    document.getElementById("quick-resume").onclick = function(e) {
+        e.stopPropagation();
+        if( !makingRequest && !document.querySelector("#quick-resume-form") ) displayQuickResume();
+    };
     var joypadConfigButton = document.getElementById("joypad-config");
     //var messagingButton = document.getElementById("messaging");
     if( !editableGame ) {
@@ -3251,7 +3276,7 @@ function toggleButtons() {
     }
     
     var addGameButton = document.getElementById("add-game");
-    if( readOnly ) {
+    if( readOnly || restricted ) {
         addGameButton.onclick = null;
         addGameButton.classList.add("inactive");
     } else {
@@ -3382,7 +3407,7 @@ function generateStartSystem( oldSystemName, newSystemName, oldGameName, newGame
 
     for(var i=0; i<systems.length; i++) {
         var selectedGameElement = systems[i].querySelector(".game.selected"); // guaranteed since takes place before redraw
-        if( systems[i].hasAttribute("data-is-recent") ) {
+        if( systems[i].hasAttribute("data-is-recent") || systems[i].hasAttribute("data-is-favorites") ) {
             // On first entering Recent after a game launch, start at the newest item.
             // Keep the full identity during redraws while the player is browsing Recent.
             if( selectedGameElement && currentSystem === systems[i].getAttribute("data-system") ) {
@@ -3641,7 +3666,7 @@ function getSelectedValues(systemSaveAllowedOnly, noFolders, onlyWithLeafNodes, 
 
     var currentGameElement = document.querySelector(".system.selected .game.selected");
     if( currentGameElement ) currentSystem = gameSourceSystem(currentGameElement);
-    else if( currentSystemElement.hasAttribute("data-is-recent") ) currentSystem = Object.keys(systemsDict)[0];
+    else if( currentSystemElement.hasAttribute("data-is-recent") || currentSystemElement.hasAttribute("data-is-favorites") ) currentSystem = Object.keys(systemsDict)[0];
     var gameElementParentsString;
     if( currentGameElement ) gameElementParentsString = currentGameElement.getAttribute("data-parents");
     var excludeArray = systemSaveAllowedOnly ? nonSaveSystems : nonGameSystems;
@@ -3696,7 +3721,7 @@ function getSelectedValues(systemSaveAllowedOnly, noFolders, onlyWithLeafNodes, 
     else {
         // We'll have to use a different system
         var nots = excludeArray.map( el => { return ":not([data-system='" + el + "'])"} ).join("");
-        var selector = ".system:not([data-is-recent])" + nots + " .game.selected";
+        var selector = ".system:not([data-is-recent]):not([data-is-favorites])" + nots + " .game.selected";
         if( noFolders ) {
             selector += ":not([data-is-folder])";
         }
@@ -4980,6 +5005,130 @@ function displayBrowserControls() {
     //makeRequest( "GET", "/browser/start-streaming", {} );
 }
 
+// Autoload must skip systems hidden by the active player's restrictions.
+function ezSystemAvailable(system) {
+    return system === "menu" || system === MENU_LOCAL || !systemsDict || !!systemsDict[system];
+}
+
+// Remember the choice, not a copy of the mapping. The same title can appear
+// in several folders or on Recent, and each local player has a separate setup.
+function gameEzKey(target) {
+    var player = window.playerProfiles ? window.playerProfiles.id() : "default";
+    return "guystationGameEz:" + JSON.stringify([player, target.system, target.parents || [], target.game]);
+}
+
+function gameEzAssignments(target) {
+    if( !target.game || !EZ_SYSTEMS.includes(target.system) || target.system === "browser" ) return [];
+    try {
+        var saved = JSON.parse(window.localStorage[gameEzKey(target)] || "[]");
+        if( Array.isArray(saved) ) return saved.slice(0, 4).map(function(pad) {
+            if( !pad ) return null;
+            var name = typeof pad.name === "string" ? pad.name : "";
+            var extension = target.system === "wii" && ["Classic", "Nunchuk", "None"].includes(pad.extension) ? pad.extension : "";
+            return name || extension ? {name: name, extension: extension} : null;
+        });
+    } catch(err) { /* Launch normally when storage is unavailable. */ }
+    return [];
+}
+
+// Normal EZ Config uses browser-specific device translation. Use the same
+// parser, and send only overrides for this emulator after refreshing autoload.
+function gameEzControls(target) {
+    var assignments = gameEzAssignments(target);
+    if( !assignments.some(Boolean) ) return;
+    var defaults = getCurrentAutoloadProfiles() || {};
+    var controls = assignments.map(function(pad, i) {
+        if( !pad ) return null;
+        var profile = profilesDict && Object.prototype.hasOwnProperty.call(profilesDict, pad.name) && profilesDict[pad.name];
+        if( !profile && !pad.extension ) return null;
+        if( !profile && defaults[i] ) profile = defaults[i].profile;
+        var slot = {};
+        if( profile ) {
+            slot.values = {};
+            for( var key of EZ_EMULATOR_CONFIG_BUTTONS ) {
+                var value = profile[key];
+                if( typeof value === "string" ) slot.values[key] = parseEzButtonString(value);
+                else if( Array.isArray(value) ) slot.values[key] = value;
+            }
+        }
+        if( target.system === "wii" ) {
+            slot.extension = pad.extension || (profile.noExtension ? "None" : profile.nunchuk ? "Nunchuk" : "Classic");
+        }
+        return slot;
+    });
+    if( controls.some(Boolean) ) return controls;
+}
+
+function addGameEzControls(after) {
+    var row = document.querySelector(".system.selected .game.selected:not([data-status])");
+    if( !row || row.hasAttribute("data-is-folder") ) return;
+    var system = gameSourceSystem(row);
+    var config = systemsDict[system] && systemsDict[system].config;
+    if( !config || !EZ_SYSTEMS.includes(system) || system === "browser" ) return;
+    var target = {system: system, game: decodeURIComponent(row.getAttribute("data-game")),
+        parents: parentsStringToArray(row.getAttribute("data-parents") || "")};
+    var heading = createWarning("Game Settings · " + target.parents.concat(target.game).join(" › "));
+    heading.classList.add("break");
+    after.after(heading);
+    var ports = (config.controllers || [0]).slice(0, system === "ps2" ? 2 : 4).map((_, i) => i + 1);
+    var playerLabel = createMenu(1, ports, "game-ez-player", "Game Player:", refresh);
+    var player = playerLabel.querySelector("select");
+    if( ports.length > 1 ) heading.after(playerLabel);
+    var profileLabel = createMenu("", [""], "game-ez-profile", "Game Profile:");
+    var profile = profileLabel.querySelector("select");
+    profile.options[0].text = "Default";
+    (ports.length > 1 ? playerLabel : heading).after(profileLabel);
+    var extension;
+    if( system === "wii" ) {
+        var label = createMenu("", ["", "Classic", "Nunchuk", "None"], "game-ez-extension", "Wii Extension:");
+        extension = label.querySelector("select");
+        extension.options[0].text = "Default";
+        extension.options[1].text = "Classic Controller";
+        profileLabel.after(label);
+    }
+    function refresh() {
+        var slot = gameEzAssignments(target)[player.selectedIndex] || {};
+        profile.options.length = 1;
+        for( var name of Object.keys(profilesDict) ) profile.add(new Option(name, name));
+        profile.value = slot.name && Object.prototype.hasOwnProperty.call(profilesDict, slot.name) ? slot.name : "";
+        if( extension ) extension.value = slot.extension || "";
+    }
+    profile.refresh = refresh;
+    refresh();
+    var save = createButton("Save for Game", function() {
+        var slots = gameEzAssignments(target);
+        var slot = {name: profile.value, extension: extension ? extension.value : ""};
+        slots[player.selectedIndex] = slot.name || slot.extension ? slot : null;
+        try {
+            if( slots.some(Boolean) ) window.localStorage[gameEzKey(target)] = JSON.stringify(slots);
+            else window.localStorage.removeItem(gameEzKey(target));
+            createToast((slots[player.selectedIndex] ? "Saved game controls" : "Restored default controls") +
+                " for player " + player.value);
+        } catch(err) { createToast("Could not save game controls"); }
+    });
+    save.id = "game-ez-save";
+    (extension ? extension.parentNode : profileLabel).after(save);
+}
+
+// Keep bindings mounted so a collapsed profile can still be loaded, applied or saved.
+function addControllerInputs(form, id, title) {
+    var fields = document.createElement("div");
+    fields.id = id;
+    fields.hidden = true;
+    fields.className = "controller-inputs";
+    var toggle = createButton(title, function() {
+        fields.hidden = !fields.hidden;
+        toggle.setAttribute("aria-expanded", String(!fields.hidden));
+    });
+    toggle.id = id + "-toggle";
+    toggle.className = "controller-inputs-toggle";
+    toggle.setAttribute("aria-controls", id);
+    toggle.setAttribute("aria-expanded", "false");
+    fields.appendChild(createWarning("Select a field, then press a button on the controller."));
+    form.append(toggle, fields);
+    return fields;
+}
+
 /**
  * Display the menu to configure joypad controls.
  */
@@ -4988,12 +5137,26 @@ function displayJoypadConfig() {
     form.setAttribute("id", "joypad-config-form");
     form.addEventListener("focusout", function() { pendingDpadAxis = null; });
     form.appendChild( createFormTitle("Joypad Configuration") );
-    form.appendChild( createWarning("Click a field, then press a button on the controller.") );
 
     // EZ config section
-    var warning = createWarning("EZ Emulator Controller Configuration");
+    var warning = createWarning("EZ Config");
     warning.setAttribute("title", "This section can be used to set controls for multiple emulators at once. For example, you might map \"A\" to button 1 on your controller. GuyStation would then map button 1 to A for GBA, A for N64, Circle for PSP, etc. if those emulators are selected.");
     form.appendChild(warning);
+    var profilesMenu = createMenu("", [""], "ez-profile-select", "Profile:", null, true);
+    var profileSelect = profilesMenu.querySelector("select");
+    profileSelect.options[0].text = "New Profile";
+    var controllerSelect = createMenu(null, [1,2,3,4],"controller-select-menu","Player: ");
+    var setAutoloadButton = createButton("Autoload Profile", function() {
+        saveAutoloadEzProfile();
+        updateAutoloadAction();
+    });
+    var playerRow = document.createElement("div");
+    playerRow.className = "ez-player";
+    playerRow.append(controllerSelect, setAutoloadButton);
+    var nunchukSelect = createMenu(null, ["Classic Controller", "Nunchuk", "None"],"nunchuk-select-menu","Wii Extension: ");
+    form.append(profilesMenu, playerRow, nunchukSelect);
+
+    var ezInputs = addControllerInputs(form, "ez-inputs", "Controller Inputs");
     var keyInputType = isKaiOs() ? "tel" : "search";
     for( var i=0; i<EZ_EMULATOR_CONFIG_BUTTONS.length; i++ ) {
         var label = createInput( "", "ez-input-" + i, EZ_EMULATOR_CONFIG_BUTTONS[i] + ":", keyInputType, false );
@@ -5033,16 +5196,15 @@ function displayJoypadConfig() {
         }
         label.setAttribute("title", buttonTitle.join("\n"));
 
-        form.appendChild( label ); 
+        ezInputs.appendChild(label);
     }
-
-    var nunchukSelect = createMenu(null, ["Classic Controller", "Nunchuk", "None"],"nunchuk-select-menu","Wii Extension: ");
-    form.appendChild(nunchukSelect);
 
     // Create the systems section
     var systemsSection = document.createElement("div");
     systemsSection.classList.add("systems-checkboxes");
-    var ezSystems = isServer ? EZ_SYSTEMS_NO_LOCAL_MENU : EZ_SYSTEMS;
+    systemsSection.setAttribute("role", "group");
+    systemsSection.setAttribute("aria-label", "Systems for Apply EZ Config");
+    var ezSystems = (isServer ? EZ_SYSTEMS_NO_LOCAL_MENU : EZ_SYSTEMS).filter(ezSystemAvailable);
     for( var i=0; i<ezSystems.length; i++ ) {
         var checkbox = createInput("", "ez-checkbox-" + i, ezSystems[i], "checkbox", false );
         checkbox.classList.add("inline");
@@ -5050,10 +5212,7 @@ function displayJoypadConfig() {
     }
     form.appendChild(systemsSection);
 
-    var controllerSelect = createMenu(null, [1,2,3,4],"controller-select-menu","Player: ");
-    form.appendChild(controllerSelect);
-
-    form.appendChild( createButton( "Apply EZ Config", function() {
+    var applyButton = createButton( "Apply EZ Config", function() {
         var inputs = document.querySelectorAll("#joypad-config-form label[data-ez-button] input");
 
         var values = {};
@@ -5070,7 +5229,7 @@ function displayJoypadConfig() {
     
         // figure out for which systems we need to send values
         var systems = [];
-        var checkboxes = document.querySelectorAll("#joypad-config-form .systems-checkboxes input[type='checkbox']");
+        var checkboxes = systemsSection.querySelectorAll("input[type='checkbox']");
         for( var i=0; i<checkboxes.length; i++) {
             if( checkboxes[i].checked ) {
                 var systemName = checkboxes[i].parentNode.querySelector("span").innerText;
@@ -5118,42 +5277,45 @@ function displayJoypadConfig() {
             }
         });
 
-    } ) );
+    });
 
-    // create the profiles section
+    applyButton.id = "apply-ez-config";
+    applyButton.disabled = true;
+    systemsSection.addEventListener("change", function() {
+        applyButton.disabled = !systemsSection.querySelector("input:checked");
+    });
     var profileInput = createInput( "", "ez-profile-input", "Profile Name:", "text", true );
     var saveProfileButton = createButton( "Save Profile", saveEzProfile, [profileInput.querySelector("input")] );
-    loadEzProfiles( function() {
-        var profileOptions = Object.keys(profilesDict);
-        profileOptions.unshift("");
-        var profilesMenu = createMenu( "", profileOptions, "ez-profile-select", "Profiles:", loadEzProfile, true );
-        var deleteProfileButton = createButton( "Delete Profile", deleteEzProfile, [profilesMenu.querySelector("select")] );
-        deleteProfileButton.id = "delete-profile";
-        // the required button will change the onchange, so we have to combine the two here
-        var currentOnChange = profilesMenu.querySelector("select").onchange;
-        profilesMenu.querySelector("select").onchange = function() {
-            currentOnChange();
-            loadEzProfile();
-        }
+    var deleteProfileButton = createButton("Delete Profile", deleteEzProfile);
+    deleteProfileButton.id = "delete-profile";
+    deleteProfileButton.disabled = true;
+    var profileActions = document.createElement("div");
+    profileActions.className = "ez-actions";
+    profileActions.append(deleteProfileButton, saveProfileButton);
+    form.append(applyButton, profileInput, profileActions);
+    function updateAutoloadAction() {
+        var port = controllerSelect.querySelector("select").selectedIndex;
+        var current = getCurrentAutoloadProfiles() || {};
+        var clear = !profileSelect.value && !!current[port];
+        setAutoloadButton.textContent = clear ? "Clear Autoload" : "Autoload Profile";
+        setAutoloadButton.disabled = !profileSelect.value && !clear;
+        setAutoloadButton.title = ["Autoload applies to all supported systems for this player.",
+            ...Object.keys(current).map(key => (Number(key) + 1) + ": " + current[key].name)].join("\n");
+    }
+    profileSelect.oninput = function() {
+        deleteProfileButton.disabled = !profileSelect.value;
+        updateAutoloadAction();
+    };
+    profileSelect.onchange = loadEzProfile;
 
-        var currentProfiles = getAndUpdateCurrentAutoloadProfiles();
-        var setAutoloadButton = createButton( "Autoload Profile", saveAutoloadEzProfile );
-        if( currentProfiles ) {
-            var controllers = Object.keys(currentProfiles);
-            var profilesDescription = [];
-            for( var i=0; i<controllers.length; i++ ) {
-                profilesDescription.push([(parseInt(controllers[i]) + 1) + ": " + currentProfiles[controllers[i]].name]);
-            }
-            setAutoloadButton.setAttribute("title", "Current Profiles:\n" + profilesDescription.join("\n"));
-        }
-    
-        var apply = form.querySelector("button");
-        apply.after(profileInput);
-        profileInput.after(saveProfileButton);
-        warning.after(profilesMenu);
-        profilesMenu.after(deleteProfileButton);
-        deleteProfileButton.after(setAutoloadButton);
-    } );
+    setAutoloadButton.disabled = saveProfileButton.disabled = true;
+    loadEzProfiles( function() {
+        saveProfileButton.disabled = false;
+        getAndUpdateCurrentAutoloadProfiles();
+        controllerSelect.querySelector("select").onchange = updateAutoloadAction;
+        populateEzProfiles(profileSelect, "");
+        addGameEzControls(profileActions);
+    }, function() { createToast("Could not load controller profiles"); });
 
     // Virtual controller section
     var warningSecond = createWarning("Virtual Controller Configuration");
@@ -5173,12 +5335,13 @@ function displayJoypadConfig() {
     } );
     form.appendChild(connectMenu);
 
+    var virtualInputs = addControllerInputs(form, "virtual-inputs", "Virtual Controller Inputs");
     var padcodeKeys = Object.keys(PADCODES);
     // allow padcode mapping for the padcodes that we use
     for( var i=0; i<padcodeKeys.length-2; i++ ) {
         var label = createInput( screencastControllerMaps[0] && screencastControllerMaps[0][i] ? screencastControllerMaps[0][i].toString() : i.toString(), "virtual-input-" + i, padcodeKeys[i] + " (button " + i + "): ", keyInputType, true );
         label.setAttribute("data-virtual-button", i);
-        form.appendChild( label ); 
+        virtualInputs.appendChild(label);
     }
     // allow axis mapping
     var axiscodeKeys = Object.keys(AXISCODES);
@@ -5186,7 +5349,7 @@ function displayJoypadConfig() {
         var index = "a"+i;
         var label = createInput( screencastControllerMaps[0] && screencastControllerMaps[0][index] ? screencastControllerMaps[0][index].toString() : (index), "virtual-input-" + index, axiscodeKeys[i] + " (axis " + i + "): ", keyInputType, true );
         label.setAttribute("data-virtual-button", index);
-        form.appendChild( label ); 
+        virtualInputs.appendChild(label);
     }
     var virtualControllerSelect = createMenu(null, [1,2,3,4],"virtual-controller-select-menu","Controller: ", function() {
         var virtualControllerSelectMenu = virtualControllerSelect.querySelector("select");
@@ -5201,7 +5364,7 @@ function displayJoypadConfig() {
             form.querySelector("#virtual-input-" + index).value = newValue;
         }
     });
-    form.appendChild(virtualControllerSelect);
+    connectMenu.after(virtualControllerSelect);
     form.appendChild( createButton( "Save Virtual", function() {
         localStorage.guystationConnectController = connectController;
 
@@ -5277,7 +5440,7 @@ function autoloadEzProfiles( callback ) {
                 delete values.nunchuk;
                 var noExtension = values.noExtension;
                 delete values.noExtension;
-                var sendObject = { "systems": EZ_SYSTEMS_NO_LOCAL_MENU, "values": values, "controller": parseInt(controllers[i]), "nunchuk": nunchuk, "noExtension": noExtension };
+                var sendObject = { "systems": EZ_SYSTEMS_NO_LOCAL_MENU.filter(ezSystemAvailable), "values": values, "controller": parseInt(controllers[i]), "nunchuk": nunchuk, "noExtension": noExtension };
                 sendObjects.push(sendObject);
             }
             makeRequest("POST", "/controls-multiple", { controllers: sendObjects }, function() {
@@ -5639,18 +5802,19 @@ function loadEzProfiles( callback, onFailure ) {
     }, onFailure);
 }
 
-/**
- * Update the EZ Profile Select.
- */
-function updateEzProfileList() {
+function populateEzProfiles(select, name) {
+    // Keep the original select and its button validation listeners in place.
+    select.options.length = 1;
+    for( var key of Object.keys(profilesDict) ) select.add(new Option(key, key));
+    select.value = Object.prototype.hasOwnProperty.call(profilesDict, name) ? name : "";
+    select.oninput();
+}
+
+function updateEzProfileList(name) {
+    var gameProfile = document.querySelector("#joypad-config-form #game-ez-profile");
+    if( gameProfile ) gameProfile.refresh();
     var selectElement = document.querySelector("#joypad-config-form #ez-profile-select");
-    if( selectElement ) {
-        var currentValue = selectElement.options[selectElement.selectedIndex].value;
-        var curLabel = selectElement.parentNode.querySelector("span").innerText;
-        var profileOptions = Object.keys(profilesDict);
-        profileOptions.unshift("");
-        selectElement.parentNode.replaceWith( createMenu( currentValue, profileOptions, selectElement.getAttribute("id"), curLabel, selectElement.onchange, selectElement.getAttribute("required") ) );
-    }
+    if( selectElement ) populateEzProfiles(selectElement, name || selectElement.value);
 }
 
 /**
@@ -5659,24 +5823,21 @@ function updateEzProfileList() {
 function loadEzProfile() {
     var selectElement = document.querySelector("#joypad-config-form #ez-profile-select");
     var name = selectElement.options[selectElement.selectedIndex].value;
-    if( name ) {
-        var profile = profilesDict[name];
-        if( profile ) {
-            for( var i=0; i<EZ_EMULATOR_CONFIG_BUTTONS.length; i++ ) {
-                var curInput = document.querySelector("#ez-input-" + i);
-                curInput.value = profile[EZ_EMULATOR_CONFIG_BUTTONS[i]] || "";
-                updateEzControlSimpleView( curInput );
-            }
-            var inputElement = document.querySelector("#joypad-config-form #ez-profile-input");
-            inputElement.value = name;
-            inputElement.oninput();
-            var nunchukSelectMenu = document.querySelector("#nunchuk-select-menu");
-            if( profile.nunchuk && profile.noExtension ) nunchukSelectMenu.selectedIndex = 2;
-            else if( profile.nunchuk ) nunchukSelectMenu.selectedIndex = 1;
-            else nunchukSelectMenu.selectedIndex = 0;
-            createToast( "Profile loaded" );
-        }
+    var profile = name ? profilesDict[name] : {};
+    if( !profile ) return;
+    for( var i=0; i<EZ_EMULATOR_CONFIG_BUTTONS.length; i++ ) {
+        var curInput = document.querySelector("#ez-input-" + i);
+        curInput.value = profile[EZ_EMULATOR_CONFIG_BUTTONS[i]] || "";
+        updateEzControlSimpleView( curInput );
     }
+    var inputElement = document.querySelector("#joypad-config-form #ez-profile-input");
+    inputElement.value = name;
+    inputElement.oninput();
+    var nunchukSelectMenu = document.querySelector("#nunchuk-select-menu");
+    if( profile.nunchuk && profile.noExtension ) nunchukSelectMenu.selectedIndex = 2;
+    else if( profile.nunchuk ) nunchukSelectMenu.selectedIndex = 1;
+    else nunchukSelectMenu.selectedIndex = 0;
+    if( name ) createToast("Profile loaded");
 }
 
 /**
@@ -5695,7 +5856,7 @@ function saveEzProfile() {
         profile.noExtension = nunchukSelectMenu.selectedIndex > 1 ? true : false;
         makeRequest( "POST", "/profile", { "name": name, "profile": profile }, function() {
             profilesDict[name] = profile;
-            updateEzProfileList();
+            updateEzProfileList(name);
             createToast( "Profile saved" );
         }, function() {
             createToast( "Could not save profile" );
@@ -5860,6 +6021,8 @@ function shadowLaunchTarget(row, resuming) {
     };
     // The server resolves these names once, without applying EZ Config to the TV.
     if( !resuming && !["browser", "media", "steam"].includes(target.system) ) {
+        var gameProfiles = gameEzAssignments(target);
+        if( gameProfiles.some(Boolean) ) target.gameProfiles = gameProfiles;
         var profiles = getCurrentAutoloadProfiles();
         if( profiles ) {
             var names = [];
@@ -6084,6 +6247,7 @@ function openShadowLaunch(row, automatic, quitOnly) {
         // now, but keep Cancel available until the server accepts the launch.
         if( !shadowSession && !guest ) storeShadowSession(target);
         var payload = Object.assign({}, target, {resumeOnly: resumeOnly});
+        if( window.playerProfiles ) payload.playerId = window.playerProfiles.id();
         // Only the initial request uses the public handoff ID. Reconnects and
         // future resumes must prove ownership with this tab's private token.
         if( claimId && !shadowSession ) Object.assign(payload, {claim: true, sessionId: claimId});
@@ -7907,6 +8071,121 @@ function displayPictureInPicture() {
     launchModal( form );
 }
 
+function displayQuickResume() {
+    startRequest();
+    makeRequest("POST", "/quick-resume", {action: "list", omitSystems: true}, function(text) {
+        endRequest();
+        const {running, playing, items} = JSON.parse(text);
+        const form = document.createElement("div");
+        form.id = "quick-resume-form";
+        form.appendChild(createFormTitle("Quick Resume"));
+        function send(action, token, message) {
+            if( makingRequest ) return;
+            startRequest();
+            makeRequest("POST", "/quick-resume", {action, token},
+                result => standardSuccess(result, message), error => standardFailure(error));
+        }
+        if( running ) {
+            form.append(createWarning(running.game + " · " + shelfNames[running.system]),
+                createButton("Suspend Game", () => send("suspend", running.id, "Game suspended")));
+        } else {
+            form.appendChild(createWarning(playing ? "Quick Resume is unavailable for the running game or emulator settings." :
+                "Start a GBA, SNES or N64 game on the TV to suspend it."));
+        }
+        if( items.length ) {
+            const games = document.createElement("select");
+            games.id = "suspended-game";
+            for( const item of items ) {
+                const title = item.parents.concat(item.game).join(" › ");
+                games.add(new Option(title + " · " + shelfNames[item.system] + " · " + item.save, item.token));
+            }
+            const note = createWarning("");
+            games.onchange = () => {
+                note.textContent = "Suspended " + new Date(items[games.selectedIndex].savedAt).toLocaleString();
+            };
+            games.onchange();
+            form.append(addLabel(games, "Suspended Games"), note, createButton("Resume", () => {
+                if( makingRequest ) return;
+                const item = items[games.selectedIndex];
+                closeModal();
+                launchGame(item.system, item.game, item.parents, null, false, null, item.token);
+            }), createButton("Discard", () => {
+                const item = items[games.selectedIndex];
+                displayConfirm("Discard Quick Resume for " + item.game + "? Your in-game save will stay.", () =>
+                    send("discard", item.token, "Quick Resume discarded"), () => launchModal(form));
+            }));
+        } else form.appendChild(createWarning("No suspended games for your active saves."));
+        launchModal(form);
+    }, error => standardFailure(error));
+}
+
+// Switching a system, folder or game replaces its dependent dropdowns.
+function selectedSaveSlot(form) {
+    return {system: form.querySelector("#system-select").value, parents: extractParentsFromFolderMenu(false, form),
+        game: form.querySelector("#game-select").value, save: form.querySelector("#save-select").value};
+}
+
+function displaySaveHistory(selected) {
+    const form = document.createElement("div");
+    const playerId = window.playerProfiles ? window.playerProfiles.id() : "default";
+    form.id = "save-history-form";
+    const versions = document.createElement("select");
+    versions.id = "save-version";
+    const note = createWarning("");
+    note.setAttribute("aria-live", "polite");
+    let sequence = 0;
+    function target() {
+        return {playerId, ...selectedSaveSlot(form)};
+    }
+    const restore = createButton("Restore Save", function() {
+        if( makingRequest || !versions.value || restore.disabled ) return;
+        const item = target();
+        item.version = versions.value;
+        const date = versions.options[versions.selectedIndex].text;
+        displayConfirm('Restore "' + item.save + '" for ' + item.game + ' to ' + date +
+            '? Your current progress will be backed up and Quick Resume will be cleared.', function() {
+            if( makingRequest ) return;
+            startRequest();
+            makeRequest("POST", "/save/restore", item, response => standardSuccess(response, "Save restored"),
+                response => standardFailure(response), false, true);
+        }, () => launchModal(form));
+    });
+    restore.id = "restore-save";
+    form.append(createFormTitle("Save History"),
+        createSystemMenu(selected.system, false, true, true, true, true),
+        createFolderMenu(selected.parents, selected.system, false, false, true, true),
+        createGameMenu(selected.game, selected.system, false, true, selected.parents, true),
+        createSaveMenu(selected.save, selected.system, selected.game, true, selected.parents),
+        addLabel(versions, "Version"), note, restore);
+
+    function load() {
+        const request = ++sequence;
+        versions.length = 0;
+        versions.parentNode.hidden = restore.hidden = restore.disabled = true;
+        note.textContent = "Loading save history…";
+        makeRequest("POST", "/save/history", {...target(), omitSystems: true}, function(response) {
+            if( request !== sequence || !form.closest(".modal") ) return;
+            const history = JSON.parse(response).versions;
+            for( const version of history ) {
+                const label = new Date(version.time).toLocaleString();
+                const option = new Option(label + (version.current ? " (Current)" : ""), version.id);
+                option.disabled = version.current;
+                versions.add(option);
+            }
+            const previous = history.find(version => !version.current);
+            versions.parentNode.hidden = !history.length;
+            if( previous ) versions.value = previous.id;
+            restore.hidden = restore.disabled = !previous;
+            note.textContent = previous ? "" : "No earlier saves yet. GuyStation keeps up to 10 versions as you play.";
+        }, function() {
+            if( request === sequence ) note.textContent = "Could not load save history.";
+        });
+    }
+    form.addEventListener("change", event => { if( event.target !== versions ) load(); });
+    launchModal(form);
+    load();
+}
+
 /**
  * Display the menu to delete a save.
  */
@@ -7935,7 +8214,7 @@ function displayDeleteSave() {
 }
 
 /**
- * Display the menu to select a save.
+ * Change the active save or view the selected slot's history.
  */
 function displaySelectSave() {
     var form = document.createElement("div");
@@ -7949,13 +8228,15 @@ function displaySelectSave() {
     form.appendChild( createButton( "Change Save", function(event) {
         if( (!event.detail || event.detail == 1) && !makingRequest ) {
             startRequest();
-            var systemSelect = document.querySelector(".modal #change-save-form #system-select");
-            var gameSelect = document.querySelector(".modal #change-save-form #game-select");
-            var saveSelect = document.querySelector(".modal #change-save-form #save-select");
-            var parents = extractParentsFromFolderMenu();
-            changeSave( systemSelect.options[systemSelect.selectedIndex].value, gameSelect.options[gameSelect.selectedIndex].value, saveSelect.options[saveSelect.selectedIndex].value, parents );
+            const slot = selectedSaveSlot(form);
+            changeSave(slot.system, slot.game, slot.save, slot.parents);
         }
     } ) );
+    const historyButton = createButton("Save History", function() {
+        if( !makingRequest ) displaySaveHistory(selectedSaveSlot(form));
+    });
+    historyButton.id = "save-history";
+    form.appendChild(historyButton);
     launchModal( form );
 }
 
@@ -7977,7 +8258,7 @@ function cycleSave(offset) {
 }
 
 /**
- * Display the menu to delete a save.
+ * Rename a save.
  */
 function displayUpdateSave() {
     var form = document.createElement("div");
@@ -7994,12 +8275,8 @@ function displayUpdateSave() {
     form.appendChild( createButton( "Update Save", function(event) {
         if( (!event.detail || event.detail == 1) && !makingRequest ) {
             startRequest();
-            var systemSelect = document.querySelector(".modal #update-save-form #system-select");
-            var gameSelect = document.querySelector(".modal #update-save-form #game-select");
-            var saveSelect = document.querySelector(".modal #update-save-form #save-select");
-            var saveInput = document.querySelector(".modal #update-save-form #save-input");
-            var parents = extractParentsFromFolderMenu();
-            updateSave( systemSelect.options[systemSelect.selectedIndex].value, gameSelect.options[gameSelect.selectedIndex].value, parents, saveSelect.options[saveSelect.selectedIndex].value, saveInput.value );
+            const slot = selectedSaveSlot(form);
+            updateSave(slot.system, slot.game, slot.parents, slot.save, form.querySelector("#save-input").value);
         }
     }, [saveInput.firstElementChild.nextElementSibling] ) );
     launchModal( form );
@@ -9304,7 +9581,8 @@ function activateMenuItem(source, element, selected, clickCount) {
     var system = gameSourceSystem(element);
     var game = element.getAttribute("data-game");
     var parents = parentsStringToArray(element.getAttribute("data-parents") || "");
-    if( !game && (system === "media" || element.closest(".system").hasAttribute("data-is-recent")) ) {
+    if( !game && (system === "media" || element.closest(".system").hasAttribute("data-is-recent") ||
+        element.closest(".system").hasAttribute("data-is-favorites")) ) {
         menuLaunchTaps.delete(source);
         return;
     }
@@ -9360,15 +9638,17 @@ function requestMenuScreencast(tap) {
  * @param {Function} [callback] - The optional callback function.
  * @param {boolean} [withScreencast] - Open the viewer for an explicit server launch, including on touch clients.
  * @param {string} [previousMediaTrack] - The track the open media player is advancing from.
+ * @param {string} [resumeToken] - Load the selected Quick Resume for this active save.
  * @returns {Promise<boolean>} Whether the requested game launched successfully.
  */
-function launchGame( system, game, parents, callback, withScreencast, previousMediaTrack ) {
+function launchGame( system, game, parents, callback, withScreencast, previousMediaTrack, resumeToken ) {
     if( makingRequest ) return Promise.resolve(false);
     if( socket && socket.connected && shadowLaunchLocks[system] ) {
         alertError(shadowLaunchLocks[system]);
         return Promise.resolve(false);
     }
     var target = {system: system, game: game, parents: parents};
+    if( resumeToken ) target.resumeToken = resumeToken;
     if( requireManualQuitBeforeSwitching() ) {
         target.requireManualQuit = true;
         if( previousMediaTrack ) target.previousMediaTrack = previousMediaTrack;
@@ -9384,7 +9664,7 @@ function launchGame( system, game, parents, callback, withScreencast, previousMe
                     var response = JSON.parse(responseText);
                     // An idle catalog poll while the viewer is connecting must not close it before launch.
                     if( openedViewer ) remoteModeViewer = openedViewer;
-                    standardSuccess(response, "Game launched", null, null, null, null, null, null, true);
+                    standardSuccess(response, resumeToken ? "Game resumed" : "Game launched", null, null, null, null, null, null, true);
                     resolve(true);
                     if( callback ) callback(response);
                 },
@@ -9397,7 +9677,11 @@ function launchGame( system, game, parents, callback, withScreencast, previousMe
             // Steam uses Steam Input. A connected server already applied the viewing device's controls.
             if( system === "steam" || (peerConnections.length && isServer) ) doLaunch();
             else {
-                autoloadEzProfiles( doLaunch );
+                autoloadEzProfiles(function() {
+                    var controls = gameEzControls(target);
+                    if( controls ) target.gameControls = controls;
+                    doLaunch();
+                });
             }
         }
         function prepareLaunch() {
@@ -9587,6 +9871,7 @@ function deleteSave( system, game, save, parents ) {
 function standardSuccess( response, message, oldSystemName, newSystemName, oldGameName, newGameName, oldParents, newParents, preventModalClose ) {
     if( typeof response === "string" ) response = JSON.parse(response);
     if( response.systems ) {
+        if( window.playerProfiles ) window.playerProfiles.sync(response.player);
         systemsDict = response.systems;
         systemsDictHash = response.systemsDictHash;
         systemsDictHashNoPlaytimeInfo = response.systemsDictHashNoPlaytimeInfo;
@@ -9670,11 +9955,15 @@ function endRequest() {
  * @param {boolean} [checkedEdit] - The player station has approved this Samba edit.
  */
 function makeRequest(type, url, parameters, callback, errorCallback, useFormData, sambaMode, noWebsockets, button, checkedEdit) {
+    if( type !== "GET" && window.playerProfiles && /^\/(launch|recent|favorite|save|media|players)(?:\/|$)/.test(url) ) {
+        parameters.playerId = parameters.playerId || window.playerProfiles.id();
+    }
     var storageEdit = sambaMode && sambaUrl && type !== "GET";
-    if( storageEdit && !checkedEdit && (url === "/game" || url === "/save") ) {
+    if( storageEdit && !checkedEdit && (url === "/game" || url === "/save" || url === "/save/restore") ) {
         // Only send names to the player station. The file still goes directly
         // to the storage host, which also checks its own running games.
         var check = {omitSystems: true};
+        if( url === "/save/restore" ) check.restoreSave = true;
         for( var key of ["system", "game", "parents", "oldSystem", "oldGame", "oldParents"] ) {
             if( parameters[key] !== undefined ) check[key] = parameters[key];
         }
@@ -10010,7 +10299,7 @@ function captureGamepadBinding(form, pad, index, now, single) {
         input.value = keys.find(key => /^\d+$/.test(key)) || keys[0];
     }
     if( single ) return true;
-    var inputs = Array.from(form.querySelectorAll("input:not(#ez-profile-input):not([type='checkbox'])"));
+    var inputs = Array.from(form.querySelectorAll(".controller-inputs:not([hidden]) input"));
     focusNextInput(inputs[inputs.indexOf(input) + 1]);
 }
 

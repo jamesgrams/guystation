@@ -3,6 +3,7 @@
 const dgram = require("dgram");
 const childProcess = require("child_process");
 const express = require("express");
+const runCommand = require("util").promisify(childProcess.execFile);
 const fs = require("fs");
 const net = require("net");
 const os = require("os");
@@ -24,6 +25,23 @@ const remoteKeys = new Map([["ArrowUp", "Up"], ["ArrowLeft", "Left"], ["ArrowRig
 function remoteGameKeyArgs(window, key) {
     // xdotool key parses '+' as a chord separator. Type punctuation and letters literally.
     return [remoteKeys.has(key) ? "key" : "type", "--window", window, "--delay", "80", "--", remoteKeys.get(key) || key];
+}
+
+// Only click inside the active client. Openbox reports its decoration frame
+// under the mouse, so also check that the point is inside the actual content.
+async function remotePointerWindow(x, y, run = runCommand) {
+    const {stdout} = await run("xdotool", ["getactivewindow", "getwindowgeometry", "--shell", "getmouselocation", "--shell"]);
+    const hit = /^WINDOW=([1-9]\d*)\nX=-?\d+\nY=-?\d+\nWIDTH=\d+\nHEIGHT=\d+\nSCREEN=(\d+)\nX=(-?\d+)\nY=(-?\d+)\nSCREEN=\2\nWINDOW=([1-9]\d*)\s*$/.exec(stdout);
+    if( !hit || Number(hit[3]) !== x || Number(hit[4]) !== y ) return;
+    const window = hit[1];
+    if( hit[5] === window ) return window;
+    const info = await run("xwininfo", ["-id", window, "-tree", "-stats"]);
+    const parent = /Parent window id:\s*(0x[\da-f]+)/i.exec(info.stdout);
+    if( !parent || Number(parent[1]) !== Number(hit[5]) ) return;
+    const bounds = /Absolute upper-left X:\s*(-?\d+)\s+Absolute upper-left Y:\s*(-?\d+)[\s\S]*?\bWidth:\s*(\d+)\s+Height:\s*(\d+)/.exec(info.stdout);
+    if( !bounds ) return;
+    const [left, top, width, height] = bounds.slice(1).map(Number);
+    if( x >= left && x < left + width && y >= top && y < top + height ) return window;
 }
 
 // A streaming site can use keyboard navigation even before it creates a video.
@@ -243,6 +261,13 @@ function createTvRemoteRouter(file, onChange = () => {}, send = sendCommand, sen
         // The station player is always available, independent of the saved TVs.
         if( id === "guystation" ) {
             if( !sendMedia ) invalid("The GuyStation player is unavailable.", 503);
+            if( action === "pointer" ) {
+                const {target, dx, dy, click} = body;
+                if( typeof target !== "string" || !/^(?:menu|media|pip|browser:\d{1,16}|game:[a-z0-9]{1,24})$/.test(target) ||
+                    !Number.isInteger(dx) || !Number.isInteger(dy) || Math.abs(dx) > 384 || Math.abs(dy) > 384 ||
+                    (click !== undefined && click !== "left" && click !== "right") ) invalid("Invalid pointer input.");
+                return sendMedia(action, {dx, dy, click}, target, cancelled);
+            }
             if( action === "key" ) {
                 if( typeof body.key !== "string" || (!remoteKeys.has(body.key) && !/^[!-~]$/.test(body.key)) ) {
                     invalid("Invalid keyboard key.");
@@ -259,6 +284,7 @@ function createTvRemoteRouter(file, onChange = () => {}, send = sendCommand, sen
             if( !mediaCommands.has(action) ) invalid("Invalid media command.");
             return sendMedia(action);
         }
+        if( action === "pointer" ) invalid("Pointer input is only available on GuyStation Media.");
         if( action === "key" || action === "text" ) invalid("Keyboard input is only available on GuyStation Media.");
         load();
         if( action === "list" ) return {remotes: list()};
@@ -320,4 +346,4 @@ function createTvRemoteRouter(file, onChange = () => {}, send = sendCommand, sen
     return router;
 }
 
-module.exports = {createTvRemoteRouter, controlBrowserMedia, navigationKeys, remoteGameKeyArgs};
+module.exports = {createTvRemoteRouter, controlBrowserMedia, navigationKeys, remoteGameKeyArgs, remotePointerWindow};

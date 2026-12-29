@@ -14,6 +14,7 @@ async function run() {
     const second = location("psp", "Second", []);
     let now = 100, tick;
     const server = vm.createContext({
+        players: new (require("../src/lib/players"))(),
         shadowLaunch: {conflict: () => false},
         currentSystem: "nes", currentGame: "First", currentParentsString: "Folder", currentEmulator: {},
         currentGameStart: now, currentPlaytimeInterval: null, recordCurrentPlaytime: null,
