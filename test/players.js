@@ -20,6 +20,7 @@ async function fixture(root, storagePort) {
     app.use(express.json());
     const state = vm.createContext({
         app, console, path, fsExtra: fs, readMetadataFile, updateMetadataFile, selectSaveLink,
+        Buffer, messages: [], MAX_MESSAGES_LENGTH: 3,
         Players, players: new Players(path.join(root, "players.json")), systemsDict: {},
         sambaOn: !!storagePort, sambaUrl: "127.0.0.1", HTTP: "http://", PORT: storagePort,
         axios: axios.create({proxy: false}), sambaSystemMetadata: null, sambaCatalogHash: null,
@@ -38,16 +39,16 @@ async function fixture(root, storagePort) {
         currentPlaytimeInterval: null, clearInterval, setInterval, UPDATE_PLAYTIME_INTERVAL: 60000,
         steamHistoryPath: path.join(root, "steam-history.json"), steamLibrary: {scan: async () => [{appId: "10", name: "Example"}]}
     });
-    for (const name of ["getData", "deleteKeyRecursive", "readSystemMetadata", "generateGames", "generateSaves",
+    for (const name of ["sendMessage", "serveMessageIcon", "getData", "deleteKeyRecursive", "readSystemMetadata", "generateGames", "generateSaves",
         "getCurrentSave", "getTotalPlaytime", "generateSavesDir", "generateSaveDir", "generateScreenshotsDir",
         "generateSystemDir", "generateGameDir", "generateGamesDir", "generateMetaDataLocation", "generateGameMetaDataLocation",
         "isInvalidGame", "getGameDictEntry", "isBrowserOrClone", "updateGameMetaData", "recordPlaytime", "recordItemLaunch",
-        "writeActionResponse", "writeResponse", "launchGame", "openGame", "isInvalidName", "newSave", "changeSave", "isBeingPlayed",
+        "writeActionResponse", "writeResponse", "launchGame", "openGame", "startBrowserSession", "isInvalidName", "newSave", "changeSave", "isBeingPlayed",
         "authorizeShadowPlayer", "updateWatchPosition", "updateTrackPosition", "startUpdatePlaytime", "stopUpdatePlaytime"]) {
         vm.runInContext(source.match(new RegExp("^ *(?:async )?function " + name + "\\([^]*?^\\}", "m"))[0], state);
     }
     vm.runInContext(source.slice(source.indexOf("async function playerList("), source.indexOf("// Endpoint to serve the basic HTML")), state);
-    for (const route of ['get("/data"', 'post("/recent"', 'post("/launch"', 'post("/media/timestamp"', 'post("/media/track"', 'all(["/save"', 'post("/save"', 'patch("/save"']) {
+    for (const route of ['get("/message"', 'post("/message"', 'get("/data"', 'post("/recent"', 'post("/launch"', 'post("/media/timestamp"', 'post("/media/track"', 'all(["/save"', 'post("/save"', 'patch("/save"']) {
         const start = source.indexOf("app." + route);
         vm.runInContext(source.slice(start, source.indexOf("\n});", start) + 4), state);
     }
@@ -63,7 +64,7 @@ async function fixture(root, storagePort) {
         });
     }
     await state.getData();
-    app.get("/message", (req, res) => res.json({status: "success", messages: []}));
+    app.get("/message-icon/:key", state.serveMessageIcon);
     app.get("/assets/socket.io.js", (req, res) => res.type("js").send("window.io={connect:()=>({on(){}})}"));
     app.use("/assets", express.static(path.join(__dirname, "../assets")));
     app.get("/", (req, res) => res.sendFile(path.resolve(__dirname, "../assets/index.html")));
@@ -176,6 +177,12 @@ async function independentSessions(api, state, guest) {
     assert(chosen.systems.browser && !tv.systems.browser);
     assert.strictEqual((await load({params: {playerDevice: device, nonessential: "1", systemsDictHash: chosen.systemsDictHash}})).systems, null);
     const stale = err => err.response.status === 422 && err.response.data.message.includes("active player changed");
+    const note = {omitSystems: true, playerId: "default", message: {user: {id: "tablet"}, content: "Hello"}};
+    await assert.rejects(api.post("/message", note, phone), stale);
+    await api.post("/message", note, tablet);
+    await api.post("/message", {...note, playerId: guest}, phone);
+    const recent = (await api.get("/message?omitSystems=true")).data.messages.slice(-2);
+    assert.deepStrictEqual(recent.map(m => m.user.name), [chosen.player.name, tv.player.name]);
     await assert.rejects(api.post("/favorite", {...game, favorite: false}, phone), stale);
     await api.post("/favorite", {...game, favorite: false}, tablet);
     await api.post("/save", {...game, save: "Tablet"}, tablet);
@@ -260,6 +267,8 @@ async function sharedStation(root, port, storage, guest) {
         assert(!changed.data.systems.browser);
         assert.strictEqual(storage.players.current.id, "default");
         assert.strictEqual(station.players.current.id, "default");
+        await api.post("/message", {omitSystems: true, playerId: guest, message: {user: {id: "phone"}, content: "Hello"}}, device);
+        assert.strictEqual((await api.get("/message?omitSystems=true")).data.messages[0].user.name, changed.data.player.name);
         const save = {playerId: guest, system: "nes", game: "Game", parents: ["Folder"], save: "Shared"};
         await api.post("/save", save, device);
         await api.patch("/save", save, device);
@@ -311,10 +320,23 @@ async function run() {
         const guest = await post({...create, pin, icon: "cheetah"});
         const id = guest.player.id;
         assert.strictEqual(guest.player.icon, "cheetah");
+        const chat = async name => api.post("/message", {omitSystems: true, playerId: id,
+            message: {content: "Hi", user: {id: "device", name, icon: "https://example.org/ignored"}}});
+        const history = async () => (await api.get("/message?omitSystems=true")).data.messages;
+        await chat(" ");
+        assert.deepStrictEqual((await history())[0].user, {id: "device", name: "Guest", icon: "cheetah"});
         const edit = {...create, action: "edit", id, pin};
         const withPhoto = await post({...edit, icon: photo});
         assert.notStrictEqual(withPhoto.systemsDictHash, guest.systemsDictHash);
         assert.strictEqual(withPhoto.player.icon, photo);
+        await chat(" Temp ");
+        const snapshot = await history();
+        assert.strictEqual(snapshot[0].user.icon, "cheetah");
+        assert.strictEqual(snapshot[1].user.name, "Temp");
+        assert(!JSON.stringify(snapshot).includes(jpeg));
+        const avatar = snapshot[1].user.icon;
+        assert.match(avatar, /^\/message-icon\/[a-f0-9]{40}$/);
+        assert.strictEqual((await api.get(avatar, {responseType: "arraybuffer"})).data.toString("base64"), jpeg);
         assert.strictEqual((await post({...edit, name: "Guest 2"})).player.icon, photo);
         assert.strictEqual((await api.get("/players")).data.players.profiles.find(p => p.id === id).icon, photo);
         const reloaded = new Players(state.players.file);
@@ -326,6 +348,11 @@ async function run() {
         follower.follow({...guest.player, icon: "../dog"});
         assert.strictEqual(follower.current.icon, undefined);
         assert.strictEqual((await post({...edit, icon: ""})).player.icon, undefined);
+        await chat();
+        assert.deepStrictEqual((await history())[2].user, {id: "device", name: "Guest"});
+        await chat();
+        await chat();
+        await assert.rejects(api.get(avatar), err => err.response.status === 404);
         assert(!guest.systems.browser);
         assert.match(await state.launchGame("browser", null), /blocked/);
         assert.strictEqual(state.getGameDictEntry(...target).playtimeInfo.totalPlaytime, 0);

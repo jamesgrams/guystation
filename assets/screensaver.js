@@ -7,6 +7,7 @@ window.guystationScreensaver = (function() {
     function busy() {
         return document.hidden || !document.hasFocus() || gameInputActive || hostCapture ||
             screencastViewerId || shadowViewer || voiceRecording || (isServer && fullscreenPip) ||
+            (window.screenMirror && window.screenMirror.active()) ||
             (window.padKeyboard && window.padKeyboard.active());
     }
 

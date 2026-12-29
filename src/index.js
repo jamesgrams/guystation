@@ -447,7 +447,6 @@ const ERROR_MESSAGES = {
     "watchTimeMedia": "Timestamp can only be set for media",
     "playlistTrack": "Tracks can only be set for playlists"
 }
-const USERNAME_OPTIONS = ["🐵", "🐶", "🦊", "🐱", "🦁", "🐯", "🐮", "🐷", "🐘", "🐹", "🐰", "🐻", "🐨", "🐼", "🐣", "🐧", "🐸", "🦕", "🐳", "🐬"];
 
 // We will only allow for one request at a time for app
 let requestLocked = false;
@@ -500,6 +499,7 @@ let pipWindowParent = 0;
 let muteMode = null;
 let previousMuteMode = MUTE_MODES.none;
 let browsePage = null;
+let youtubeCastPage = null;
 let properResolution = null;
 let clearMediaPlayingInterval = null;
 let needToRefocusGame = false;
@@ -559,6 +559,10 @@ let ppssppControllersMap;
 
 const app = express();
 const staticApp = express();
+const youtubeDial = require("./lib/youtube-dial")({
+    name: "GuyStation", port: PORT, launch: launchYoutubeCast, running: youtubeCastRunning, stop: stopYoutubeCast
+});
+app.use("/dial", youtubeDial.router);
 const switch2Stream = createSwitch2Stream(active => io.emit("switch2-controller-active", active), undefined, goHome);
 const tvRemoteRouter = createTvRemoteRouter(path.join(WORKING_DIR, "tv-remotes.json"),
     () => io.emit("tv-remotes-changed"), undefined, sendMediaCommand);
@@ -580,6 +584,7 @@ staticApp.use( "/"+ASSETS_DIR+"/", express.static(ASSETS_DIR) );
 staticApp.use( "/"+SYSTEMS_DIR+"/", express.static(SYSTEMS_DIR) );
 staticApp.get( "/sw.js", (request, response) => response.sendFile(SW_FILE) );
 for( const router of [app, staticApp] ) {
+    router.get("/message-icon/:key", serveMessageIcon);
     router.get("/steam/art/:id", async (request, response) => {
         try {
             const cover = await steamLibrary.readCover(request.params.id);
@@ -625,7 +630,8 @@ async function playerView(device, scan = true) {
 app.use(async (req, res, next) => {
     const device = req.query.playerDevice;
     const body = req.body || {};
-    const scoped = /^\/(launch|quick-resume|save|media|recent|favorite|players|game|data|data-quick|controls|controls-multiple)(\/|$)/.test(req.path);
+    const postingMessage = req.method === "POST" && req.path === "/message";
+    const scoped = postingMessage || /^\/(launch|quick-resume|save|media|recent|favorite|players|game|data|data-quick|controls|controls-multiple)(\/|$)/.test(req.path);
     req.view = undefined;
     req.tvPlayback = false;
     try {
@@ -638,7 +644,7 @@ app.use(async (req, res, next) => {
             req.view = players.playing;
             req.tvPlayback = true;
         } else if( device !== undefined && (scoped || !body.omitSystems && !req.query.omitSystems) ) {
-            req.view = await playerView(device, req.path !== "/data" && req.path !== "/players");
+            req.view = await playerView(device, !postingMessage && req.path !== "/data" && req.path !== "/players");
         }
     } catch(err) {
         return writeActionResponse(req, res, "Could not load this device's player. Refresh GuyStation and try again.");
@@ -1074,14 +1080,14 @@ app.delete("/game", rejectProtectedEdit, async function(request, response) {
 // Send a message
 app.post("/message", function(request, response) {
     console.log("app serving /message (POST)");
-    let errorMessage = sendMessage( request.body.message );
+    const errorMessage = sendMessage(request.body.message, request.view ? request.view.player : players.current);
     writeActionResponse( request, response, errorMessage );
 });
 
 // Get all messages
 app.get("/message", function(request, response) {
     console.log("app serving /message (GET)");
-    writeResponse( request, response, SUCCESS, { "messages": messages } );
+    writeResponse(request, response, SUCCESS, {messages: messages.map(({id, user, content}) => ({id, user, content}))});
 });
 
 // Get input for the a browser
@@ -1710,6 +1716,7 @@ async function startGuystation() {
 async function stopGuystation() {
     if( stoppingGuystation ) return;
     stoppingGuystation = true;
+    youtubeDial.close();
     stopLaunchCover();
     if( currentEmulator && currentEmulator.speed ) await currentEmulator.speed.stop();
     await shadowLaunch.shutdown();
@@ -1995,6 +2002,13 @@ async function launchBrowser() {
  */
 async function exposeFunctions() {
     if( !menuPage || menuPage.isClosed() ) return ERROR_MESSAGES.menuPageClosed;
+    // Only the station's own menu can allow LAN discovery and playback.
+    await menuPage.exposeFunction("guystationYoutubeCast", async action => {
+        if( action === "enable" && !stoppingGuystation ) await youtubeDial.start();
+        if( action === "disable" ) youtubeDial.close();
+        if( action === "open" ) return launchYoutubeCast("");
+        return youtubeDial.enabled();
+    });
     if( dedicatedMenuWindow ) {
         await menuPage.exposeFunction("guystationSetMenuFullscreen", fullscreen => applyBrowserWindowMode(menuPage, fullscreen === true));
     }
@@ -2623,9 +2637,10 @@ async function applyBrowserWindowMode(page, fullscreen) {
  * @param {string} url - The url to launch the browse tab to.
  * @param {Array<string>} script - An array of strings to be evaluated on the browse page.
  * @param {ChildProcess} [cover] - The menu snapshot for an initial Browser launch.
+ * @param {boolean} [television] - Open YouTube's TV player in this page only.
  * @returns {Promise<boolean>} A promise containing false when completed.
  */
-async function launchBrowseTab( url, script, cover ) {
+async function launchBrowseTab( url, script, cover, television = false ) {
     const page = dedicatedMenuWindow ? await createStationPage(browser) : await browser.newPage();
     browsePage = page;
     await addGamepadControls(page).catch(console.error);
@@ -2648,13 +2663,98 @@ async function launchBrowseTab( url, script, cover ) {
                 stopLaunchCover(cover);
             });
         }
-        await page.goto(url ? url : HOMEPAGE);
+        if( television ) {
+            // Desktop YouTube does not register DIAL pairing codes.
+            await page.setUserAgent("Mozilla/5.0 (SMART-TV; Linux; Tizen 6.5) AppleWebKit/537.36 (KHTML, like Gecko) 85.0.4183.93/6.5 TV Safari/537.36");
+            await navigateYoutubeCast(page, url);
+            youtubeCastPage = page;
+            page.once("close", () => { if( youtubeCastPage === page ) youtubeCastPage = null; });
+        }
+        else await page.goto(url ? url : HOMEPAGE);
         if( script ) {
             await runScript( page, script );
         }
     }
-    catch(err) { if( cover ) stopLaunchCover(cover); }
+    catch(err) {
+        if( cover ) stopLaunchCover(cover);
+        if( television ) {
+            if( !page.isClosed() ) await closePage(page).catch(() => {});
+            throw err;
+        }
+    }
     return Promise.resolve(false);
+}
+
+async function startBrowserSession(system, game, parents, view, url, script, television = false) {
+    await toggleSoundCardProfile();
+    const cover = game || television ? await startLaunchCover("browser") : null;
+    await launchBrowseTab(url, script, cover, television);
+    currentSystem = system;
+    currentGame = game;
+    currentParentsString = parents.join(SEPARATOR);
+    players.playing = view;
+    currentEmulator = true;
+    currentGameStart = Date.now();
+    await startUpdatePlaytime();
+    await updateMute();
+    return false;
+}
+
+function youtubeCastRunning() {
+    return !!(youtubeCastPage && !youtubeCastPage.isClosed() && currentSystem === BROWSER &&
+        currentEmulator && !currentGame && /^https:\/\/www\.youtube\.com\/tv(?:[/?#]|$)/.test(youtubeCastPage.url()));
+}
+
+async function navigateYoutubeCast(page, url) {
+    const response = await page.goto(url, {waitUntil: "domcontentloaded", timeout: 15000});
+    if( !response || !response.ok() || page.isClosed() || !youtubeDial.enabled() ||
+        !/^https:\/\/www\.youtube\.com\/tv(?:[/?#]|$)/.test(page.url()) ) throw new Error("YouTube TV unavailable.");
+}
+
+// DIAL requests may only open the TV app on an idle station, or pair with
+// that same player. They must never take over a game or a regular browser tab.
+async function launchYoutubeCast(pairingCode) {
+    if( stoppingGuystation || requestLocked || pendingGameLaunches || !youtubeDial.enabled() ||
+        !menuPage || menuPage.isClosed() || fullscreenPip || pipVideo || players.current.blocked.includes(BROWSER) ||
+        !systemsDict[BROWSER] || shadowLaunch.conflict(BROWSER) ) return false;
+    const existing = youtubeCastRunning() && youtubeCastPage === browsePage ? youtubeCastPage : null;
+    if( !existing && (currentEmulator || browsePage) ) return false;
+    requestLocked = true;
+    try {
+        if( !existing && !await menuPageIsActive() ) return false;
+        const ready = await menuPage.evaluate(() => !window.screenMirror.active() &&
+            !document.querySelector(".black-background, .modal > :not(#mirror-picker):not(#messaging-form)"));
+        if( !ready || stoppingGuystation || !youtubeDial.enabled() || pendingGameLaunches ||
+            (existing ? !youtubeCastRunning() || existing !== browsePage : currentEmulator || browsePage) ) return false;
+        const url = new URL("https://www.youtube.com/tv?theme=cl");
+        if( pairingCode ) url.searchParams.set("pairingCode", pairingCode);
+        pendingGameLaunches++;
+        try {
+            await syncMenuInput();
+            if( existing ) {
+                if( pairingCode ) await navigateYoutubeCast(existing, url.href);
+                await existing.bringToFront();
+                currentGameStart = Date.now();
+            } else await startBrowserSession(BROWSER, null, [], undefined, url.href, null, true);
+            return true;
+        } finally {
+            pendingGameLaunches--;
+            await syncMenuInput();
+        }
+    } catch(err) {
+        // Navigation errors may include a private pairing code.
+        stopLaunchCover();
+        console.warn("Could not open the YouTube TV player.");
+        return false;
+    } finally { requestLocked = false; }
+}
+
+async function stopYoutubeCast() {
+    if( requestLocked || pendingGameLaunches || !youtubeCastRunning() ) return false;
+    const page = youtubeCastPage;
+    // targetdestroyed restores the menu only if this was the last tab.
+    await closePage(page);
+    return page.isClosed();
 }
 
 /**
@@ -3795,18 +3895,8 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
             if( gameDictEntry ) {
                 script = gameDictEntry.script;
             }
-            await toggleSoundCardProfile(); // stream is when we need the mic input to work properly
-            const cover = noGame ? null : await startLaunchCover("browser");
-            await launchBrowseTab( noGame ? null : gameDictEntry.siteUrl, !noGame && script ? script : null, cover );
-            currentSystem = system;
-            currentGame = game;
-            currentParentsString = parents.join(SEPARATOR);
-            players.playing = view;
-            currentEmulator = true; // Kind of hacky... but will pass for playing
-            currentGameStart = Date.now();
-            await startUpdatePlaytime();
-            await updateMute();
-            return Promise.resolve(false);
+            return startBrowserSession(system, game, parents, view, noGame ? null : gameDictEntry.siteUrl,
+                !noGame && script ? script : null);
         }
         else if( system == MEDIA ) {
             await launchRemoteMedia( system, game, parents, view );
@@ -6532,43 +6622,42 @@ function rebootGuystation() {
     return false;
 }
 
+// Chat is polled every second. Serve each uploaded thumbnail separately
+// while it's referenced by the current chat history.
+function serveMessageIcon(req, res) {
+    const entry = messages.find(item => item.photo && item.user.icon === "/message-icon/" + req.params.key);
+    if( !entry ) return res.sendStatus(404);
+    res.set("Cache-Control", "private, max-age=3600").type("image/jpeg").send(Buffer.from(entry.photo, "base64"));
+}
+
 /**
  * Send a message.
  * @param {Object} message - The message object to send.
  * @param {Object} message.user - The user who sent the message.
- * @param {string} message.user.name - The nickname of the user who sent the message.
- * @param {string} message.user.id - The unique id of the user who sent the message.
+ * @param {string} [message.user.name] - Temporary display name for this conversation.
+ * @param {string} message.user.id - The sending browser's notification ID.
  * @param {string} message.content - The content of the message.
+ * @param {Object} player - The active profile on the sending device.
  * @returns {boolean|string} An error message if there is an error, false if not.
  */
-function sendMessage( message ) {
-    if( !message.content || !message.user || !message.user.id ) {
+function sendMessage(message, player) {
+    if( !message || typeof message.content !== "string" || !message.content || !message.user ||
+        typeof message.user.id !== "string" || !message.user.id ) {
         return ERROR_MESSAGES.invalidMessage;
     }
-
-    if( !message.user.name ) {
-        message.user.name = generateMessageUserName( message.user.id );
+    const alias = typeof message.user.name === "string" ? message.user.name.trim().slice(0, 32) : "";
+    const user = {id: message.user.id, name: alias || player.name};
+    const id = messages.length ? messages[messages.length - 1].id + 1 : 0;
+    const entry = {id, user, content: message.content};
+    // Snapshot the sender at send time. A profile edit must not relabel earlier messages.
+    if( player.icon && player.icon.startsWith("data:image/jpeg;base64,") ) {
+        entry.photo = player.icon.slice("data:image/jpeg;base64,".length);
+        user.icon = "/message-icon/" + hash(player.icon);
     }
-    
-    message.id = messages.length ? (messages[messages.length - 1].id + 1) : 0; // message ids go up in increments of one
-    messages.push( message );
+    else if( player.icon ) user.icon = player.icon;
+    messages.push(entry);
     messages = messages.slice( -MAX_MESSAGES_LENGTH );
     return false;
-}
-
-/**
- * Generate a username for some one who sent a message without a username.
- * @param {string} id - The unique ID of the user who sent the message.
- * @returns {string} A username.
- */
-function generateMessageUserName( id ) {
-
-    var previousMessages = messages.filter( (el) => el.user.id == id );
-    if( previousMessages.length ) {
-        return previousMessages[previousMessages.length - 1].user.name;
-    }
-    
-    return USERNAME_OPTIONS[Math.floor(Math.random() * USERNAME_OPTIONS.length)];
 }
 
 /**

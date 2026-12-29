@@ -9,6 +9,7 @@
         <script src="/assets/pad-keyboard.js"></script>
         <script src="/assets/pad-navigation.js"></script>
         <script src="/assets/tv-remotes.js"></script>
+        <script src="/assets/screen-mirror.js"></script>
         <script src="/assets/demapper.js"></script>
         <script src="/assets/dog.js"></script>
         <script defer src="/assets/screensaver-library.js"></script>
@@ -37,6 +38,12 @@
         <meta name="theme-color" content="#ffffff">
     </head>
     <body>
+        <template id="cast-icon">
+            <svg viewBox="0 0 24 20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+                <path d="M1.5 5V3.5a2 2 0 0 1 2-2h17a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H15M1.5 9a9.5 9.5 0 0 1 9.5 9.5M1.5 13.5a5 5 0 0 1 5 5"/>
+                <circle cx="2" cy="18" r="1.5" stroke="none" fill="currentColor"/>
+            </svg>
+        </template>
         <h1><span id="wordmark">GuyStation</span></h1>
         <div id="time"></div>
         <div id="search-sort">

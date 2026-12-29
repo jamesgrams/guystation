@@ -24,7 +24,8 @@ window.playerProfiles = (() => {
 
     function showIcon(container, icon) {
         const animal = bookshelfAnimals.includes(icon);
-        const photo = typeof icon === "string" && icon.startsWith("data:image/jpeg;base64,");
+        const photo = typeof icon === "string" && (icon.startsWith("data:image/jpeg;base64,") ||
+            /^\/message-icon\/[a-f0-9]{40}$/.test(icon));
         container.textContent = "";
         if (!animal && !photo) {
             const user = document.createElement("i");
@@ -56,6 +57,14 @@ window.playerProfiles = (() => {
         }
         const button = document.getElementById("open-players");
         if (active.icon !== player.icon) showIcon(button, player.icon);
+        if (active.name !== player.name || active.icon !== player.icon || active.id !== player.id) {
+            const field = document.querySelector(".modal #username-input");
+            if (field) {
+                if (active.id !== player.id) field.value = "";
+                field.placeholder = player.name;
+                showIcon(field.closest("label").querySelector(".message-avatar"), player.icon);
+            }
+        }
         active = player;
         button.title = "Players · " + active.name;
         button.setAttribute("aria-label", button.title);
@@ -318,5 +327,6 @@ window.playerProfiles = (() => {
         }, standardFailure);
     }
 
-    return {id: () => active.id, restricted: () => active.blocked.length > 0, device, display, sync, selection};
+    return {id: () => active.id, restricted: () => active.blocked.length > 0,
+        sender: () => ({name: active.name, icon: active.icon}), showIcon, device, display, sync, selection};
 })();

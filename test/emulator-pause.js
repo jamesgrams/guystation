@@ -171,7 +171,7 @@ async function run() {
         stoppingGuystation: false, shadowLaunch: {shutdown() { events.push("stop Shadow"); }},
         localTvGamepads: null, expressStatic: null, expressDynamic: null, switch2Stream: {stop() {}},
         muteSubscription: null, ensureMuteTimeout: null, clearTimeout, hotwordRecording: null,
-        socketsServer: null, browser: null, SIGTERM: "SIGTERM",
+        socketsServer: null, youtubeDial: {close() {}}, browser: null, SIGTERM: "SIGTERM",
         process: {pid: 100, removeListener() {}, kill(pid, signal) { events.push([pid, signal]); }}
     });
     await Promise.all([context.stopGuystation(), context.stopGuystation()]);

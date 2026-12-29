@@ -69,10 +69,13 @@ function syncMessages(){
                                 }
                                 newMessages = newMessages.filter( el => el.user.id != id );
                                 for( var i=0; i<newMessages.length; i++ ) {
+                                    const icon = newMessages[i].user.icon;
+                                    const avatar = /^\/message-icon\/[a-f0-9]{40}$/.test(icon) ? icon :
+                                        icon && /^[a-z-]+$/.test(icon) ? "/assets/animals/" + icon + ".svg" : "/assets/icons/android-icon-192x192.png";
                                     self.registration.showNotification( "GuyStation", {
                                         body: newMessages[i].user.name + ": " + newMessages[i].content,
                                         badge: "./icons/android-icon-96x96.png",
-                                        icon: "./icons/android-icon-192x192.png"
+                                        icon: avatar
                                     } );
                                 }
                             }

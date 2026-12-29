@@ -1098,12 +1098,14 @@ function load() {
                             var toastMessages = [];
                             for( var i=0; i<newMessages.length; i++ ) {
                                 if( newMessages[i].user.id != window.localStorage.guystationMessagingId ) {
-                                    toastMessages.push( newMessages[i].user.name + ": " + newMessages[i].content );
+                                    toastMessages.push(createMessageRow(newMessages[i]));
                                 }
                             }
                             if( toastMessages.length ) {
                                 // create a toast of the new messages
-                                createToast( toastMessages.join("<br>"), null, true );
+                                var rows = document.createDocumentFragment();
+                                rows.append(...toastMessages);
+                                createToast(rows);
                             }
                         }
                     }
@@ -1123,6 +1125,7 @@ function load() {
 
         // Preserve HTTP authentication on the public proxy's signaling port.
         socket = io.connect(window.location.protocol + "//" + window.location.hostname + ":3000", {withCredentials: true});
+        if( window.screenMirror ) window.screenMirror.attach(socket);
         if( !isServer ) watchScreencastSpeed();
         socket.on("switch2-controller-active", setSwitch2ScreencastActive);
         socket.on("shadow-systems", function(systems) { shadowSystems = new Set(systems); });
@@ -1394,10 +1397,10 @@ function enableControls() {
                     break;
             }
         }
-        else if( enableModalControls && document.querySelector("#messaging-box") ) {
-            if( event.keyCode === 13 ) {
-                buttonsUp.keyboard[event.keyCode.toString()] = false;
-            }
+        else if( enableModalControls && event.keyCode === 13 && event.target && event.target.matches &&
+            event.target.matches("#messaging-form input") ) {
+            event.preventDefault();
+            if( !event.repeat ) document.querySelector(".modal #send-message").click();
         }
         // for the video
         else if( enableModalControls && document.querySelector(".modal #remote-screencast-form video, .modal #browser-controls-form video, .black-background video") ) {
@@ -1488,11 +1491,6 @@ function enableControls() {
                 // Spacebar
                 case 32:
                     buttonsUp.keyboard["32"] = true;
-            }
-        }
-        else if( enableModalControls && document.querySelector("#messaging-box") && !buttonsUp.keyboard[event.keyCode.toString()] ) {
-            if( event.keyCode === 13 ) {
-                document.querySelector("#messaging-form button").click();
             }
         }
         // for the video
@@ -7673,8 +7671,15 @@ function bindScreencastPointer(video, localCursor) {
  */
 function displayMessaging() {
     var form = document.createElement("div");
-    form.appendChild( createFormTitle("Messaging") );
     form.setAttribute("id", "messaging-form");
+    var header = document.createElement("div");
+    header.className = "messages-heading";
+    header.appendChild(createFormTitle("Messages"));
+    var cast = createButton("Cast", function() { window.screenMirror.open(); });
+    cast.id = "cast-screen";
+    cast.prepend(document.getElementById("cast-icon").content.cloneNode(true));
+    header.appendChild(cast);
+    form.appendChild(header);
 
     var messagingBox = document.createElement("div");
     messagingBox.setAttribute("id", "messaging-box");
@@ -7686,22 +7691,85 @@ function displayMessaging() {
     if ( swRegistration && swRegistration.active ) {
         swRegistration.active.postMessage( JSON.stringify( {id: userId}) );
     }
-    var usernameInput = createInput( window.localStorage.guystationMessagingUsername ? window.localStorage.guystationMessagingUsername : "", "username-input", "Username: " );
-    usernameInput.querySelector("input").oninput = function() {
-        window.localStorage.guystationMessagingUsername = this.value;
-    }
+    const sender = window.playerProfiles.sender();
+    const usernameInput = createInput("", "username-input", "Name");
+    const alias = usernameInput.querySelector("input");
+    alias.placeholder = sender.name;
+    alias.autocomplete = "off";
+    alias.maxLength = 32;
+    alias.title = "Use a temporary name until you close Messages";
+    usernameInput.firstElementChild.prepend(messageAvatar(sender.icon));
     form.appendChild( usernameInput );
-    var contentInput = createInput( "", "content-input", "Message: ", null, true );
+    var contentInput = createInput( "", "content-input", "Message", null, true );
     form.appendChild( contentInput );
-    form.appendChild( createButton("Send", function() {
-        makeRequest( "POST", "/message", { "message": { "content": contentInput.querySelector("input").value, "user": { "id": userId, "name": usernameInput.querySelector("input").value } } } );
-        contentInput.querySelector("input").value = "";
-    }, [contentInput.querySelector("input")]) );
+    var send = createButton("Send", function() {
+        const field = contentInput.querySelector("input");
+        const content = field.value;
+        const user = {id: userId, name: alias.value.trim()};
+        makeRequest("POST", "/message", {omitSystems: true, message: {content, user}}, null, () => {
+            if (!field.value) {
+                field.value = content;
+                field.dispatchEvent(new Event("input"));
+            }
+            createToast("Couldn’t send the message. Check your player and connection.");
+        });
+        field.value = "";
+        field.dispatchEvent(new Event("input"));
+    }, [contentInput.querySelector("input")]);
+    send.id = "send-message";
+    form.appendChild(send);
 
     launchModal( form );
+    window.screenMirror.updateButtons(cast);
     messagingBox.scrollTop = messagingBox.scrollHeight;
 
     registerNotification();
+}
+
+function messageAvatar(icon) {
+    const avatar = document.createElement("span");
+    avatar.className = "message-avatar";
+    avatar.setAttribute("aria-hidden", "true");
+    window.playerProfiles.showIcon(avatar, icon);
+    return avatar;
+}
+
+// Use the same text-only rendering for chat and notifications. Only the
+// parsed web address becomes an anchor, never markup from a message.
+function createMessageRow(message) {
+    const row = document.createElement("div");
+    row.className = "message";
+    row.appendChild(messageAvatar(message.user.icon));
+    const body = document.createElement("span");
+    row.appendChild(body);
+    const name = document.createElement("span");
+    name.className = "message-name";
+    name.textContent = message.user.name + ": ";
+    body.appendChild(name);
+    const text = String(message.content);
+    const links = /(^|[\s([{"'<>])((?:https?:\/\/|www\.)[^\s<>"']+|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\b(?::\d+)?(?:[/?#][^\s<>"']*)?)/gi;
+    let offset = 0, match;
+    while ((match = links.exec(text))) {
+        const start = match.index + match[1].length;
+        let label = match[2].replace(/[.,;:!?…]+$/, "");
+        for (const [left, right] of [["(", ")"], ["[", "]"], ["{", "}"]]) {
+            let extra = label.split(right).length - label.split(left).length;
+            while (extra-- > 0 && label.endsWith(right)) label = label.slice(0, -1);
+        }
+        let url;
+        try { url = new URL(/^https?:\/\//i.test(label) ? label : "https://" + label); }
+        catch (_) { continue; }
+        if (!url.hostname || url.username || url.password || !/^https?:$/.test(url.protocol)) continue;
+        const link = document.createElement("a");
+        link.textContent = label;
+        link.href = url.href;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        body.append(text.slice(offset, start), link);
+        offset = start + label.length;
+    }
+    body.append(text.slice(offset));
+    return row;
 }
 
 /**
@@ -7717,20 +7785,7 @@ function updateMessages( messagingBox ) {
         scrollToBottom = true;
     }
 
-    messagingBox.innerHTML = "";
-
-    for( var i=0; i<messages.length; i++ ) {
-        var message = document.createElement("div");
-        message.classList.add("message");
-        var name = document.createElement("span");
-        name.classList.add("message-name");
-        name.innerText = messages[i].user.name + ": ";
-        message.appendChild(name);
-        var content = document.createElement("span");
-        content.innerText = messages[i].content;
-        message.appendChild(content);
-        messagingBox.appendChild( message );
-    }
+    messagingBox.replaceChildren(...messages.map(createMessageRow));
 
     if( scrollToBottom ) messagingBox.scrollTop = messagingBox.scrollHeight;
 }
@@ -7739,9 +7794,9 @@ function updateMessages( messagingBox ) {
  * Ask for permission to send notifications.
  */
 function registerNotification() {
-    Notification.requestPermission(permission => {
-	    if (!permission === 'granted') console.log("Permission was not granted.");
-	})
+    if( window.Notification && Notification.requestPermission && Notification.permission === "default" ) {
+        Promise.resolve(Notification.requestPermission()).catch(() => {});
+    }
 }
 
 function isBookshelfView() {
@@ -9629,7 +9684,8 @@ function alertSuccess(message) {
 function createToast(message, type, html, container) {
     var toast = document.createElement("div");
     toast.classList.add("toast");
-    if( html ) toast.innerHTML = message;
+    if( message && message.nodeType ) toast.appendChild(message);
+    else if( html ) toast.innerHTML = message;
     else toast.innerText = message;
     var appendElement = container || document.querySelector(".black-background");
     if( !appendElement && (document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement) ) appendElement = document.querySelector(".screencast-wrapper");
@@ -10101,7 +10157,7 @@ function endRequest() {
  * @param {boolean} [checkedEdit] - The player station has approved this Samba edit.
  */
 function makeRequest(type, url, parameters, callback, errorCallback, useFormData, sambaMode, noWebsockets, button, checkedEdit) {
-    if( type !== "GET" && window.playerProfiles && /^\/(launch|quick-resume|recent|favorite|save|media|players)(?:\/|$)/.test(url) ) {
+    if( type !== "GET" && window.playerProfiles && /^\/(launch|quick-resume|recent|favorite|save|media|players|message)(?:\/|$)/.test(url) ) {
         parameters.playerId = parameters.playerId || window.playerProfiles.id();
     }
     var storageEdit = sambaMode && sambaUrl && type !== "GET";

@@ -17,7 +17,7 @@ const systems = {
 
 // Run the normal page load in a disposable profile. Neither HTTP nor Socket.IO
 // can reach a station, including if a menu action accidentally launches a game.
-async function fixture(page, server, errors, remotes = []) {
+async function fixture(page, server, errors, remotes = [], sent) {
     page.setDefaultTimeout(4000);
     page.on("pageerror", error => errors.push(error.message));
     await page.setViewport({width: server ? 1280 : 1024, height: 800});
@@ -26,6 +26,12 @@ async function fixture(page, server, errors, remotes = []) {
         const file = new URL(request.url()).pathname;
         if (file === "/") return request.respond({contentType: "text/html", body: fs.readFileSync(path.join(assets, "index.html"))});
         if (file === "/assets/socket.io.js") return request.respond({contentType: "text/javascript", body: ""});
+        if (file === "/message" && sent) {
+            if (request.method() === "POST") sent.push(JSON.parse(request.postData()).message);
+            return request.respond({contentType: "application/json", body: '{"status":"success"}', headers: {
+                "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "Content-Type"
+            }});
+        }
         if (/^\/assets\/(screensaver-engine|animals\/[\w-]+)\.svg$/.test(file)) {
             return request.respond({contentType: "image/svg+xml", body: fs.readFileSync(path.join(assets, file.slice(8)))});
         }
@@ -57,8 +63,11 @@ async function fixture(page, server, errors, remotes = []) {
         localStorage.guystationJoyMapping = JSON.stringify(mapping);
         window.unexpected = [];
         window.io = {connect: () => ({
+            id: "viewer", connected: true,
             on() {},
             emit(name, data, reply) {
+                if (name === "mirror-register") return;
+                if (name === "mirror-list") return data([{id: "other", name: "Other device"}, {id: "tv", name: "TV"}]);
                 const route = data.url && data.url.split("?")[0];
                 // Leave Browser Controls' video preview waiting for its peer.
                 if (name === "request" && route === "/screencast/connect" && data.url.includes("numControllers=0")) return;
@@ -342,6 +351,31 @@ async function check(page, server) {
     await focused("tv-remotes");
     await press("Axis X+");
     await focused("messaging"); // Skip the disabled browser controls.
+    await press("A");
+    await focused("cast-screen");
+    assert(await page.$(".modal #messaging-form #cast-screen svg"));
+    await page.$eval(".modal #content-input", field => { field.value = "Unsent draft"; });
+    // Enable the chooser on this HTTP fixture without granting any capture.
+    await page.evaluate(() => Object.defineProperty(navigator, "mediaDevices", {
+        configurable: true, value: {getDisplayMedia() { unexpected.push("screen capture"); }}
+    }));
+    await press("A");
+    await page.waitForSelector(".modal #mirror-picker .pad-focus");
+    await press("Down");
+    await focused("mirror-destination");
+    assert.strictEqual(await value(".modal #mirror-destination"), "");
+    await press("Right");
+    assert.strictEqual(await value(".modal #mirror-destination"), "other");
+    await press("Down");
+    await page.waitForSelector(".modal #mirror-picker input[type=checkbox].pad-focus");
+    await press("A");
+    assert.strictEqual(await page.$eval(".modal #mirror-picker input[type=checkbox]", field => field.checked), false);
+    await press("B");
+    await page.evaluate(() => { delete navigator.mediaDevices; });
+    await focused("cast-screen");
+    assert.strictEqual(await value(".modal #content-input"), "Unsent draft");
+    await press("B");
+    await focused("messaging");
     if (server) await press("Right", "Right");
     else await press("Down");
     await focused("power-options");
@@ -568,6 +602,81 @@ async function check(page, server) {
     }
 }
 
+async function checkMessages(page) {
+    const errors = [], sent = [];
+    await fixture(page, false, errors, [], sent);
+    await page.setViewport({width: 360, height: 740});
+    const name = "<b>Untrusted name</b>";
+    const text = 'See (https://example.org/a_(b)?a=1&b=2), www.example.com and example.net:8080/path! ' +
+        '<img src=x onerror="injected=true"> javascript:alert(1) https://name:pass@example.org';
+    await page.evaluate(({name, text}) => {
+        localStorage.guystationMessagingUsername = "Old username";
+        playerProfiles.sync({id: "guest", name: "Guest", icon: "cheetah", blocked: []});
+        messages = [{id: 1, user: {id: "other", name}, content: text}];
+        displayMessaging();
+    }, {name, text});
+    await page.waitForSelector(".modal-shown #messaging-box .message a");
+    const alias = () => page.$eval(".modal #username-input", field => [field.placeholder, field.value]);
+    assert.deepStrictEqual(await alias(), ["Guest", ""]);
+    assert(await page.$('.modal label .message-avatar img[src="/assets/animals/cheetah.svg"]'));
+    const verify = async selector => {
+        const result = await page.$eval(selector, row => ({
+            text: row.textContent,
+            links: [...row.querySelectorAll("a")].map(a => [a.textContent, a.href, a.target, a.rel]),
+            unsafe: !!row.querySelector("img, b, script, [onerror]") || !!window.injected
+        }));
+        assert.strictEqual(result.text, name + ": " + text);
+        assert.strictEqual(result.unsafe, false);
+        assert.deepStrictEqual(result.links, [
+            ["https://example.org/a_(b)?a=1&b=2", "https://example.org/a_(b)?a=1&b=2"],
+            ["www.example.com", "https://www.example.com/"],
+            ["example.net:8080/path", "https://example.net:8080/path"]
+        ].map(link => link.concat("_blank", "noopener noreferrer")));
+    };
+    await verify("#messaging-box .message");
+    await page.$eval("#messaging-box a", link => link.addEventListener("click", event => {
+        event.preventDefault();
+        window.clickedLink = link.href;
+    }));
+    await page.click("#messaging-box a");
+    assert.strictEqual(await page.evaluate(() => clickedLink), "https://example.org/a_(b)?a=1&b=2");
+    await page.type("#username-input", "Alice");
+    await page.type("#content-input", "First");
+    const posted = () => page.waitForResponse(res => res.request().method() === "POST" && new URL(res.url()).pathname === "/message");
+    await Promise.all([posted(), page.keyboard.down("Enter")]);
+    await page.keyboard.down("Enter"); // auto-repeat
+    await page.keyboard.up("Enter");
+    await page.keyboard.press("Enter"); // empty draft
+    assert(await page.$("#send-message.inactive"));
+    await page.type("#content-input", "Second");
+    await Promise.all([posted(), page.keyboard.press("Enter")]);
+    assert.deepStrictEqual(sent.map(m => [m.user.name, m.content]), [["Alice", "First"], ["Alice", "Second"]]);
+    assert.strictEqual(await page.$eval("#content-input", input => input.value), "");
+    await page.evaluate(() => {
+        closeModal(true);
+        displayMessaging();
+        playerProfiles.sync({id: "guest", name: "Guest 2", icon: "dog", blocked: []});
+        messages = [{id: 2, user: {id: "other", name: "Guest", icon: "cheetah"}, content: "Hello"}];
+        updateMessages(document.querySelector(".modal #messaging-box"));
+    });
+    assert.deepStrictEqual(await alias(), ["Guest 2", ""]);
+    assert(await page.$('.modal label .message-avatar img[src="/assets/animals/dog.svg"]'));
+    assert(await page.$('.modal .message .message-avatar img[src="/assets/animals/cheetah.svg"]'));
+    await page.type(".modal #content-input", "Third");
+    await Promise.all([posted(), page.click(".modal #send-message")]);
+    assert.strictEqual(sent[2].user.name, "");
+    assert.strictEqual(sent[2].user.id, sent[0].user.id);
+    assert.strictEqual(await page.evaluate(() => playerProfiles.sender().name), "Guest 2");
+    await page.evaluate(({name, text}) => {
+        const fragment = document.createDocumentFragment();
+        fragment.appendChild(createMessageRow({user: {name}, content: text}));
+        createToast(fragment);
+    }, {name, text});
+    await verify(".toast .message");
+    assert.deepStrictEqual(errors, []);
+    await page.close();
+}
+
 async function checkRemote(page) {
     const errors = [];
     await fixture(page, false, errors, [{id: "tv", type: "roku", name: "TV", ip: "192.0.2.1"}]);
@@ -604,6 +713,7 @@ async function run() {
             assert.deepStrictEqual(errors, []);
             await page.close();
         }
+        await checkMessages(await browser.newPage());
         await checkRemote(await browser.newPage());
     } finally {
         await browser.close();
