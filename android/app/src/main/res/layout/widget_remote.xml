@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@android:id/background"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:orientation="vertical" android:padding="8dp"
+    android:background="@drawable/widget_surface">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="38dp"
+        android:gravity="center_vertical" android:orientation="horizontal">
+        <TextView android:id="@+id/widget_title"
+            android:layout_width="0dp" android:layout_weight="1" android:layout_height="match_parent"
+            android:paddingStart="10dp" android:paddingEnd="4dp" android:drawablePadding="9dp"
+            android:drawableStart="@drawable/widget_tv"
+            android:text="GuyStation Remote" android:maxLines="1" android:ellipsize="end"
+            android:gravity="center_vertical" android:fontFamily="sans-serif-medium"
+            android:textSize="16sp" android:textColor="#FFFFFF" />
+        <ImageView android:id="@+id/widget_choose" android:layout_width="46dp"
+            android:layout_height="match_parent" android:src="@drawable/widget_configure"
+            android:scaleType="center" android:contentDescription="Choose remote" />
+    </LinearLayout>
+    <LinearLayout android:layout_width="match_parent" android:layout_height="0dp"
+        android:layout_weight="1" android:orientation="horizontal" android:layoutDirection="ltr">
+        <LinearLayout style="@style/WidgetColumn">
+            <ImageView android:id="@+id/widget_louder" style="@style/WidgetKey"
+                android:src="@drawable/widget_louder" android:contentDescription="Volume up" />
+            <ImageView android:id="@+id/widget_mute" style="@style/WidgetKey"
+                android:src="@drawable/widget_mute" android:contentDescription="Mute" />
+            <ImageView android:id="@+id/widget_quieter" style="@style/WidgetKey"
+                android:src="@drawable/widget_quieter" android:contentDescription="Volume down" />
+        </LinearLayout>
+        <LinearLayout style="@style/WidgetColumn">
+            <ImageView android:id="@+id/widget_top_left" style="@style/WidgetKey"
+                android:src="@drawable/widget_back" android:contentDescription="Back" />
+            <ImageView android:id="@+id/widget_left" style="@style/WidgetKey"
+                android:src="@drawable/widget_left" android:contentDescription="Left" />
+            <ImageView android:id="@+id/widget_bottom_left" style="@style/WidgetKey"
+                android:src="@drawable/widget_play" android:contentDescription="Play" />
+        </LinearLayout>
+        <LinearLayout style="@style/WidgetColumn">
+            <ImageView android:id="@+id/widget_up" style="@style/WidgetKey"
+                android:src="@drawable/widget_up" android:contentDescription="Up" />
+            <TextView android:id="@+id/widget_ok" style="@style/WidgetKey"
+                android:background="@drawable/widget_ok" android:textColor="#19191B"
+                android:text="OK" />
+            <ImageView android:id="@+id/widget_down" style="@style/WidgetKey"
+                android:src="@drawable/widget_down" android:contentDescription="Down" />
+        </LinearLayout>
+        <LinearLayout style="@style/WidgetColumn">
+            <ImageView android:id="@+id/widget_top_right" style="@style/WidgetKey"
+                android:src="@drawable/widget_home" android:contentDescription="Home" />
+            <ImageView android:id="@+id/widget_right" style="@style/WidgetKey"
+                android:src="@drawable/widget_right" android:contentDescription="Right" />
+            <ImageView android:id="@+id/widget_bottom_right" style="@style/WidgetKey"
+                android:src="@drawable/widget_pause" android:contentDescription="Pause" />
+        </LinearLayout>
+        <LinearLayout style="@style/WidgetColumn">
+            <TextView android:id="@+id/widget_on" style="@style/WidgetKey"
+                android:text="On" android:textColor="#A8EFBD" />
+            <ImageView android:id="@+id/widget_mode" style="@style/WidgetKey"
+                android:src="@drawable/widget_menu" android:contentDescription="Menu" />
+            <TextView android:id="@+id/widget_off" style="@style/WidgetKey"
+                android:text="Off" android:textColor="#FFACA5" />
+        </LinearLayout>
+    </LinearLayout>
+</LinearLayout>

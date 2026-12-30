@@ -566,6 +566,8 @@ app.use("/dial", youtubeDial.router);
 const switch2Stream = createSwitch2Stream(active => io.emit("switch2-controller-active", active), undefined, goHome);
 const tvRemoteRouter = createTvRemoteRouter(path.join(WORKING_DIR, "tv-remotes.json"),
     () => io.emit("tv-remotes-changed"), undefined, sendMediaCommand);
+const androidRelease = require("./lib/android-release")(path.join(WORKING_DIR, "android", "build"));
+for( const router of [app, staticApp] ) router.get("/app/android", androidRelease);
 for( const router of [app, staticApp] ) router.use("/stream/switch2", switch2Stream.router);
 for( const router of [app, staticApp] ) router.use("/tv-remote", tvRemoteRouter);
 

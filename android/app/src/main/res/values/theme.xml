@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="station_background">#191919</color>
+    <style name="GuyStation" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/station_background</item>
+        <item name="android:statusBarColor">@color/station_background</item>
+        <item name="android:navigationBarColor">@color/station_background</item>
+        <item name="android:colorAccent">#8CC8FF</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+</resources>

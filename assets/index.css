@@ -483,6 +483,7 @@ body:not(.bookshelf-mode) #time {
     overflow-wrap: anywhere;
 }
 .mirror-actions { display: flex; gap: 10px; justify-content: flex-end; }
+#mirror-gallery { margin-top: 10px; }
 .mirror-actions button {
     margin: 0;
     min-height: 44px;
@@ -1439,6 +1440,19 @@ body {
     margin-top: 20px;
 }
 
+.screencast-actions {
+    display: flex;
+    gap: 10px;
+}
+
+#remote-screencast-form .screencast-actions button {
+    flex: 1;
+    min-width: 0;
+    min-height: 48px;
+    margin-left: 0;
+    font-size: clamp(16px, 5vw, 24px);
+}
+
 #shadow-status, .shadow-notice { text-align: center; overflow-wrap: anywhere; }
 #shadow-launch-form {
     width: min(480px, 100vw);
@@ -1847,6 +1861,9 @@ body {
     user-select: none;
     -webkit-user-select: none;
 }
+
+.black-background.controller-only .screencast-wrapper { display: none; }
+.black-background.controller-only button { opacity: 0.9; }
 
 .black-background #exit-button {
     margin-right: 5px;

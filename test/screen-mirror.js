@@ -62,10 +62,10 @@ async function run() {
     }
     async function choose(page, sound = true) {
         await page.evaluate(() => screenMirror.open());
-        await page.waitForFunction(() => document.querySelector("#mirror-destination").value);
-        assert(await page.$eval("#mirror-picker", form => form.scrollWidth <= form.clientWidth));
-        if (!sound) await page.click("#mirror-picker input[type=checkbox]");
-        await page.click("#mirror-picker .mirror-actions button:last-child");
+        await page.waitForFunction(() => document.querySelector(".modal #mirror-destination").value);
+        assert(await page.$eval(".modal #mirror-picker", form => form.scrollWidth <= form.clientWidth));
+        if (!sound) await page.click(".modal #mirror-picker input[type=checkbox]");
+        await page.click(".modal #mirror-share-screen");
     }
     async function accept(page) {
         await page.waitForSelector(".modal #mirror-invite");
@@ -83,6 +83,197 @@ async function run() {
             return ctx.getImageData(1, 1, 1, 1).data[channel] > 160;
         }, {}, channel);
     }
+    async function cameraRoll(sender, receiver) {
+        // The Android chooser returns a local File. Produce both files here so
+        // no user media, camera, microphone or external test assets are needed.
+        await sender.evaluate(async () => {
+            window.galleryEvents = [];
+            window.GuyStationMirror = {playbackAudio: true, postMessage: event => galleryEvents.push(event)};
+            const canvas = document.createElement("canvas");
+            canvas.width = 320;
+            canvas.height = 180;
+            const context = canvas.getContext("2d");
+            context.fillStyle = "#1818e8";
+            context.fillRect(0, 0, 320, 180);
+            const blob = await new Promise(resolve => canvas.toBlob(resolve));
+            window.photo = new File([blob], "blue.png", {type: "image/png"});
+            const stream = canvas.captureStream(15);
+            const audio = new AudioContext();
+            const output = audio.createMediaStreamDestination();
+            const tone = audio.createOscillator();
+            tone.connect(output);
+            tone.start();
+            stream.addTrack(output.stream.getAudioTracks()[0]);
+            const recorder = new MediaRecorder(stream, {mimeType: "video/webm;codecs=vp8,opus"});
+            const chunks = [];
+            recorder.ondataavailable = event => chunks.push(event.data);
+            const finished = new Promise(resolve => { recorder.onstop = resolve; });
+            // Headless Chrome may report "running" before the audio clock starts.
+            const deadline = performance.now() + 8000;
+            while (audio.currentTime < .05) {
+                if (performance.now() > deadline) throw new Error("Test audio clock never started");
+                await new Promise(resolve => setTimeout(resolve, 30));
+            }
+            recorder.start();
+            const redraw = setInterval(() => {
+                context.fillStyle = "#15d52f";
+                context.fillRect(0, 0, 320, 180);
+            }, 50);
+            await new Promise(resolve => setTimeout(resolve, 3200));
+            recorder.stop();
+            await finished;
+            clearInterval(redraw);
+            tone.stop();
+            await audio.close();
+            stream.getTracks().forEach(track => track.stop());
+            window.movie = new File(chunks, "green.webm", {type: "video/webm"});
+        });
+        async function select(video) {
+            await sender.evaluate(video => {
+                if (video) screenMirror.openGallery("testgrant", true);
+                else screenMirror.open();
+            }, video);
+            await sender.waitForSelector(".modal #mirror-gallery:enabled");
+            assert(await sender.$eval(".modal #mirror-gallery", button => {
+                const row = button.closest("#mirror-picker").querySelector(".mirror-actions");
+                return button.getBoundingClientRect().top > row.getBoundingClientRect().bottom;
+            }), "The gallery button needs space above it");
+            const acceptType = await sender.$eval(".modal #mirror-picker input[type=file]", (input, video) => {
+                input.click = () => {
+                    const transfer = new DataTransfer();
+                    transfer.items.add(video ? movie : photo);
+                    input.files = transfer.files;
+                    input.dispatchEvent(new Event("change"));
+                };
+                return input.accept;
+            }, video);
+            assert.strictEqual(acceptType, video ? "application/x-guystation-testgrant" : "image/*,video/*");
+            assert.strictEqual(await sender.$eval(".modal #mirror-share-screen", el => el.hidden), video);
+            await sender.click(".modal #mirror-gallery");
+            await receiver.waitForSelector(".modal #mirror-invite");
+            assert(!await receiver.$(".modal #mirror-viewer video"));
+            assert(!await sender.evaluate(() => screenMirror.openGallery("another", false)));
+        }
+        await select(false);
+        assert.deepStrictEqual(await sender.evaluate(() => galleryEvents), []);
+        await accept(receiver);
+        await pixel(receiver, 2);
+        assert.strictEqual(await receiver.$eval(".modal #mirror-viewer video", v => v.srcObject.getAudioTracks().length), 0);
+        await sender.click("#mirror-stop");
+        await receiver.waitForFunction(() => !screenMirror.active());
+        await select(true);
+        assert.deepStrictEqual(await sender.evaluate(() => galleryEvents), ["gallery-start", "gallery-stop"]);
+        await accept(receiver);
+        await pixel(receiver, 1);
+        assert.strictEqual(await receiver.$eval(".modal #mirror-viewer video", v => v.srcObject.getAudioTracks().length), 1);
+        // A signaled audio track alone doesn't prove the file is audible.
+        assert(await receiver.evaluate(async () => {
+            const stream = document.querySelector(".modal #mirror-viewer video").srcObject;
+            const audio = new AudioContext();
+            const analyser = audio.createAnalyser();
+            const source = audio.createMediaStreamSource(stream);
+            source.connect(analyser);
+            const silent = audio.createGain();
+            silent.gain.value = 0;
+            analyser.connect(silent).connect(audio.destination);
+            const samples = new Float32Array(analyser.fftSize);
+            try {
+                for (let i = 0; i < 200; i++) {
+                    analyser.getFloatTimeDomainData(samples);
+                    if (samples.some(value => Math.abs(value) > .01)) return true;
+                    await new Promise(resolve => setTimeout(resolve, 30));
+                }
+                return false;
+            } finally {
+                await audio.close();
+            }
+        }), "The selected video's audio should reach the receiver");
+        const play = "body > .mirror-actions button";
+        await sender.click(play);
+        await sender.waitForFunction(selector => document.querySelector(selector).textContent === "Play", {}, play);
+        await sender.click(play);
+        await receiver.waitForFunction(() => !screenMirror.active());
+        assert(!await sender.$("#mirror-stop, [aria-label='Video position']"));
+        assert.deepStrictEqual(await sender.evaluate(() => galleryEvents),
+            ["gallery-start", "gallery-stop", "gallery-start", "gallery-stop"]);
+        await sender.evaluate(() => { delete window.GuyStationMirror; });
+    }
+    async function androidCast(sender, receiver) {
+        // Install the port after page load, as the wrapper does. Stand in for
+        // MediaProjection with a send-only canvas peer, keeping both the real
+        // invitation flow and all SDP/ICE messages on the production path.
+        await sender.evaluate(() => {
+            navigator.mediaDevices.getDisplayMedia = undefined;
+            window.commands = [];
+            let peer, stream, includeAudio, pending = [];
+            window.GuyStationMirror = { async postMessage(json) {
+                const {type, id, audio, description, candidate} = JSON.parse(json);
+                commands.push(type === "prepare" ? {type, id, audio} : {type, id});
+                const send = (type, data) => screenMirror.androidEvent({type, id, ...data});
+                if (type === "prepare") {
+                    includeAudio = audio;
+                } else if (type === "start") {
+                    peer = new RTCPeerConnection();
+                    stream = source();
+                    peer.addTransceiver(stream.getVideoTracks()[0], {direction: "sendonly", streams: [stream]});
+                    if (includeAudio) peer.addTransceiver(stream.getAudioTracks()[0], {direction: "sendonly", streams: [stream]});
+                    peer.onicecandidate = e => { if (e.candidate) send("signal", {candidate: e.candidate.toJSON()}); };
+                    peer.onconnectionstatechange = () => { if (peer.connectionState === "connected") send("connected"); };
+                    const offer = await peer.createOffer();
+                    await peer.setLocalDescription(offer);
+                    send("signal", {description: offer});
+                } else if (type === "signal") {
+                    if (description) {
+                        await peer.setRemoteDescription(description);
+                        for (const ice of pending.splice(0)) await peer.addIceCandidate(ice);
+                    } else if (peer.remoteDescription) await peer.addIceCandidate(candidate);
+                    else pending.push(candidate);
+                } else if (type === "stop" && peer) {
+                    peer.close();
+                    stream.getTracks().forEach(track => track.stop());
+                    cleanup();
+                }
+            }};
+        });
+        await choose(sender);
+        assert(await sender.$eval(".modal #mirror-picker input[type=checkbox]", input => !input.offsetWidth));
+        const first = await sender.evaluate(() => commands[0]);
+        assert.strictEqual(first.type, "prepare");
+        assert.strictEqual(first.audio, false);
+        assert(/^[0-9a-f]{32}$/.test(first.id));
+        await sender.evaluate(id => screenMirror.androidEvent({type: "denied", id}), first.id);
+        assert(!await sender.evaluate(() => screenMirror.active()));
+        await sender.evaluate(() => { window.GuyStationMirror.playbackAudio = true; });
+        await choose(sender, false);
+        assert(await sender.$eval(".modal #mirror-picker input[type=checkbox]", input => input.offsetWidth && !input.checked));
+        const second = await sender.evaluate(() => commands[2]);
+        assert.strictEqual(second.audio, false);
+        assert.notStrictEqual(second.id, first.id);
+        await sender.evaluate(id => screenMirror.androidEvent({type: "ready", id}), first.id);
+        assert(await sender.$eval(".modal #mirror-picker [role=status]", p => p.textContent.includes("screen selection")));
+        assert(!await receiver.$(".modal #mirror-invite"));
+        await sender.evaluate(id => screenMirror.androidEvent({type: "ready", id}), second.id);
+        await receiver.waitForSelector(".modal #mirror-invite");
+        assert.deepStrictEqual(await sender.evaluate(() => commands.map(c => c.type)), ["prepare", "stop", "prepare"]);
+        await accept(receiver);
+        await pixel(receiver, 0);
+        assert.strictEqual(await receiver.$eval(".modal #mirror-viewer video", v => v.srcObject.getAudioTracks().length), 0);
+        await receiver.click(".modal #mirror-viewer .pad-cancel");
+        await sender.waitForFunction(() => !screenMirror.active() && !document.querySelector("#mirror-stop"));
+        assert.deepStrictEqual(await sender.evaluate(() => commands.pop()), {id: second.id, type: "stop"});
+        await choose(sender);
+        const third = await sender.evaluate(() => commands[commands.length - 1]);
+        assert.strictEqual(third.audio, true);
+        await sender.evaluate(id => screenMirror.androidEvent({type: "ready", id}), third.id);
+        await accept(receiver);
+        await receiver.waitForFunction(() => {
+            const video = document.querySelector(".modal #mirror-viewer video");
+            return video && video.srcObject && video.srcObject.getAudioTracks().length === 1;
+        });
+        await sender.click("#mirror-stop");
+        await receiver.waitForFunction(() => !screenMirror.active() && !document.querySelector(".modal"));
+        await sender.evaluate(() => { delete window.GuyStationMirror; });
+    }
     try {
         browser = await puppeteer.launch({executablePath: process.env.CHROME_BIN || "/usr/bin/google-chrome",
             args: ["--no-sandbox", "--disable-background-networking", "--mute-audio", "--disable-background-timer-throttling"]});
@@ -96,7 +287,7 @@ async function run() {
             field.value = "Office <Screen>";
             field.dispatchEvent(new Event("change"));
         });
-        await sender.click("#mirror-picker button:last-child");
+        await sender.click("#mirror-share-screen");
         await receiver.waitForSelector("#mirror-invite");
         assert((await receiver.$eval("#mirror-invite p", el => el.textContent)).includes("Office <Screen>"));
         assert(!await receiver.$("#mirror-viewer video"));
@@ -119,7 +310,6 @@ async function run() {
         await sender.click("#mirror-stop");
         await receiver.waitForFunction(() => !screenMirror.active() && !document.querySelector(".modal"));
         await sender.evaluate(() => cleanup());
-
         // Casting belongs to Messages only, even in a browser with capture support.
         assert(await sender.evaluate(() => {
             const wrapper = document.createElement("div");
@@ -128,13 +318,15 @@ async function run() {
             return [createScreencastTools(wrapper), createScreencastTools(wrapper, {guest: false}), media]
                 .every(el => !el.querySelector('.cast-video, [aria-label="Cast Video"]'));
         }));
+        await androidCast(sender, receiver);
+        await cameraRoll(sender, receiver);
         // A browser without screen capture can receive a silent mirror,
         // even if its Cast dialog is still open from checking its name.
         await sender.evaluate(() => {
             navigator.mediaDevices.getDisplayMedia = undefined;
             screenMirror.open();
         });
-        assert(await sender.$eval(".modal #mirror-picker button:last-child", button => !button.offsetWidth));
+        assert(await sender.$eval(".modal #mirror-share-screen", button => !button.offsetWidth));
         assert(await sender.$(".modal #mirror-picker input[type=text]"));
         assert(!await sender.$(".modal #mirror-picker input[type=file], .modal #mirror-picker input[type=url]"));
         await choose(receiver, false);
@@ -174,7 +366,7 @@ async function run() {
         await receiver.waitForFunction(() => localStorage.guystationYoutubeCast === "false");
         assert.strictEqual(await receiver.evaluate(() => dialActions.pop()), "disable");
         assert.deepStrictEqual(errors, []);
-        console.log("Messages-only casting, screen and audio mirroring, consent and cleanup passed.");
+        console.log("Messages casting, Android screen sharing, camera roll photo/video, sound, consent and cleanup passed.");
     } finally {
         if (browser) await browser.close();
         io.close();

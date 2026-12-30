@@ -20,6 +20,34 @@ window.screenMirror = (() => {
         }
     }
 
+    // The Android wrapper supplies a main-frame message port on GuyStation
+    // only. The page handles invitations and signaling. The foreground
+    // service owns Android's projection token and the one-way media tracks.
+    function sendAndroid(current, type, data = {}) {
+        current.android.postMessage(JSON.stringify({...data, type, id: current.id}));
+    }
+
+    function androidEvent(event) {
+        const current = call;
+        if (!current || !current.android || !event || current.id !== event.id) return;
+        if (event.type === "ready" && current.destination) {
+            clearTimeout(current.timer);
+            requestCast(current, {id: current.destination});
+            delete current.destination;
+        } else if (event.type === "signal" && current.peer) {
+            const {description, candidate} = event;
+            if (description || candidate) connection.emit("mirror-signal", {session: current.session, description, candidate});
+        } else if (event.type === "connected" && current.peer) {
+            clearTimeout(current.timer);
+        } else if (event.type === "audio-denied") {
+            createToast("Sharing without sound. Allow audio recording in Android settings to include playback.");
+        } else if (event.type === "audio-unavailable") {
+            createToast("Android couldn’t capture playback audio. Sharing video only.");
+        } else if (event.type === "failed" || event.type === "ended" || event.type === "denied") {
+            stop(current, event.type === "failed" ? "failed" : "ended");
+        }
+    }
+
     function deviceName() {
         const agent = navigator.userAgent;
         const platform = isServer ? "GuyStation TV" : /iPhone/.test(agent) ? "iPhone" :
@@ -37,6 +65,7 @@ window.screenMirror = (() => {
         connection = socket;
         function register() {
             socket.emit("mirror-register", {name: deviceName()});
+            if (picker) picker.refresh();
             if (isServer && window.guystationYoutubeCast) {
                 try {
                     if (localStorage.getItem("guystationYoutubeCast") === "true") {
@@ -63,7 +92,8 @@ window.screenMirror = (() => {
             if (call && call.session === session) stop(call, reason, false);
         });
         socket.on("disconnect", () => {
-            if (picker) picker.close();
+            if (picker && picker.gallery) picker.gallery();
+            else if (picker) picker.close();
             if (call) stop(call, "disconnected", false);
         });
         window.addEventListener("pagehide", () => {
@@ -152,7 +182,97 @@ window.screenMirror = (() => {
         };
     }
 
-    function open() {
+    // Android's share grant is consumed only by a user tap on the matching
+    // Cast button. Opening a share must never hang up an existing viewer.
+    function openGallery(token, video) {
+        if (call || !connection || !connection.connected || makingRequest) return false;
+        if (picker) picker.close();
+        open({token, video});
+        return !!picker;
+    }
+
+    // Send decoded frames over the existing, consent-gated WebRTC call.
+    // The media file stays on this device. No URL, upload or file channel.
+    async function prepareGallery(current, file, sound) {
+        const video = file.type.startsWith("video/");
+        if (!video && !file.type.startsWith("image/")) throw new Error("Unsupported file");
+        const url = URL.createObjectURL(file);
+        const source = document.createElement(video ? "video" : "img");
+        const canvas = document.createElement("canvas");
+        const context = canvas.getContext("2d", {alpha: false});
+        let audio, timer, controls;
+        current.disposeGallery = () => {
+            clearInterval(timer);
+            if (controls) controls.remove();
+            if (audio) audio.close().catch(() => {});
+            if (video) source.pause();
+            source.removeAttribute("src");
+            if (video) source.load();
+            URL.revokeObjectURL(url);
+            if (window.GuyStationMirror) window.GuyStationMirror.postMessage("gallery-stop");
+        };
+        if (video) {
+            source.playsInline = true;
+            source.preload = "auto";
+            source.muted = !sound;
+            if (sound) {
+                audio = new AudioContext();
+                const output = audio.createMediaStreamDestination();
+                audio.createMediaElementSource(source).connect(output);
+                current.galleryAudio = output.stream.getAudioTracks()[0];
+                audio.resume().catch(() => {});
+            }
+        }
+        await new Promise((resolve, reject) => {
+            if (video) source.onloadeddata = resolve;
+            else source.onload = resolve;
+            source.onerror = reject;
+            source.src = url;
+        });
+        if (call !== current) return;
+        const w = video ? source.videoWidth : source.naturalWidth;
+        const h = video ? source.videoHeight : source.naturalHeight;
+        if (!w || !h) throw new Error("No picture");
+        const scale = Math.min(1, 1920 / Math.max(w, h));
+        canvas.width = Math.max(2, Math.round(w * scale / 2) * 2);
+        canvas.height = Math.max(2, Math.round(h * scale / 2) * 2);
+        const draw = () => context.drawImage(source, 0, 0, canvas.width, canvas.height);
+        const stream = current.stream = canvas.captureStream(video ? 30 : 2);
+        if (current.galleryAudio) stream.addTrack(current.galleryAudio);
+        draw();
+        current.startGallery = () => {
+            if (current.galleryStarted) return;
+            current.galleryStarted = true;
+            if (window.GuyStationMirror) window.GuyStationMirror.postMessage("gallery-start");
+            timer = setInterval(draw, video ? 33 : 500);
+            draw();
+            if (!video) return;
+            source.onended = () => stop(current);
+            source.onerror = () => stop(current, "failed");
+            controls = element(document.body, "div", null, "mirror-actions");
+            controls.style.cssText = "position:fixed;bottom:72px;left:50%;transform:translateX(-50%);width:min(360px,90%);z-index:1000;padding:8px;border-radius:12px;background:#191919ed;align-items:center";
+            const play = button(controls, "Pause", () => {
+                if (source.paused) source.play().catch(() => stop(current, "failed"));
+                else source.pause();
+            });
+            source.onplay = () => { play.textContent = "Pause"; };
+            source.onpause = () => { play.textContent = "Play"; };
+            const seek = element(controls, "input");
+            seek.setAttribute("aria-label", "Video position");
+            seek.type = "range";
+            seek.style.width = "65%";
+            seek.min = 0;
+            seek.max = source.duration;
+            seek.step = 0.1;
+            seek.value = 0;
+            seek.disabled = !Number.isFinite(source.duration);
+            seek.oninput = () => { source.currentTime = Number(seek.value); };
+            source.ontimeupdate = () => { seek.value = source.currentTime; };
+            source.play().catch(() => { play.textContent = "Play"; });
+        };
+    }
+
+    function open(gallery) {
         if (call) {
             if (call.sender) stop(call);
             return;
@@ -175,15 +295,17 @@ window.screenMirror = (() => {
             catch (_) { /* The name still works for this connection. */ }
             connection.emit("mirror-register", {name: value});
         };
-        const canMirror = typeof RTCPeerConnection !== "undefined" &&
-            navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia;
+        const android = window.GuyStationMirror && typeof window.GuyStationMirror.postMessage === "function"
+            ? window.GuyStationMirror : null;
+        const canMirror = android || (typeof RTCPeerConnection !== "undefined" &&
+            navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
         const target = element(form, "label", "Cast To");
         const select = element(target, "select");
         select.id = "mirror-destination";
         const sound = element(form, "label", "Include Sound");
         const audio = element(sound, "input");
         audio.type = "checkbox";
-        audio.checked = true;
+        audio.checked = !android || android.playbackAudio === true;
         const note = element(form, "p");
         note.setAttribute("role", "status");
         const actions = element(form, "div", null, "mirror-actions");
@@ -196,6 +318,15 @@ window.screenMirror = (() => {
             share.disabled = select.disabled = input.disabled = audio.disabled = true;
             note.textContent = "Waiting for your screen selection…";
             try {
+                if (android) {
+                    current.android = android;
+                    current.destination = id;
+                    current.id = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+                        n => n.toString(16).padStart(2, "0")).join("");
+                    current.timer = setTimeout(() => stop(current, "timeout"), 120000);
+                    sendAndroid(current, "prepare", {name: current.name, audio: audio.checked && android.playbackAudio === true});
+                    return;
+                }
                 // Call the browser picker directly from the click. No device
                 // can cause another browser to start sharing its screen.
                 const stream = await navigator.mediaDevices.getDisplayMedia({
@@ -215,17 +346,79 @@ window.screenMirror = (() => {
                 }
             }
         });
+        let library, selectedFile, chosenTarget, onDisconnect;
+        if (android) {
+            const files = element(form, "input");
+            files.type = "file";
+            files.hidden = true;
+            files.style.display = "none";
+            files.accept = gallery && gallery.token ? "application/x-guystation-" + gallery.token : "image/*,video/*";
+            library = button(element(form, "div", null, "mirror-actions"), !gallery || !gallery.token ?
+                "Cast Photo or Video" : gallery.video ? "Cast Shared Video" : "Cast Shared Photo", () => {
+                if (call || !select.value) return;
+                if (selectedFile) return sendFile(selectedFile);
+                chosenTarget = select.value;
+                files.click();
+            });
+            library.id = "mirror-gallery";
+            // Android may put the app to sleep while its system picker is open.
+            // Keep the selection, but require confirmation if the receiver changed.
+            onDisconnect = () => {
+                chosenTarget = null;
+                select.textContent = "";
+                select.disabled = share.disabled = library.disabled = true;
+                note.textContent = "Reconnecting to GuyStation…";
+            };
+            files.onchange = () => {
+                const file = files.files[0];
+                if (!file || call || !picker || picker.form !== form) return;
+                if (!connection.connected || !chosenTarget || chosenTarget !== select.value) {
+                    selectedFile = file;
+                    share.hidden = true;
+                    if (file.type.startsWith("image/")) sound.hidden = true;
+                    library.textContent = file.type.startsWith("video/") ? "Cast Selected Video" : "Cast Selected Photo";
+                    if (connection.connected) picker.refresh();
+                    return;
+                }
+                sendFile(file);
+            };
+            async function sendFile(file) {
+                const id = select.value;
+                const current = call = {sender: true, name: select.selectedOptions[0].textContent, note};
+                library.disabled = share.disabled = select.disabled = input.disabled = audio.disabled = true;
+                note.textContent = "Opening your selection…";
+                current.timer = setTimeout(() => stop(current, "failed"), 30000);
+                try {
+                    await prepareGallery(current, file, sound.hidden || audio.checked);
+                    if (call !== current) return;
+                    clearTimeout(current.timer);
+                    requestCast(current, {id});
+                } catch (_) {
+                    if (call !== current) return;
+                    stop(current, null);
+                    alertError("Couldn’t read this photo or video. Choose a file your phone can play.");
+                }
+            }
+        }
         function update() {
             share.disabled = !select.value;
-            note.textContent = typeof RTCPeerConnection === "undefined" ? "This browser doesn’t support live screen sharing." :
+            if (library) library.disabled = share.disabled;
+            note.textContent = !android && typeof RTCPeerConnection === "undefined" ? "This browser doesn’t support live screen sharing." :
                 !canMirror ? "This browser can receive a cast. To share a screen, use a supported desktop browser on HTTPS or localhost." :
                 !select.options.length || (select.disabled && select.options.length === 1) ?
                 "Open GuyStation on another device. It will appear here automatically." :
                 select.disabled ? "All other screens are busy." :
+                selectedFile || (gallery && gallery.token) ? "Only this file will be shared. Keep GuyStation open while casting." :
+                android && audio.checked ? "Screen sharing can include media and games from other apps. Android asks for microphone permission, but the microphone stays off. Some apps block sound." :
+                android ? "Choose what to share in Android. The other device must accept. Screen only, without sound." :
                 isServer ? "Share the TV display, including anything you open next. The other device must accept." :
                 "The other device must accept. Audio is shared when the browser supports it.";
         }
-        target.hidden = sound.hidden = share.hidden = !canMirror;
+        share.id = "mirror-share-screen";
+        target.hidden = share.hidden = !canMirror;
+        if (gallery && gallery.token) share.hidden = true;
+        sound.hidden = !canMirror || (!!android && !android.playbackAudio) || !!(gallery && gallery.token && !gallery.video);
+        audio.onchange = update;
         youtubeControls(form);
         select.onchange = update;
         const clear = () => {
@@ -259,7 +452,7 @@ window.screenMirror = (() => {
         }
         update();
         const close = showPanel(form, clear);
-        picker = {form, close, refresh};
+        picker = {form, close, refresh, gallery: onDisconnect};
         refresh();
     }
 
@@ -342,13 +535,22 @@ window.screenMirror = (() => {
         current.timer = setTimeout(() => stop(current, "failed"), 25000);
         current.pending = [];
         current.queue = Promise.resolve();
+        if (current.android) {
+            current.peer = current.android;
+            showSender(current);
+            sendAndroid(current, "start");
+            return;
+        }
         const peer = current.peer = new RTCPeerConnection({iceServers: [{urls: "stun:stun.l.google.com:19302"}]});
         peer.onicecandidate = ({candidate}) => {
             if (candidate && call === current) connection.emit("mirror-signal", {session: current.session, candidate});
         };
         peer.onconnectionstatechange = () => {
             if (call !== current) return;
-            if (peer.connectionState === "connected") clearTimeout(current.timer);
+            if (peer.connectionState === "connected") {
+                clearTimeout(current.timer);
+                if (current.startGallery) current.startGallery();
+            }
             if (peer.connectionState === "failed" || peer.connectionState === "closed") stop(current, "failed");
             if (peer.connectionState === "disconnected") {
                 clearTimeout(current.timer);
@@ -356,11 +558,7 @@ window.screenMirror = (() => {
             }
         };
         if (current.sender) {
-            if (picker) picker.close();
-            updateButtons();
-            const indicator = current.indicator = button(document.body, "Stop Casting", () => stop(current));
-            indicator.id = "mirror-stop";
-            indicator.title = "Casting to " + current.name;
+            showSender(current);
             for (const track of current.stream.getTracks()) {
                 peer.addTransceiver(track, {direction: "sendonly", streams: [current.stream]});
             }
@@ -386,6 +584,14 @@ window.screenMirror = (() => {
         }
     }
 
+    function showSender(current) {
+        if (picker) picker.close();
+        updateButtons();
+        const indicator = current.indicator = button(document.body, "Stop Casting", () => stop(current));
+        indicator.id = "mirror-stop";
+        indicator.title = "Casting to " + current.name;
+    }
+
     async function describe(current, description) {
         await current.peer.setLocalDescription(description);
         if (call === current) connection.emit("mirror-signal", {session: current.session, description});
@@ -393,6 +599,7 @@ window.screenMirror = (() => {
 
     async function signal(current, {description, candidate}) {
         if (current !== call) return;
+        if (current.android) return sendAndroid(current, "signal", {description, candidate});
         const peer = current.peer;
         if (candidate) {
             if (peer.remoteDescription) await peer.addIceCandidate(candidate);
@@ -411,8 +618,11 @@ window.screenMirror = (() => {
         clearTimeout(current.fade);
         if (notify && current.session && connection.connected) connection.emit("mirror-stop", {session: current.session, reason});
         if (current.indicator) current.indicator.remove();
+        if (current.disposeGallery) current.disposeGallery();
         if (current.sender) updateButtons();
-        if (current.peer) current.peer.close();
+        if (current.android) {
+            try { sendAndroid(current, "stop"); } catch (_) { /* Navigation also stops the Android service. */ }
+        } else if (current.peer) current.peer.close();
         if (current.stream) current.stream.getTracks().forEach(track => track.stop());
         if (current.video) {
             current.form.onfullscreenchange = current.form.onpointermove = current.form.onpointerdown = null;
@@ -424,5 +634,5 @@ window.screenMirror = (() => {
         if (reason && (!notify || reason === "failed" || reason === "timeout")) createToast(reasons[reason]);
     }
 
-    return {attach, open, updateButtons, active: () => !!call};
+    return {attach, open, openGallery, updateButtons, androidEvent, active: () => !!call};
 })();

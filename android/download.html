@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#191919">
+    <title>GuyStation for Android</title>
+    <link rel="icon" href="/assets/icons/android-icon-192x192.png">
+    <style>
+        @font-face { font-family: Blinker; src: url("/assets/Blinker-Regular.ttf"); font-display: swap; }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0; min-height: 100vh; min-height: 100svh;
+            display: grid; place-items: center; background: #191919; color: white;
+            font: 19px/1.4 Blinker, sans-serif;
+        }
+        main { width: min(100%, 442px); padding: 36px 26px; text-align: center; }
+        img { border-radius: 24px; padding: 8px; background: black; }
+        h1 { font-size: clamp(26px, 8vw, 36px); margin: 14px 0 0; font-weight: normal; }
+        p { margin: 0; color: #c9c9c9; }
+        a:not([hidden]) {
+            display: flex; align-items: center; justify-content: center; gap: 10px;
+            border-radius: 10px; background: white; color: #191919;
+            padding: 13px 16px; margin-top: 24px; font-size: 22px; text-decoration: none;
+        }
+        a:hover { background: #eee; }
+        a:focus-visible { outline: 3px solid #89c8ff; outline-offset: 4px; }
+        section { margin-top: 30px; border-top: 1px solid #404040; padding-top: 24px; text-align: left; }
+        #station {
+            display: block; margin: 10px 0 18px; padding: 12px 14px;
+            overflow-wrap: anywhere; user-select: all; background: #292929; border-radius: 8px;
+        }
+        strong { color: white; font-weight: normal; }
+    </style>
+</head>
+<body>
+    <main>
+        <img src="/assets/icons/icon-512x512.png" width="106" height="106" alt="">
+        <h1>GuyStation for Android</h1>
+        <p>{{release}}</p>
+        <a {{download}}>
+            <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none"
+                 stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3v13m-5-5 5 5 5-5M4 17v4h16v-4"/>
+            </svg>
+            Download APK
+        </a>
+        <section>
+            <p id="instructions">Enter this station’s HTTPS address on first launch.</p>
+            <span id="station"></span>
+            <p>Turn on <strong>Automatic Updates</strong> in the app if you want to be notified about new versions.</p>
+        </section>
+    </main>
+    <script>
+        document.getElementById("station").textContent = location.origin;
+        if (location.protocol !== "https:") {
+            document.getElementById("instructions").textContent =
+                "You’re visiting a local HTTP address. On first launch, enter this station’s public HTTPS address.";
+        }
+    </script>
+</body>
+</html>

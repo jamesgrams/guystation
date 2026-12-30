@@ -67,7 +67,9 @@ async function run() {
     await client.startHostCapture();
     assert.deepStrictEqual(ready[1], ["streamer-media-ready", true]);
     client.RTCPeerConnection = class {
-        addTrack() {}
+        constructor() { this.senders = []; }
+        getSenders() { return this.senders; }
+        addTrack(track) { this.senders.push({track, async replaceTrack(next) { this.track = next; }}); }
         createOffer() { return new Promise(() => {}); }
         close() {}
     };
@@ -77,6 +79,22 @@ async function run() {
     const [one, two] = client.peerConnections;
     client.setScreencastMute("one", true);
     assert(!one.audioTrack.enabled && two.audioTrack.enabled && sourceAudio.enabled);
+    const tracks = peer => peer.peerConnection.getSenders().map(sender => sender.track);
+    const original = tracks(one);
+    const pause = enabled => client.handleReceiveMessage({data: JSON.stringify({
+        path: "/screencast/controller-only", body: enabled, id: "two"
+    })}, one);
+    pause(true);
+    await one.mediaUpdate;
+    assert.deepStrictEqual(tracks(one), [null, null]);
+    assert.deepStrictEqual(tracks(two), [original[0], two.audioTrack]);
+    assert(!original[0].stopped && !sourceAudio.stopped);
+    pause(false);
+    pause(true);
+    pause(false);
+    await one.mediaUpdate;
+    assert.deepStrictEqual(tracks(one), original);
+    assert(!one.audioTrack.enabled && two.audioTrack.enabled);
     client.setScreencastMute("absent", true);
     client.setScreencastMute("one", false);
     assert(one.audioTrack.enabled);

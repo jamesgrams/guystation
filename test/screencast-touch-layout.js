@@ -54,6 +54,63 @@ async function openOptions(page) {
     await page.evaluate(() => Array.from(document.querySelectorAll("button")).find(b => b.textContent === "Toggle Options").click());
 }
 
+async function checkControllerOnly(page) {
+    const action = "#screencast-controller-only";
+    assert(await page.$eval(action, el => {
+        const other = el.nextElementSibling;
+        return other.textContent === "Toggle Options" && el.offsetTop === other.offsetTop &&
+            el.offsetWidth && el.parentNode.scrollWidth <= el.parentNode.clientWidth;
+    }));
+    await page.evaluate(() => {
+        window.sent.length = 0;
+        window.modeChanges = [];
+        localStorage.guystationFsNative = "true";
+        Object.defineProperty(navigator, "getGamepads", {configurable: true, value: () => [{connected: true}]});
+        window.locks = 0;
+        Object.defineProperty(navigator, "wakeLock", {configurable: true, value: {
+            async request() { locks++; return {release() { locks--; }}; }
+        }});
+    });
+    // Opening before the media connection, or with a physical pad, still gives touch controls.
+    await page.click(action);
+    await page.waitForFunction(() => window.locks === 1);
+    assert(await page.evaluate(() => {
+        const panel = document.querySelector(".black-background.controller-only");
+        const a = Array.from(panel.querySelectorAll(".key-display")).find(el => el.innerText === "Ⓐ");
+        return !panel.querySelector("video").offsetWidth && panel.querySelector("audio").muted &&
+            a.offsetWidth && Number(getComputedStyle(a.closest("button")).opacity) > .5;
+    }));
+    await page.evaluate(() => {
+        receiveChannelCallback({channel: {
+            readyState: "connecting", send: msg => modeChanges.push(JSON.parse(msg))
+        }});
+        sendChannel.readyState = "open";
+        sendChannel.onopen();
+    });
+    await page.touchscreen.tap(200, 420);
+    await page.touchscreen.tap(343, 738);
+    assert.deepStrictEqual(await page.evaluate(() => sent.map(({path, data}) => [path, data.event.value])),
+        [["/screencast/gamepad", 1], ["/screencast/gamepad", 0]]);
+    await page.setViewport(landscape);
+    await page.waitForFunction(() => Array.from(document.querySelectorAll(".key-display")).some(el => el.innerText === "▲"));
+    assert(!await page.$eval(video, el => el.offsetWidth));
+    await page.click("#exit-button");
+    assert(await page.evaluate(() => !document.querySelector(".black-background") && !locks &&
+        localStorage.guystationFsNative === "true" && !document.querySelector("audio").muted &&
+        document.querySelector("video").offsetWidth > 0));
+    await page.click(action);
+    await page.click("#exit-button");
+    assert.deepStrictEqual(await page.evaluate(() => modeChanges),
+        [true, false, true, false].map(body => ({path: "/screencast/controller-only", body})));
+    await page.evaluate(() => {
+        delete navigator.getGamepads;
+        delete navigator.wakeLock;
+        delete localStorage.guystationFsNative;
+        sendChannel = null;
+    });
+    await page.setViewport(portrait);
+}
+
 async function checkSpeedAction(page, count) {
     const action = ".modal .screencast-tools .speed-action";
     const visible = () => page.$eval(action, el => !!el.offsetWidth);
@@ -286,6 +343,7 @@ async function run() {
         }) : req.abort());
         await page.setViewport(portrait);
         await loadViewer(page);
+        await checkControllerOnly(page);
         await checkSpeedAction(page, 6);
         assert(await page.$eval(haptics, el => !el.checked && !!el.closest(".hidden")));
         await openOptions(page);
@@ -410,6 +468,7 @@ async function run() {
         await page.evaluate(() => { delete localStorage.guystationShadowSpeedButton; });
         await page.setViewport({width: 1024, height: 768, hasTouch: false, isMobile: false});
         await loadViewer(page);
+        assert.strictEqual(await page.$("#screencast-controller-only"), null);
         await checkSpeedAction(page, 5);
         await openOptions(page);
         assert.strictEqual(await page.$(haptics), null);

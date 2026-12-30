@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@android:id/background"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:orientation="vertical" android:background="@drawable/widget_surface"
+    android:paddingTop="3dp" android:paddingBottom="10dp" android:paddingHorizontal="10dp">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="40dp"
+        android:gravity="center_vertical" android:orientation="horizontal">
+        <TextView android:id="@+id/recent_header" android:layout_width="0dp" android:layout_weight="1"
+            android:layout_height="match_parent" android:gravity="center_vertical"
+            android:paddingStart="6dp" android:fontFamily="sans-serif-medium" android:maxLines="1"
+            android:ellipsize="end" android:textColor="#FFFFFF" android:textSize="16sp"
+            android:text="Recent Games" android:contentDescription="Open GuyStation"/>
+        <LinearLayout android:id="@+id/recent_pages" android:layout_width="wrap_content"
+            android:layout_height="match_parent" android:gravity="center_vertical" android:orientation="horizontal">
+            <ImageView style="@style/RecentArrow" android:id="@+id/recent_prev"
+                android:src="@drawable/widget_left" android:contentDescription="Previous games"/>
+            <TextView android:id="@+id/recent_page" android:layout_width="wrap_content"
+                android:layout_height="wrap_content" android:text="1 / 5" android:textColor="#CCCCD2"
+                android:textSize="12sp"/>
+            <ImageView style="@style/RecentArrow" android:id="@+id/recent_next"
+                android:src="@drawable/widget_right" android:contentDescription="Next games"/>
+        </LinearLayout>
+    </LinearLayout>
+    <TextView android:id="@+id/recent_empty" android:layout_width="match_parent"
+        android:layout_height="match_parent" android:gravity="center" android:visibility="gone"
+        android:text="Open GuyStation and play a game to see it here." android:textColor="#CCCCD2"/>
+    <LinearLayout android:id="@+id/recent_games" android:layout_width="match_parent"
+        android:layout_height="0dp" android:layout_weight="1" android:orientation="horizontal">
+        <LinearLayout style="@style/WidgetColumn" android:id="@+id/recent_0" android:paddingHorizontal="3dp">
+            <ImageView style="@style/RecentCover" android:id="@+id/cover_0"/>
+            <TextView style="@style/RecentName" android:id="@+id/title_0"/>
+        </LinearLayout>
+        <LinearLayout style="@style/WidgetColumn" android:id="@+id/recent_1" android:paddingHorizontal="3dp">
+            <ImageView style="@style/RecentCover" android:id="@+id/cover_1"/>
+            <TextView style="@style/RecentName" android:id="@+id/title_1"/>
+        </LinearLayout>
+        <LinearLayout style="@style/WidgetColumn" android:id="@+id/recent_2" android:paddingHorizontal="3dp">
+            <ImageView style="@style/RecentCover" android:id="@+id/cover_2"/>
+            <TextView style="@style/RecentName" android:id="@+id/title_2"/>
+        </LinearLayout>
+        <LinearLayout style="@style/WidgetColumn" android:id="@+id/recent_3" android:paddingHorizontal="3dp">
+            <ImageView style="@style/RecentCover" android:id="@+id/cover_3"/>
+            <TextView style="@style/RecentName" android:id="@+id/title_3"/>
+        </LinearLayout>
+    </LinearLayout>
+</LinearLayout>

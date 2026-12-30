@@ -6754,7 +6754,7 @@ function displayScreencast( view, callback, onConnectFailure ) {
         el.classList.add("hidden");
     });
 
-    form.appendChild( createButton("Toggle Options", function() { 
+    var toggleOptions = createButton("Toggle Options", function() {
         if( optionsElements[0].classList.contains("hidden") ) {
             optionsElements.forEach( function(el) {
                 el.classList.remove("hidden");
@@ -6765,7 +6765,18 @@ function displayScreencast( view, callback, onConnectFailure ) {
                 el.classList.add("hidden");
             })
         } 
-    }));
+    });
+    if( isTouch() ) {
+        var actions = document.createElement("div");
+        actions.className = "screencast-actions";
+        var controllerOnly = createButton("Controller Only", function() {
+            fullscreenVideo(video, true);
+        });
+        controllerOnly.id = "screencast-controller-only";
+        actions.append(controllerOnly, toggleOptions);
+        form.appendChild(actions);
+    }
+    else form.appendChild(toggleOptions);
     var buttonBreak = document.createElement("div");
     buttonBreak.classList.add("break");
     buttonBreak.classList.add("clear");
@@ -6979,11 +6990,12 @@ function fullscreenRemoteMedia() {
 /**
  * Fullscreen a video element.
  * @param {HTMLElement} element - The video element to fullscreen.
+ * @param {boolean} [controllerOnly] - Show the touch layout without the TV feed.
  */
-function fullscreenVideo( element ) {
+function fullscreenVideo( element, controllerOnly = false ) {
     if( !element || element.closest(".black-background") ) return;
     let forceNative = Array.from(getClientGamepads()).some(pad => pad && pad.connected !== false) || (window.localStorage.guystationFsNative && window.localStorage.guystationFsNative !== "false");
-    if( isTouch() && !forceNative ) {
+    if( isTouch() && (controllerOnly || !forceNative) ) {
         if( element.closest(".modal.fit-screen") ) fitscreenVideo();
         var modal = element.closest(".modal");
         var oldParent = element.parentNode;
@@ -6993,6 +7005,25 @@ function fullscreenVideo( element ) {
         if( element.closest("[data-shadow]") ) blackBackground.dataset.shadow = "";
         document.body.appendChild(blackBackground);
         blackBackground.appendChild( element );
+
+        // Keep the same viewer and controller assignments when switching views.
+        // Silence the preview immediately, even before WebRTC is connected.
+        var audio, wasMuted, wakeLock;
+        function keepControlsAwake() {
+            if( !controllerOnly || !navigator.wakeLock || document.hidden ) return;
+            navigator.wakeLock.request("screen").then(function(lock) {
+                if( blackBackground.isConnected ) wakeLock = lock;
+                else lock.release();
+            }).catch(function() { /* Screen wake locks are optional. */ });
+        }
+        if( controllerOnly ) {
+            blackBackground.classList.add("controller-only");
+            audio = element.querySelector("audio");
+            wasMuted = audio.muted;
+            audio.muted = true;
+            sendControllerOnly(true);
+            keepControlsAwake();
+        }
 
         var layoutSize = window.innerWidth + "x" + window.innerHeight;
         var layoutDrafts = new Map();
@@ -7031,6 +7062,7 @@ function fullscreenVideo( element ) {
         }
         function visibilityChanged() {
             if( document.hidden ) releaseTouchControls();
+            else keepControlsAwake();
         }
         window.addEventListener("resize", resizeTouchControls);
         window.addEventListener("blur", releaseTouchControls);
@@ -7058,6 +7090,11 @@ function fullscreenVideo( element ) {
             videoLayout.dispose();
             oldParent.insertBefore(element, nextSibling);
             blackBackground.remove();
+            if( controllerOnly ) {
+                if( wakeLock ) wakeLock.release();
+                audio.muted = wasMuted;
+                sendControllerOnly(false);
+            }
             window.removeEventListener("resize", resizeTouchControls);
             window.removeEventListener("blur", releaseTouchControls);
             document.removeEventListener("visibilitychange", visibilityChanged);
@@ -11713,7 +11750,7 @@ function startConnectionToPeer( isStreamer, id, noDataChannel ) {
         // the offerer MUST create the data channel
         if( !noDataChannel ) {
             var tmpChannel = peerConnection.createDataChannel("guystation-channel");
-            tmpChannel.onmessage = event => handleReceiveMessage(event, id);
+            tmpChannel.onmessage = event => handleReceiveMessage(event, peer);
         }
         // the streamer will create an offer once it creates its peer connection
         peerConnection.createOffer().then(function(data) {createdDescription(peer, data)}).catch(errorHandler);
@@ -11726,15 +11763,49 @@ function startConnectionToPeer( isStreamer, id, noDataChannel ) {
  */
 function receiveChannelCallback(event) {
     sendChannel = event.channel;
+    // The user may have entered Controller Only before the data channel
+    // opened, or stayed in the touch view through a peer reconnection.
+    function connected() {
+        if( sendChannel === event.channel && document.querySelector(".black-background.controller-only") ) {
+            sendControllerOnly(true);
+        }
+    }
+    if( sendChannel.readyState === "open" ) connected();
+    else sendChannel.onopen = connected;
+}
+
+function sendControllerOnly(enabled) {
+    if( sendChannel && sendChannel.readyState === "open" ) {
+        sendChannel.send(JSON.stringify({path: "/screencast/controller-only", body: enabled}));
+    }
 }
 
 /**
  * Handle receiving a message.
  * param {Object} event - An event with the data we need.
  */
-function handleReceiveMessage(event, peerId) {
+function handleReceiveMessage(event, peer) {
+    if( !peerConnections.includes(peer) ) return;
     var data = JSON.parse(event.data);
-    guystationPerform(data.path, data.body, peerId);
+    if( data.path === "/screencast/controller-only" ) {
+        if( typeof data.body === "boolean" ) setControllerOnly(peer, data.body);
+        return;
+    }
+    guystationPerform(data.path, data.body, peer.id);
+}
+
+// Detach only this viewer's senders, never stop the shared capture tracks.
+// Serializing replacements keeps a quick exit from leaving the preview paused.
+function setControllerOnly(peer, enabled) {
+    if( !peer.mediaSenders ) {
+        peer.mediaSenders = peer.peerConnection.getSenders().map(sender => ({sender, track: sender.track}));
+    }
+    peer.mediaUpdate = (peer.mediaUpdate || Promise.resolve()).then(async function() {
+        if( !peerConnections.includes(peer) ) return;
+        await Promise.all(peer.mediaSenders.map(({sender, track}) => sender.replaceTrack(enabled ? null : track)));
+        if( !enabled && peer.scale && peerConnections.includes(peer) ) await setScaleDownBy(peer.id, peer.scale);
+    }).catch(errorHandler);
+    return peer.mediaUpdate;
 }
 
 // Direct touch and pointer events normally use the socket. Never fall back to TV input
