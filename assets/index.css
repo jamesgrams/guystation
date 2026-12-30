@@ -446,14 +446,14 @@ body:not(.bookshelf-mode) #time {
 
 #mirror-picker [hidden], #mirror-viewer [hidden] { display: none; }
 #messaging-form #cast-screen.casting svg { color: #eb5454; }
-#mirror-picker, #mirror-invite {
+#mirror-picker, #mirror-invite, #pip-invite {
     width: min(510px, 100vw);
     box-sizing: border-box;
     padding: clamp(16px, 4vw, 24px);
     text-align: left;
     font-size: clamp(20px, 4.8vw, 24px);
 }
-#mirror-picker h2, #mirror-invite h2 { margin: 0 0 16px; }
+#mirror-picker h2, #mirror-invite h2, #pip-invite h2 { margin: 0 0 16px; }
 #mirror-picker small { display: block; clear: both; font-size: .75em; color: #ccc; margin-top: 14px; }
 #mirror-picker .youtube-cast { border-top: 1px solid #555; padding-top: 10px; margin-top: 22px; }
 #mirror-picker .youtube-cast small { margin-top: 4px; }
@@ -476,7 +476,7 @@ body:not(.bookshelf-mode) #time {
     flex-grow: 1;
     max-width: 100%;
 }
-#mirror-picker p, #mirror-invite p {
+#mirror-picker p, #mirror-invite p, #pip-invite p {
     margin: 16px 0 20px;
     color: #ccc;
     font-size: .92em;
@@ -2158,6 +2158,78 @@ body {
     #joypad-config-form .systems-checkboxes label { padding: 4px 1px; }
 }
 
+#pip-form {
+    width: min(520px, 94vw);
+    box-sizing: border-box;
+    font-size: clamp(19px, 5vw, 24px);
+}
+#pip-form > label, #pip-form .pip-sound, #pip-form .pip-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 0;
+}
+#pip-form > label > span { width: 80px; flex: none; }
+#pip-form > label > :is(select, input) { min-width: 0; width: 100%; font: inherit; padding: 8px; }
+#pip-form .pip-sound { justify-content: space-between; flex-wrap: wrap; margin: 10px 0; clear: both; }
+#pip-form .pip-sound label { display: flex; align-items: center; gap: 8px; padding: 0; }
+#pip-form .pip-source { width: auto; padding-inline: 18px; margin-bottom: 12px; }
+#pip-form .pip-actions button { margin: 0; flex: 1; width: auto; }
+#pip-form .pip-actions button:first-child { color: white; background: #383838; }
+#pip-form button:disabled { opacity: .45; cursor: default; }
+#pip-status { margin: 0 0 8px; color: #ccc; font-size: .85em; overflow-wrap: anywhere; }
+#pip-status:empty { display: none; }
+#device-pip {
+    position: fixed;
+    inset: auto 14px 14px auto;
+    --pip-width: min(420px, max(240px, 28vw), 90vw, 78vh);
+    width: var(--pip-width);
+    height: auto;
+    aspect-ratio: 16/9;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 12px;
+    background: black;
+    color: white;
+    box-shadow: 0 6px 28px #0009, 0 0 0 1px #ffffff38;
+    overflow: hidden;
+    z-index: 1001;
+    touch-action: none;
+}
+#device-pip.moved {
+    inset: clamp(0px, var(--pip-y), 100% - var(--pip-width) * 9 / 16) auto
+        auto clamp(0px, var(--pip-x), 100% - var(--pip-width));
+}
+#device-pip.expanded {
+    inset: 0 !important;
+    width: 100%;
+    height: 100%;
+    border-radius: 0;
+}
+#device-pip video { display: block; width: 100%; height: 100%; object-fit: contain; cursor: move; }
+#device-pip.expanded video { cursor: default; }
+#device-pip span { position: absolute; inset: 35% 0 auto; text-align: center; font-size: 20px; cursor: pointer; }
+#device-pip div {
+    position: absolute;
+    inset: auto 0 0;
+    display: flex;
+    justify-content: space-evenly;
+    background: linear-gradient(transparent, #000d);
+    padding: 8px 0 2px;
+    transition: opacity .2s;
+}
+#device-pip button {
+    width: min(19%, 50px);
+    height: 42px;
+    background: transparent;
+    color: white;
+    font-size: 18px;
+    border: none;
+    cursor: pointer;
+    text-shadow: 0 1px 4px black;
+}
+#device-pip.idle div:not(:focus-within):not(:hover) { opacity: 0; pointer-events: none; }
 #pip-form .pip-controls {
     text-align: center;
     clear: both;
@@ -2165,6 +2237,7 @@ body {
 
 #pip-form .pip-controls button {
     float: none !important;
+    max-width: 26%;
     margin: 10px 5px 0 5px !important;
 }
 

@@ -6,6 +6,7 @@ const {execFile} = require("child_process");
 const {promisify} = require("util");
 const {captureShadow, timeout} = require("./shadow-desktop");
 const {createShadowTabInput} = require("./shadow-tab-input");
+const {createPipVideo} = require("./pip-video");
 const run = promisify(execFile);
 const wait = promisify(setTimeout);
 const nonce = () => randomBytes(16).toString("hex");
@@ -100,7 +101,7 @@ async function openWindow(browser, title, windows, closed, relay = false) {
 
 // Keep links in the captured window. A new foreground tab would otherwise
 // steal focus from the TV, and the viewer would still see the previous tab.
-function preparePage() {
+function preparePage(pip) {
     Object.defineProperty(navigator, "getGamepads", {value: () => []});
     // Native fullscreen activates the captured window on the TV. Put the
     // player in the tab's own top layer, keeping its DOM and playback intact.
@@ -108,7 +109,9 @@ function preparePage() {
     document.addEventListener("loadstart", ({target}) => {
         if (target instanceof HTMLVideoElement) {
             target.controlsList.add("nofullscreen");
-            target.disablePictureInPicture = true;
+            // The PiP selector checks the site's own opt-out and Permissions
+            // Policy. Never apply our normal shadow opt-out to that player.
+            if (!pip) target.disablePictureInPicture = true;
         }
     }, true);
     let full = null;
@@ -139,6 +142,8 @@ function preparePage() {
         if (full === this) return;
         if (full) await exit();
         if (this !== document.documentElement && !this.hasAttribute("popover")) {
+            const root = this.getRootNode();
+            if (root instanceof ShadowRoot && !root.adoptedStyleSheets.includes(style)) root.adoptedStyleSheets.push(style);
             this.setAttribute("data-gs-shadow-full", "");
             if (this.showPopover) {
                 this.setAttribute("popover", "manual");
@@ -147,6 +152,21 @@ function preparePage() {
         }
         full = this;
         changed(this);
+    }
+    if (pip) {
+        // Never open a native PiP or fullscreen window on the TV. The viewer
+        // sees this tab's top layer through its isolated audio/video stream.
+        HTMLVideoElement.prototype.requestPictureInPicture = async () => {
+            throw new DOMException("Captured tab", "NotAllowedError");
+        };
+        Object.defineProperty(document, "presentCapturedVideo", {value: async el => {
+            if (el instanceof HTMLVideoElement) {
+                el.controls = false;
+                el.style.setProperty("object-fit", "contain", "important");
+                el.style.setProperty("background", "black", "important");
+            }
+            await enter.call(el);
+        }});
     }
     for (const key of ["fullscreenElement", "webkitFullscreenElement", "webkitCurrentFullScreenElement"]) {
         Object.defineProperty(document, key, {get: () => full && full.isConnected ? full : null});
@@ -189,7 +209,7 @@ async function pauseMedia(page, pause) {
 function startShadowBrowser(browser) {
     const worker = new EventEmitter();
     const windows = new Set();
-    let game, sender, cdp, controls, paused = false, watching = false, closing;
+    let game, sender, cdp, controls, player, pip = false, paused = false, watching = false, closing;
     let queue = Promise.resolve();
     worker.connected = true;
     function notify(type, data) {
@@ -199,7 +219,9 @@ function startShadowBrowser(browser) {
         if (closing) return closing;
         worker.connected = false;
         closing = Promise.resolve().then(async () => {
-            if (error) worker.emit("message", {type: "ended", data: error.message});
+            if (error) worker.emit("message", {type: "ended", data: pip ?
+                error.userMessage || "Couldn’t open or stream this video. Check the link and try again." : error.message});
+            if (player) await timeout(player.dispose(), 500, "Releasing player").catch(() => {});
             if (controls) await timeout(controls.close(), 500, "Releasing controls").catch(() => {});
             // Close the player before ending tab audio capture.
             for (const page of windows) {
@@ -261,6 +283,7 @@ function startShadowBrowser(browser) {
         await game.evaluate(title => { document.title = title; }, title);
     }
     async function launch(spec) {
+        pip = spec.pip === true;
         await selectTab(browser, async () => {
             if (closing) return;
             // Retire even a failed or cancelled picker before the next
@@ -269,9 +292,16 @@ function startShadowBrowser(browser) {
             catch (error) { await close(error); }
         });
         if (closing) return;
-        await game.evaluateOnNewDocument(preparePage);
+        await game.evaluateOnNewDocument(preparePage, pip);
         await game.goto(spec.siteUrl, {waitUntil: "domcontentloaded", timeout: 25000});
         if (closing) return;
+        if (pip) {
+            if (Array.isArray(spec.script)) await script(spec.script);
+            if (closing) return;
+            player = createPipVideo(game, el => el.ownerDocument.presentCapturedVideo(el));
+            await player.start();
+            return notify("ready");
+        }
         let stickPointer = false;
         controls = createShadowTabInput({page: game, onError: close, onHome: () => notify("home"),
             onPointer(point, relative) {
@@ -285,6 +315,10 @@ function startShadowBrowser(browser) {
     async function handle({type, data}) {
         if (closing) return;
         if (type === "launch") return launch(data);
+        if (pip && type !== "watch" && type !== "signal") {
+            if (type === "pip-control" && (data === "play" || data === "pause")) await player.run(data);
+            return;
+        }
         if (type === "watch") {
             watching = true;
             // The captured renderer must be running to produce its first frame.

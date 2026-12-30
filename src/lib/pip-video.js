@@ -1,12 +1,12 @@
 // Each browser operation runs in the document that owns the video. The top
 // document can report the shadow host or iframe as its fullscreen element.
-function collectPlayers() {
+function collectPlayers(framesOnly = false) {
     const elements = [];
     const roots = [document];
     for (const root of roots) {
         for (const el of root.querySelectorAll("*")) {
             if (el.shadowRoot) roots.push(el.shadowRoot);
-            if (["VIDEO", "IFRAME", "FRAME"].includes(el.tagName)) elements.push(el);
+            if (el.tagName === "IFRAME" || el.tagName === "FRAME" || (!framesOnly && el.tagName === "VIDEO")) elements.push(el);
         }
     }
     return elements;
@@ -49,6 +49,28 @@ function measurePlayer(el, availableArea) {
 
 async function release(handle) {
     if (handle) await handle.dispose().catch(() => {});
+}
+
+// A captured tab needs the video and its containing frames to fill the
+// viewport. Resolve each iframe in its parent, even across different origins.
+async function presentInTab(video, frame, present) {
+    for (let parent; (parent = frame.parentFrame()); frame = parent) {
+        const list = await parent.evaluateHandle(collectPlayers, true);
+        let elements;
+        try {
+            elements = await list.getProperties();
+            for (const el of elements.values()) {
+                if (await el.contentFrame().catch(() => null) === frame) {
+                    await el.evaluate(present);
+                    break;
+                }
+            }
+        } finally {
+            await release(list);
+            if (elements) await Promise.all(Array.from(elements.values(), release));
+        }
+    }
+    await video.evaluate(present);
 }
 
 async function findVideo(page, deadline) {
@@ -176,8 +198,10 @@ function fail(code) {
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-function createPipVideo(page) {
-    let selected, mode, disposed = false;
+// A captured tab supplies its own presentation step. It shares the normal
+// player discovery, permissions, playback checks and replacement handling.
+function createPipVideo(page, present) {
+    let selected, selectedFrame, mode, disposed = false;
 
     async function select(timeout, allowLoad) {
         const start = Date.now(), deadline = start + timeout;
@@ -195,6 +219,7 @@ function createPipVideo(page) {
                         if (blocked) { await release(el); fail("blocked"); }
                         const previous = selected;
                         selected = el;
+                        selectedFrame = frame;
                         await release(previous);
                         return;
                     }
@@ -237,7 +262,11 @@ function createPipVideo(page) {
             else if (!attached && mode && (action === "play" || action === "pause")) actions = [mode, action];
             let result;
             for (const next of actions) {
-                result = await target.evaluate(control, next, Math.max(1, deadline - Date.now())).catch(() => "missing");
+                if (next === "pip" && present) {
+                    result = await presentInTab(target, selectedFrame, present).catch(() => "missing");
+                } else {
+                    result = await target.evaluate(control, next, Math.max(1, deadline - Date.now())).catch(() => "missing");
+                }
                 if (result) break;
                 if (next === "pip") mode = "pip";
                 else if (next === "fullscreen") mode = "fullscreen";
@@ -246,6 +275,7 @@ function createPipVideo(page) {
             if (result !== "missing") fail(result);
             const stale = selected;
             selected = null;
+            selectedFrame = null;
             await release(stale);
         }
         fail("missing");
@@ -258,6 +288,7 @@ function createPipVideo(page) {
             disposed = true;
             const stale = selected;
             selected = null;
+            selectedFrame = null;
             await release(stale);
         }
     };

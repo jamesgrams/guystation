@@ -1136,6 +1136,7 @@ function load() {
         // Preserve HTTP authentication on the public proxy's signaling port.
         socket = io.connect(window.location.protocol + "//" + window.location.hostname + ":3000", {withCredentials: true});
         if( window.screenMirror ) window.screenMirror.attach(socket);
+        if( window.devicePip ) window.devicePip.attach(socket);
         watchScreencastSpeed();
         socket.on("switch2-controller-active", setSwitch2ScreencastActive);
         socket.on("shadow-systems", function(systems) { shadowSystems = new Set(systems); });
@@ -8489,160 +8490,97 @@ function displaySettings() {
  * Display picture in picture.
  */
 function displayPictureInPicture() {
-    var pipBookmark = null;
+    const form = document.createElement("div");
+    form.id = "pip-form";
+    form.appendChild(createFormTitle("Picture in Picture"));
+    const target = createMenu("tv", [], "pip-destination", "PiP To");
+    const destination = target.querySelector("select");
+    destination.add(new Option("GuyStation TV", "tv"));
+    form.appendChild(target);
 
-    var form = document.createElement("div");
-    form.appendChild( createFormTitle("Picture in Picture") );
-    form.setAttribute("id", "pip-form");
-    
-    var pipUrlInput = createInput(null, "pip-url-input", "URL: ");
-    var pipInputElement = pipUrlInput.querySelector("input");
-    pipInputElement.oninput = function() { pipBookmark = null; };
-    pipInputElement.onchange = pipInputElement.oninput;
-    form.appendChild( pipUrlInput );
+    const field = createInput(null, "pip-url-input", "URL");
+    const input = field.querySelector("input");
+    let bookmark;
+    input.oninput = () => { bookmark = null; };
+    form.appendChild(field);
 
-    var selectedGame = document.querySelector(".system.selected .game.selected:not([data-status]):not([data-is-folder])");
-    var selected = selectedGame && getSelectedValues();
-    var useButton;
+    const row = document.querySelector(".system.selected .game.selected:not([data-status]):not([data-is-folder])");
+    const selected = row && getSelectedValues();
     if( selected && (selected.system === "browser" || selected.system === "media") ) {
-        var entry = getGamesInFolder(selected.parents, selected.system, true)[selected.game];
-        if( selected.system === "browser" && entry && entry.siteUrl ) {
-            useButton = createButton("Use Browser", function() {
+        const {system, game, parents} = selected;
+        const entry = getGamesInFolder(parents, system, true)[game];
+        const browser = system === "browser";
+        if( entry && (browser ? entry.siteUrl : entry.rom) ) {
+            const mediaPath = () => "/" + ["systems", system, "games", ...parents, game, entry.rom].map(encodeURIComponent).join("/");
+            const url = () => browser ? entry.siteUrl :
+                (destination.value === "tv" ? location.protocol + "//localhost" : location.origin) + mediaPath();
+            const use = createButton(browser ? "Use Browser" : "Use Media", function() {
                 if( this.classList.contains("inactive") ) return;
-                pipInputElement.value = entry.siteUrl;
-                pipBookmark = entry;
-                applyPip();
+                input.value = url();
+                bookmark = {system, game, parents, entry, url: input.value};
+                if( browser ) apply();
             });
-        } else if( selected.system === "media" && entry && entry.rom ) {
-            useButton = createButton("Use Media", function() {
-                if( this.classList.contains("inactive") ) return;
-                pipInputElement.value = window.location.protocol + "//localhost/" + ["systems", selected.system, "games"]
-                    .concat(selected.parents, selected.game, entry.rom).map(encodeURIComponent).join("/");
+            use.className = "pip-source";
+            form.appendChild(use);
+            destination.addEventListener("change", () => {
+                if( bookmark && input.value === bookmark.url ) input.value = bookmark.url = url();
             });
         }
     }
-    if( useButton ) {
-        form.appendChild(useButton);
-        var buttonBreak = document.createElement("div");
-        buttonBreak.classList.add("break");
-        buttonBreak.classList.add("clear");
-        form.appendChild(buttonBreak);
+
+    const sound = document.createElement("div");
+    const game = createInput(true, "pip-mute-game-input", "Mute Game", "radio");
+    const video = createInput(false, "pip-mute-video-input", "Mute Video", "radio");
+    const gameInput = game.querySelector("input");
+    gameInput.name = video.querySelector("input").name = "pip-radio";
+    sound.className = "pip-sound";
+    sound.append(game, video);
+    form.appendChild(sound);
+
+    // Only the explicit TV destination can use the station-wide PiP endpoints.
+    function command(action, label, payload = {}) {
+        if( form.querySelector("button.inactive") ) return;
+        if( destination.value !== "tv" ) {
+            let source;
+            if( action === "start" ) {
+                const {system, game, parents} = bookmark || {};
+                source = bookmark && input.value === bookmark.url ? {system, game, parents} : {url: input.value.trim()};
+            }
+            return window.devicePip.send(destination.value, action, source, payload.muteMode);
+        }
+        const url = action === "mute" ? "/mute-mode" : "/pip/" + action;
+        form.querySelectorAll("button").forEach(button => button.classList.add("inactive"));
+        makeRequest("POST", url, payload,
+            text => standardSuccess(text, label, null, null, null, null, null, null, true), standardFailure);
     }
 
-    var muteGame = createInput(null, "pip-mute-game-input", "Mute Game", "radio");
-    muteGame.classList.add("inline");
-    var muteGameInput = muteGame.querySelector("input");
-    muteGameInput.setAttribute("name","pip-radio");
-    muteGameInput.setAttribute("checked","checked");
-    var muteVideo = createInput(null, "pip-mute-video-input", "Mute Video", "radio");
-    muteVideo.classList.add("inline");
-    muteVideo.querySelector("input").setAttribute("name","pip-radio");
-    form.appendChild(muteGame);
-    form.appendChild(muteVideo);
-
-    var stopBreak = document.createElement("div");
-    stopBreak.classList.add("break");
-    form.appendChild(stopBreak);
-
-    function applyPip() {
-        if( applyButton.classList.contains("inactive") ) return;
-        form.querySelectorAll("button").forEach( function(el) { el.classList.add("inactive") } );
-        
-        var muteMode = muteGameInput.checked ? "game" : "browser";
-        var url = pipInputElement.value;
-        if( url ) {
-            makeRequest( "POST", "/pip/start", {
-                url: url,
-                muteMode: muteMode,
-                script: pipBookmark && url === pipBookmark.siteUrl ? pipBookmark.script || null : null
-            },
-            // don't close pip modal when working with it, since often multiple operations will be done,
-            // or we'll want to leave it up on the phone so we can change videos.
-            function( responseText ) { standardSuccess(responseText, "PIP enabled", null, null, null, null, null, null, true) },
-            function( responseText ) { 
-                standardFailure( responseText );
-                form.querySelectorAll("button").forEach( function(el) { el.classList.remove("inactive") } );
-            } );
-        }
-        else {
-            makeRequest( "POST", "/mute-mode", {
-                muteMode: muteMode
-            },
-            function( responseText ) { standardSuccess(responseText, "Mute change made", null, null, null, null, null, null, true) },
-            function( responseText ) { 
-                standardFailure( responseText );
-                form.querySelectorAll("button").forEach( function(el) { el.classList.remove("inactive") } );
-            } );
-        }
-
+    function apply() {
+        const muteMode = gameInput.checked ? "game" : "browser";
+        const url = input.value;
+        if( !url.trim() ) return command("mute", "Mute change made", {muteMode});
+        const script = bookmark && bookmark.system === "browser" && url === bookmark.url ? bookmark.entry.script : null;
+        command("start", "PIP enabled", {url, muteMode, script: script || null});
     }
-    var applyButton = createButton("Apply", applyPip);
-    form.appendChild(applyButton);
-    form.appendChild( createButton("Stop", function() {
-        if( this.classList.contains("inactive") ) return;
-        form.querySelectorAll("button").forEach( function(el) { el.classList.add("inactive") } );
-        
-        makeRequest( "POST", "/pip/stop", {},
-            function( responseText ) { standardSuccess(responseText, "PIP disabled", null, null, null, null, null, null, true) },
-            function( responseText ) { 
-                standardFailure( responseText );
-                form.querySelectorAll("button").forEach( function(el) { el.classList.remove("inactive") } );
-            }
-        );
-
-    } ) );
-    
-    var pipControls = document.createElement("div");
-    pipControls.classList.add("pip-controls");
-
-    var pauseButton = createButton('<i class="fas fa-pause"></i>', function() {
-        if( this.classList.contains("inactive") ) return;
-        form.querySelectorAll("button").forEach( function(el) { el.classList.add("inactive") } );
-        
-        makeRequest( "POST", "/pip/pause", {},
-            function( responseText ) { standardSuccess(responseText, "PIP paused", null, null, null, null, null, null, true) },
-            function( responseText ) { 
-                standardFailure( responseText );
-                form.querySelectorAll("button").forEach( function(el) { el.classList.remove("inactive") } );
-            }
-        );
-    } );
-    pauseButton.setAttribute("id","pause-pip");
-    pipControls.appendChild( pauseButton );
-
-    var toggleFsButton = createButton('<i class="fas fa-expand"></i>', function() {
-        if( this.classList.contains("inactive") ) return;
-        form.querySelectorAll("button").forEach( function(el) { el.classList.add("inactive") } );
-        
-        makeRequest( "POST", "/pip/fullscreen", {},
-            function( responseText ) { standardSuccess(responseText, "PIP fullscreen toggled", null, null, null, null, null, null, true) },
-            function( responseText ) { 
-                standardFailure( responseText );
-                form.querySelectorAll("button").forEach( function(el) { el.classList.remove("inactive") } );
-            }
-        );
-    } );
-    toggleFsButton.setAttribute("id","toggle-fs-pip");
-    pipControls.appendChild( toggleFsButton );
-
-    var playButton = createButton('<i class="fas fa-play"></i>', function() {
-        if( this.classList.contains("inactive") ) return;
-        form.querySelectorAll("button").forEach( function(el) { el.classList.add("inactive") } );
-        
-        makeRequest( "POST", "/pip/play", {},
-            function( responseText ) { standardSuccess(responseText, "PIP started", null, null, null, null, null, null, true) },
-            function( responseText ) { 
-                standardFailure( responseText );
-                form.querySelectorAll("button").forEach( function(el) { el.classList.remove("inactive") } );
-            }
-        );
-    } );
-    playButton.setAttribute("id","play-pip");
-    pipControls.appendChild( playButton );
-
-    form.appendChild(pipControls);
-
-    launchModal( form );
+    const actions = document.createElement("div");
+    actions.className = "pip-actions";
+    actions.append(createButton("Stop", () => command("stop", "PIP disabled")), createButton("Apply", apply));
+    form.appendChild(actions);
+    const controls = document.createElement("div");
+    controls.className = "pip-controls";
+    for( const [action, id, icon, title, label] of [
+        ["pause", "pause-pip", "pause", "Pause", "PIP paused"],
+        ["fullscreen", "toggle-fs-pip", "expand", "Toggle Fullscreen", "PIP fullscreen toggled"],
+        ["play", "play-pip", "play", "Play", "PIP started"]
+    ] ) {
+        const button = createButton('<i class="fas fa-' + icon + '"></i>', () => command(action, label));
+        button.id = id;
+        button.title = title;
+        button.setAttribute("aria-label", title);
+        controls.appendChild(button);
+    }
+    form.appendChild(controls);
+    const unbind = window.devicePip && window.devicePip.bind(form, destination);
+    launchModal(form, unbind);
 }
 
 function displayQuickResume() {

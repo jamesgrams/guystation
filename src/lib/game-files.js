@@ -185,7 +185,13 @@ async function ensureVbamSaveOverrides(directory) {
 // selected save and screenshot destinations differ between desktops.
 function emulatorArguments(metadata, launchRom, gameDir, saveDir, screenshotsDir) {
     const args = [];
-    const rom = metadata.romOnly ? launchRom.name : launchRom.location;
+    let rom = metadata.romOnly ? launchRom.name : launchRom.location;
+    if (metadata.romOnly && path.basename(metadata.command || "") === "dosbox" && path.dirname(rom) !== ".") {
+        // DOSBox runs the final -c command on its mounted C: drive. A
+        // nested executable needs its own working directory for data files.
+        gameDir = path.dirname(launchRom.location);
+        rom = path.basename(rom);
+    }
     for (const [flag, separator, value] of [
         [metadata.saveDirFlag, metadata.saveDirArgType, saveDir],
         [metadata.screenshotsDirFlag, metadata.screenshotsDirArgType, screenshotsDir + path.sep]

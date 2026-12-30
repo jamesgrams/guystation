@@ -84,6 +84,9 @@ DEP_BLASTEM="libglew-dev"
 DEP_64="$DEP_GENERAL $DEP_FCEUX $DEP_DESMUME $DEP_VBAM $DEP_MUPEN $DEP_DOLPHIN $DEP_CITRA $DEP_PPSSPP $DEP_SNES9X $DEP_BLASTEM"
 sudo apt-get -y install $DEP_64
 
+# Use standalone Media download tools alongside the station's Node 12 runtime.
+sh "$HOME/guystation/scripts/install-youtube.sh" || exit 1
+
 # Both setup types install the PlayStation frontend and configure Steam for the desktop user.
 sh "$HOME/guystation/scripts/install-ps1.sh" || exit 1
 bash "$HOME/guystation/scripts/install-steam.sh" || exit 1
@@ -251,8 +254,8 @@ sudo apt install -y ./libfaudio0_19.07-0~bionic_i386.deb
 rm ./libfaudio0_19.07-0~bionic_amd64.deb
 rm ./libfaudio0_19.07-0~bionic_i386.deb
 sudo apt install -y --install-recommends winehq-stable
-sudo rm -rf ~/.wine || true
-sudo mkdir ~/.wine
+# Keep existing games, saves and Wine settings when re-running setup.
+sudo mkdir -p "$HOME/.wine"
 
 # Return to the home directory
 cd ~

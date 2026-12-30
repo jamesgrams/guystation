@@ -18,6 +18,7 @@ const saveHistory = require("./lib/save-history");
 const quickResume = require("./lib/quick-resume");
 const {startShadowBrowser, isShadowTarget, tabCaptureFlag, createStationPage} = require("./lib/shadow-browser");
 const {createMediaPreviews} = require("./lib/media-previews");
+const {preparePcInstaller} = require("./lib/pc-installer");
 const {createPipVideo} = require("./lib/pip-video");
 const {createSwitch2Stream} = require("./lib/switch2-stream");
 const {createTvRemoteRouter, controlBrowserMedia, navigationKeys, remoteGameKeyArgs, remotePointerWindow} = require("./lib/tv-remotes");
@@ -30,7 +31,8 @@ const util = require('util');
 const exec = util.promisify(proc.exec);
 const execFile = util.promisify(proc.execFile);
 const path = require('path');
-const {pipeline} = require('stream');
+const {downloadUrl, downloadFile} = require("./lib/game-download");
+const {isYoutubeUrl, downloadYoutube} = require("./lib/youtube-download");
 const os = require('os');
 const headlessSession = process.env.GUYSTATION_HEADLESS === "1";
 const desktopAccount = headlessSession
@@ -45,7 +47,10 @@ const multer = require('multer');
 const upload = multer({ dest: '/tmp/', defParamCharset: 'utf8' });
 // IO Sockets server for screen
 const server = require('http').createServer();
-const io = require('./lib/socket-server')(server);
+const io = require('./lib/socket-server')(server, {
+    resolvePip: resolveDevicePip,
+    pipWorker: () => startShadowBrowser(browser)
+});
 const axios = require('axios');
 const robot = require("../node_modules/.guystation/screencast-pointer.node");
 const {moveRelativePointer} = robot;
@@ -54,10 +59,7 @@ const ioctl = require("ioctl");
 const uinput = require("./lib/uinput");
 const ScreencastInputQueue = require("./lib/screencast-input");
 const uinputStructs = require("./lib/uinput_structs");
-const youtubedl = require('ytdl-core');
-const urlLib = require('url');
 const isBinaryFile = require("isbinaryfile").isBinaryFile;
-const validUrl = require("valid-url");
 const {
     translateEzKey, updateCitraStick, setDesmumeControls, setMupenDirection,
     mupenPorts, updateMupenDevices, setPcsxrControls, releaseVbamShortcut
@@ -75,7 +77,6 @@ const generatePpssppControllersMap = require("./lib/ppssppmap").generateControll
 const Porcupine = require("@picovoice/porcupine-node");
 const recorder = require("node-record-lpcm16");
 const hash = require("object-hash");
-const miniget = require('miniget');
 
 const PORT = 8080;
 const SOCKETS_PORT = 3000;
@@ -123,7 +124,6 @@ const MAX_ACTIVATE_TRIES = 30;
 // Retry ten times in the first second, then once a second as before.
 const STARTUP_ACTIVATE_TRIES = MAX_ACTIVATE_TRIES + 9;
 const FOCUS_CHROMIUM_COMMAND = "wmctrl -a 'Chrom'";
-const TMP_ROM_LOCATION = "/tmp/tmprom";
 const NAND_ROM_FILE_PLACEHOLDER = "ROM_FILE_PLACEHOLDER";
 const BROWSER = "browser";
 const MEDIA = "media";
@@ -249,7 +249,6 @@ const SET_CARD_PROFILE_COMMAND = "pacmd set-card-profile ";
 const CARD_PROFILE_OFF = " off";
 const GOOGLE_CHROME_AUDIO_IDENTIFIER = "google-chrome";
 const PACMD_PREFIX = headlessSession ? "" : 'export PULSE_RUNTIME_PATH="/run/user/$(id --user $(logname))/pulse/" && sudo -u $(logname) -E ';
-const DOWNLOAD_ROM_PREFIX = "/tmp/download_rom_";
 const STATUS_DOWNLOADING = "downloading";
 const STATUS_ROM_FAILED = "failed";
 const STRING_TYPE = "string";
@@ -257,7 +256,6 @@ const OBJECT_TYPE = "object";
 const CHROMIUM_ARG = "--chromium";
 const SAMBA_FLAG = "--smb";
 const REQUEST_LOCKED_CHECK_TIME = 100;
-const UPDATE_PERCENT_MINIMUM = 1;
 const RELOAD_MENU_PAGE_INTERVAL = 14400000; // 4 hours
 const RELOAD_MENU_PAGE_MORE_TIME_NEEDED = 600000; // 10 minutes
 const BROWSE_SCRIPT_INTERVAL = 3000;
@@ -310,8 +308,6 @@ const browserGamepadScript = `(${startBrowserGamepadCursor})(${require("../asset
     ${JSON.stringify(fs.readFileSync(path.join(__dirname, "../assets/pad-keyboard.css"), "utf8"))},
     ${browserTextTarget}, ${JSON.stringify(GOOGLE_SEARCH_URL)})`;
 const SIGTERM = 'SIGTERM';
-const INSTALLSHIELD = "InstallShield Installation Information";
-const COMMON_FILES = "Common Files";
 const UPDATE_PLAYTIME_INTERVAL = 60000; // 1 minute
 const VOICE_KEYWORDS = ["bumblebee"];
 const VOICE_SENSITIVITIES = VOICE_KEYWORDS.map( el => 0.75 );
@@ -506,8 +502,7 @@ let needToRefocusGame = false;
 let gamepadFileDescriptors = [];
 let properEmulatorResolution = null;
 let fullscreenCheckTimer = null;
-let pcChangeLoop = null;
-let pcChangeClear = null;
+let pcInstaller;
 let ensureMuteTimeout = null;
 let mutePulseOptions;
 let muteSubscription = null;
@@ -524,7 +519,6 @@ let expressStatic = null;
 let expressDynamic = null;
 let socketsServer = null;
 let localTvGamepads;
-let pcUnpacking = false;
 let streamIsFetching = false;
 const screencastInputQueues = new Map();
 const screencastMenuEscapes = new Set();
@@ -545,10 +539,7 @@ if( sambaIndex != -1 ) {
     sambaUrl = process.argv[sambaIndex+1];
 }
 
-const PC_WATCH_FOLDERS = [
-    path.join(desktopHome, ".wine/drive_c/Program Files"),
-    path.join(desktopHome, ".wine/drive_c/Program Files (x86)"),
-];
+const WINE_PREFIX = path.resolve(process.env.WINEPREFIX || path.join(desktopHome, ".wine"));
 const VOICE_KEYWORD_PATHS = [path.join(desktopHome, "guystation/helper/bumblebee.ppn")];
 
 let messages = [];
@@ -1013,49 +1004,37 @@ app.delete("/save", async function(request, response) {
     }
 });
 
-// Add a game
-app.post("/game", upload.single("file"), rejectProtectedEdit, async function(request, response) {
-    console.log("app serving /game (POST)");
-    if( ! requestLocked ) {
-        requestLocked = true;
-        try {
-            let errorMessage = await addGame( request.body.system, request.body.game, request.file ? request.file : request.body.file, JSON.parse(request.body.parents), request.body.isFolder, request.body.isPlaylist, JSON.parse(request.body.playlistItems) );
-            await getData(false, false, false, request.view);
-            requestLocked = false;
-            writeActionResponse( request, response, errorMessage );
+// Add or update a game. Only Multer can supply a temporary filesystem
+// path. The ordinary form field holds a URL or an existing path string.
+app.post("/game", upload.single("file"), rejectProtectedEdit, editGame);
+app.put("/game", upload.single("file"), rejectProtectedEdit, editGame);
+async function editGame(request, response) {
+    let ownsLock = false;
+    try {
+        if( requestLocked ) return writeLockedResponse(request, response);
+        const body = request.body;
+        const file = request.file || body.file;
+        if( !request.file && file != null && typeof file !== "string" ) {
+            return writeActionResponse(request, response, ERROR_MESSAGES.invalidFileName);
         }
-        catch(err) {
-            console.log(err);
-            requestLocked = false;
-            writeActionResponse( request, response, ERROR_MESSAGES.genericError );
-        }
+        const fields = [body.system, body.game, file, JSON.parse(body.parents),
+            body.isFolder, body.isPlaylist, JSON.parse(body.playlistItems)];
+        requestLocked = ownsLock = true;
+        const errorMessage = request.method === "POST" ? await addGame(...fields) :
+            await updateGame(body.oldSystem, body.oldGame, JSON.parse(body.oldParents), ...fields, body.romCandidate);
+        await getData(false, false, false, request.view);
+        writeActionResponse(request, response, errorMessage);
+    } catch(err) {
+        console.log(err);
+        writeActionResponse(request, response, ERROR_MESSAGES.genericError);
+    } finally {
+        if( ownsLock ) requestLocked = false;
+        // Finish processing even if the browser disconnects mid-import.
+        if( request.file ) await fsExtra.unlink(request.file.path).catch(err => {
+            if( err.code !== "ENOENT" ) console.warn("Could not clean up game upload", err.message);
+        });
     }
-    else {
-        writeLockedResponse( request, response );
-    }
-});
-
-// Update a game
-app.put("/game", upload.single("file"), rejectProtectedEdit, async function(request, response) {
-    console.log("app serving /game (PUT)");
-    if( ! requestLocked ) {
-        requestLocked = true;
-        try {
-            let errorMessage = await updateGame( request.body.oldSystem, request.body.oldGame, JSON.parse(request.body.oldParents), request.body.system, request.body.game, request.file ? request.file : request.body.file, JSON.parse(request.body.parents), request.body.isFolder, request.body.isPlaylist, JSON.parse(request.body.playlistItems), request.body.romCandidate );
-            await getData(false, false, false, request.view);
-            requestLocked = false;
-            writeActionResponse( request, response, errorMessage );
-        }
-        catch(err) {
-            console.log(err);
-            requestLocked = false;
-            writeActionResponse( request, response, ERROR_MESSAGES.genericError );
-        }
-    }
-    else {
-        writeLockedResponse( request, response );
-    }
-});
+}
 
 // Delete a game
 app.delete("/game", rejectProtectedEdit, async function(request, response) {
@@ -3215,10 +3194,12 @@ async function generateGames(system, games, parents=[], startup, noPlaying, view
 
             // this will only ever be for a real game - only things we want to save will be at this point
             if( startup && !sambaOn && gameData.status == STATUS_DOWNLOADING ) {
-                await updateGameMetaData( system, game, curParents, {
-                    status: STATUS_ROM_FAILED,
-                    percent: null
-                } );
+                // A replacement leaves the old ROM in place until the new file is complete.
+                const restored = gameData.rom && await fsExtra.pathExists(generateRomLocation(system, game, gameData.rom, curParents));
+                if( restored ) delete gameData.status;
+                else gameData.status = STATUS_ROM_FAILED;
+                delete gameData.percent;
+                await updateGameMetaData(system, game, curParents, {status: gameData.status || null, percent: null});
             }
         }
 
@@ -3580,6 +3561,36 @@ async function authorizeShadowPlayer(request, system) {
     return view;
 }
 
+// Device PiP never takes over the TV's PiP tab, focus or audio. Resolve
+// bookmarks on the station so playback scripts stay with the signed-in tab.
+async function resolveDevicePip(source) {
+    const invalid = () => {
+        const message = "Choose an available Browser or Media item, or enter an HTTP or HTTPS video page.";
+        throw Object.assign(new Error(message), {userMessage: message});
+    };
+    const system = source.url !== undefined ? BROWSER : source.system;
+    if( system !== BROWSER && system !== MEDIA ) invalid();
+    const view = await authorizeShadowPlayer(source, system);
+    let entry;
+    if( source.url === undefined ) {
+        const {game, parents} = source;
+        const validPart = name => typeof name === "string" && name && name !== "." && name !== ".." && !/[\/\0]/.test(name);
+        if( !Array.isArray(parents) || ![game, ...parents].every(validPart) ) invalid();
+        entry = getGameDictEntry(system, game, parents, view && view.systems);
+        if( !entry || entry.game !== game || entry.isFolder || entry.status ) invalid();
+        if( system === MEDIA ) {
+            if( !validPart(entry.rom) ) invalid();
+            const path = ["systems", MEDIA, "games", ...parents, game, entry.rom].map(encodeURIComponent).join("/");
+            return {kind: "video", url: "/" + path, title: entry.title || game};
+        }
+    }
+    let url;
+    try { url = new URL(entry ? entry.siteUrl : source.url); } catch (_) { invalid(); }
+    if( !/^https?:$/.test(url.protocol) || url.username || url.password || /\/stream\.html$/i.test(url.pathname) ) invalid();
+    return {kind: "browser", siteUrl: url.href, title: entry ? entry.title || entry.game : url.host,
+        script: entry && entry.script};
+}
+
 async function resolveShadowGame(item) {
     const {system, profileNames = [], gameProfiles = []} = item;
     let {game, parents, extension} = item;
@@ -3938,6 +3949,7 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
         if( system === SYSTEM_DOS || (system === SYSTEM_PC && !noGame) ) {
             env = { ...env, GUYSTATION_GAME_WINDOW: process.pid + "-" + Date.now() };
         }
+        if( system === SYSTEM_PC ) env = {...env, WINEPREFIX: WINE_PREFIX};
         if( system === SYSTEM_DOS ) {
             // Let the window manager fullscreen DOSBox. SDL 1.2's native fullscreen takes
             // an exclusive keyboard and mouse grab, including when the game regains focus.
@@ -4019,7 +4031,23 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
                     console.warn("Quick Resume unavailable:", err.message);
                 }
             }
-            currentEmulator = proc.spawn( command, arguments, {detached: true, stdio: 'ignore', env} );
+            const options = {detached: true, stdio: 'ignore', env};
+            if( system === SYSTEM_PC ) {
+                if( pcInstaller ) pcInstaller.stop();
+                pcInstaller = null;
+                // Installers often open additional files relative to their working directory.
+                if( launchRom ) options.cwd = path.dirname(launchRom.location);
+                if( gameDictEntry && (!gameDictEntry.installer || launchRom.name === gameDictEntry.installer) ) {
+                    // Take the snapshot before spawning. A fast installer may finish before the first poll.
+                    pcInstaller = await preparePcInstaller({
+                        prefix: WINE_PREFIX, game, entry: gameDictEntry,
+                        filename: generateGameMetaDataLocation(system, game, parents),
+                        interval: WATCH_FOLDERS_INTERVAL, refresh: () => getData()
+                    }).catch(err => console.warn("Couldn't monitor this Wine installation:", err.message));
+                }
+            }
+            currentEmulator = proc.spawn(command, arguments, options);
+            if( system === SYSTEM_PC && pcInstaller && currentEmulator.pid ) pcInstaller.start(currentEmulator);
             // A profile edit can hide this system before Quit. Keep the
             // emulator's shutdown behavior with the process that needs it.
             currentEmulator.killFirst = catalog[system].killFirst;
@@ -4080,16 +4108,6 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
         await startUpdatePlaytime();
         updateTwitchStream();
         await updateMute();
-
-        // PC, check for installation.
-        if( system === SYSTEM_PC && gameDictEntry && !gameDictEntry.installer ) {
-            try {
-                startPcChangeLoop();
-            }
-            catch(err) {
-                // ok - likely first time setup
-            }
-        }
 
         if( !noGame && (catalog[system].fullScreenButtons ) ) {
             activateTries = 1; // We know the program since we waited until we could full screen
@@ -4294,7 +4312,6 @@ async function blankCurrentGame() {
     stopLaunchCover();
     stopFullscreenChecks();
     if( currentEmulator && currentEmulator.speed ) currentEmulator.speed.stop();
-    pcChangeClear = setTimeout( () => clearInterval(pcChangeLoop), WATCH_FOLDERS_INTERVAL * 5); // stop looking for pc game changes - give some time to find installed files
 
     currentGame = null;
     currentSystem = null;
@@ -5115,289 +5132,263 @@ async function updateNandSymlinks( system, game, oldRomNandPath, parents, relaun
  * @param {string} system - The system the game is on.
  * @param {string} game - The game the ROM is for.
  * @param {Array<string>} parents - An array of parent folders for a game.
+ * @param {string} destinationSystem - Choose the new format before moving an updated game.
  * @returns {Promise<(boolean|string)>} An error message if there was an error, false if there was not.
  */
-async function saveUploadedRom( file, system, game, parents ) {
-    if( !file.originalname || !file.path ) {
-        return Promise.resolve(ERROR_MESSAGES.noFileInUpload);
-    }
-    let invalidFileName = isInvalidFileName(file.originalname);
-    if( invalidFileName ) return Promise.resolve(invalidFileName);
-    if( !(await fsExtra.exists(generateGameDir(system, game, parents)) ) ) {
-        return Promise.resolve(ERROR_MESSAGES.locationDoesNotExist);
-    }
-    let romLocation = generateRomLocation(system, game, file.originalname, parents);
-    await fsExtra.rename(file.path, romLocation);
+async function saveUploadedRom( file, system, game, parents, destinationSystem = system ) {
+    if( !file.originalname || !file.path ) return ERROR_MESSAGES.noFileInUpload;
+    const gameDir = generateGameDir(system, game, parents);
+    const name = file.originalname;
+    if( /[\\/\0]/.test(name) || name === "." || name === ".." || name.toLowerCase() === SAVES_DIR ||
+        isInvalidFileName(name.toLowerCase()) ) return ERROR_MESSAGES.invalidFileName;
+    if( file.size === 0 ) return "The uploaded game file is empty.";
+    if( !await fsExtra.pathExists(gameDir) ) return ERROR_MESSAGES.locationDoesNotExist;
 
-    await updateGameMetaData( system, game, parents, {rom: file.originalname, status: null} );
-    if( (system === SYSTEM_PC || system === SYSTEM_DOS) && !shouldNotExtract(file.originalname) ) { // PC games may be zipped as they require multiple files.
-        // Keep the original playable until we have a replacement installer.
-        pcUnpacking = true;
-        unpackGetLargestFile(romLocation, generateGameDir(system, game, parents)).then(async ({filename, candidates}) => {
-            if( !filename ) return;
-            await updateGameMetaData(system, game, parents, {rom: filename, romCandidates: candidates});
-            await fsExtra.unlink(romLocation);
-        }).catch(err => console.warn("Could not unpack uploaded game", err.message))
-            .finally(() => { pcUnpacking = false; });
-    }
-
-    return Promise.resolve(false);
-}
-
-/**
- * Download a rom.
- * @param {string} url - The url of the ROM. 
- * @param {string} system - The system to download the game for.
- * @param {string} game - The game the ROM is for.
- * @param {Array<string>} parents - An array of parent folders for a game.
- * @param {Function} callback - A callback function to run when the ROM finishes downloading.
- * @param {Promise} waitPromise - A promise to wait to resolve before running async.
- * @param {string} oldSystem - The old system name.
- * @param {string} oldGame - The old game name.
- * @param {Array<string>} parents - The old parents name.
- * @returns {Promise<(boolean|string)>} A promise containing an error message if there was an error, false if there was not.
- */
-async function downloadRom( url, system, game, parents, callback, waitPromise, oldSystem, oldGame, oldParents ) {
-    if( !validUrl.isUri(url) ) {
-        return Promise.resolve(ERROR_MESSAGES.invalidUrl);
+    // Stage on the destination volume. Keep the previous companion files
+    // until the complete replacement and its metadata have been installed.
+    const installed = [];
+    let stage, keepBackup = false;
+    async function install(source, target) {
+        const existing = await fsExtra.lstat(target).catch(err => {
+            if( err.code !== "ENOENT" ) throw err;
+        });
+        if( existing && existing.isDirectory() && (await fsExtra.lstat(source)).isDirectory() ) {
+            for( const child of await fsExtra.readdir(source) ) {
+                await install(path.join(source, child), path.join(target, child));
+            }
+            return;
+        }
+        if( existing && !existing.isFile() ) throw new Error("The game contains a conflicting folder or link.");
+        const backup = existing && path.join(stage, "old-" + installed.length);
+        if( backup ) await fsExtra.rename(target, backup);
+        installed.push({target, backup});
+        await fsExtra.rename(source, target);
     }
     try {
-        // Since this is synchronous, gameDictEntry will be updated when we call getData at the end of add/update.
-        // At this point, we haven't called getData yet, so we need to use the old names
-        await updateGameMetaData(oldSystem ? oldSystem : system, oldGame ? oldGame : game, oldParents ? oldParents : parents, {"status": STATUS_DOWNLOADING, "percent": 0});
-
-        downloadRomBackground( url, system, game, parents, callback, waitPromise );
-        return Promise.resolve(false);
+        stage = await fsExtra.mkdtemp(path.join(gameDir, ".guystation-upload-"));
+        let rom = name, romCandidates = null;
+        const archive = await gameArchiveType(file);
+        if( archive && destinationSystem !== SYSTEM_PS1 ) {
+            const bundle = destinationSystem === SYSTEM_PC || destinationSystem === SYSTEM_DOS;
+            const {root, filename, candidates} = await unpackGetLargestFile(file.path, path.join(stage, "files"), destinationSystem, archive);
+            rom = bundle ? filename : path.basename(filename);
+            if( bundle ) {
+                romCandidates = candidates;
+                for( const child of await fsExtra.readdir(root) ) {
+                    await install(path.join(root, child), path.join(gameDir, child));
+                }
+            } else await install(path.join(root, filename), path.join(gameDir, rom));
+        } else {
+            // The PS1 launcher opens the ZIP itself to resolve M3U/CUE tracks.
+            if( archive === "zip" && !/\.zip$/i.test(name) ) rom += ".zip";
+            // Multer and the library can reside on different filesystems.
+            // Complete any cross-device copy before replacing the old file.
+            const payload = path.join(stage, "payload");
+            await fsExtra.move(file.path, payload);
+            await install(payload, path.join(gameDir, rom));
+        }
+        await updateGameMetaData(system, game, parents, {rom, romCandidates, installer: null, status: null, percent: null});
+        return false;
+    } catch(err) {
+        for( const {target, backup} of installed.reverse() ) {
+            try {
+                await fsExtra.remove(target);
+                if( backup ) await fsExtra.rename(backup, target);
+            } catch(restoreError) {
+                keepBackup = true;
+                console.warn("Could not restore the previous game. Kept backups in", stage, restoreError.message);
+            }
+        }
+        if( err.userMessage ) return err.userMessage;
+        console.warn("Could not save the game", err.message);
+        return "Could not save the game files. Check available space and folder permissions.";
+    } finally {
+        if( stage && !keepBackup ) await fsExtra.remove(stage).catch(err => console.warn("Could not clean up game files", err.message));
     }
-    catch(err) {
-        return Promise.resolve(ERROR_MESSAGES.downloadRomError);
-    }        
-
 }
 
 /**
- * Continue to download a ROM in the background.
- * Checks first if the url is a YouTube or video link, and if so uses that.
- * If not, it will try to download the file. 
- * If the file is a zip file, we will unzip it and look for the largest binary file
- * and guess that is the ROM.
- * @param {string} url - The url of the ROM. 
- * @param {string} system - The system to download the game for.
- * @param {string} game - The game the ROM is for.
- * @param {Array<string>} parents - An array of parent folders for a game.
- * @param {Function} callback - A callback function to run when the ROM finishes downloading.
- * @param {Promise} waitPromise - A promise to wait to resolve before we can run.
- * @returns {boolean} Returns false upon completion.
+ * Start a background import only after the destination directory is final.
+ * Keep the old ROM playable if the transfer or validation fails.
  */
-async function downloadRomBackground( url, system, game, parents, callback, waitPromise ) {
-
-    // This will allow updateGame to finish moving around all the directories
-    // We will be free to call getData and to use the new system, game and parents.
-    // Before calling getData though, we should make sure we're request locked
-    // so that the user isn't doing something else
-    // It's better not to have to wait for requestLocked until the end, so we can
-    // be done with the download when the request lock is available
-    if( waitPromise ) await waitPromise;
-
-    // First, look for a good place to temporarily store the downloaded tile
-    let index = 0;
-    while( await fsExtra.exists(DOWNLOAD_ROM_PREFIX + index) ) {
-        index++;
+async function downloadRom(url, system, game, parents, callback) {
+    if( !downloadUrl(url) ) return ERROR_MESSAGES.invalidUrl;
+    try {
+        await updateGameMetaData(system, game, parents, {status: STATUS_DOWNLOADING, percent: 0});
+    } catch(err) {
+        return ERROR_MESSAGES.downloadRomError;
     }
-    let tmpFilePath = DOWNLOAD_ROM_PREFIX + index;
-    let tmpFileStream = fs.createWriteStream(tmpFilePath);
-    let filename = "";
-    let candidates = null;
-
-    // Then, try to get the file from YouTube DL
-    // Upon testing, this downloads the file even if it is not a YouTube video
-    let rom = system === MEDIA ? youtubedl(url, { filter: 'audioandvideo' }) : miniget(url);
-    
-    let size = 0;
-    rom.on("info", (info) => {
-        filename = info._filename;
-        size = info.size;
-    } );
-
-    let pos = 0;
-    let prevPercent = 0;
-    rom.on('data', async function data(chunk) {
-        // we aren't going to call getData here, because we don't want to wait for it
-        // we will however, update the data entry if there is one and file
-        // There should be a data entry fairly soon as addGame and updateGame call them
-        // once everything else is done.
-        pos += chunk.length
-        // 'size' should not be 0 here.
-        if (size) {
-            let percent = Math.round(pos / size * 100);
-            if( percent - UPDATE_PERCENT_MINIMUM > prevPercent ) {
-                prevPercent = percent;
-                let metadataContents = await readMetadataFile(generateGameMetaDataLocation(system, game, parents));
-                // still downloading
-                if( metadataContents.status == STATUS_DOWNLOADING ) {
-                    await updateGameMetaData( system, game, parents, {"status": STATUS_DOWNLOADING, "percent": percent} );
-                    let gameDictEntry = getGameDictEntry(system, game, parents);
-                    if( gameDictEntry ) {
-                        gameDictEntry.status = STATUS_DOWNLOADING;
-                        gameDictEntry.percent = percent;
-                    }
-                }
-            }
-        }
+    downloadRomBackground(url, system, game, parents, callback).catch(err => {
+        console.warn("Could not finish the game download:", err.code || "check the game directory");
     });
+    return false;
+}
 
-    let errorFunction = async function() {
-        await fsExtra.remove(tmpFilePath);
-        await updateGameMetaData( system, game, parents, {status: STATUS_ROM_FAILED});
-        // Note that although for addGame we usually would check for the force option before calling getData
-        // we know that force is only ever true when adding a symlink, and a symlink will never have a download
-        // so we can call getData here.
-        await requestLockedPromise();
-        requestLocked = true;
-        await getData();
-        requestLocked = false;
-    }
-
-    // unar needs the complete file, including any pending writes after the input ends.
-    pipeline(rom, tmpFileStream, async function(error) {
-        if( error ) return errorFunction();
-
-        try {
-            // PS1 archives contain companion tracks and are opened together on the player.
-            if( system !== SYSTEM_PS1 && !shouldNotExtract(url) ) {
-                const installer = system === SYSTEM_PC || system === SYSTEM_DOS;
-                const obj = await unpackGetLargestFile(tmpFilePath, installer && generateGameDir(system, game, parents));
-                if( installer && obj.filename ) {
-                    await fsExtra.unlink(tmpFilePath);
-                    candidates = obj.candidates;
-                }
-                if( obj.filename ) filename = obj.filename;
-            }
-        }
-        catch(err) {
-            // ok
-            // the non-archive error should be caught in the unpack function, but leave this here for safety
-        }
-
-        try {
-            let tmpFileExists = await fsExtra.exists(tmpFilePath);
-            if( tmpFileExists || system === SYSTEM_PC || system === SYSTEM_DOS ) {
-                // If tmp file exists, it either wasn't a pc game, or it wasn't deleted, because it is already an executable (we didn't extract folder contents and clean up)
-                if( tmpFileExists ) {
-                    // no filename, means we should just use the file, we didn't extract and find a "largest file", just use the file
-                    if( !filename ) {
-                        filename = path.basename(urlLib.parse(url).pathname);
-                    }
-                    await fsExtra.rename( tmpFilePath, generateRomLocation(system, game, filename, parents) );
-                    // getData(); - should be in all the callbacks
-                }
-                let writeObj = {
-                    "rom": filename,
-                    "status": null,
-                    "percent": null
-                }
-                if( candidates ) writeObj.romCandidates = candidates;
-                await updateGameMetaData( system, game, parents, writeObj );
-
-                if( callback ) {
-                    await requestLockedPromise();
-                    requestLocked = true;
-                    callback();
-                    requestLocked = false;
-                }
-            }
-        }
-        catch(err) {
-            console.log(err);
-            errorFunction(); // clean up
-        }
-
+// Old absolute paths belong to Wine or an external library. A multi-file
+// archive can also reuse the previous executable as a companion file.
+async function removeReplacedRom(system, game, parents, previous) {
+    if( !previous || previous !== path.basename(previous) || previous === "." || previous === ".." ||
+        isInvalidFileName(previous) || previous === SAVES_DIR ) return;
+    const metadata = await readMetadataFile(generateGameMetaDataLocation(system, game, parents));
+    if( !metadata.rom || metadata.romCandidates || metadata.installer || metadata.rom === previous ) return;
+    const file = generateRomLocation(system, game, previous, parents);
+    if( path.resolve(file) === path.resolve(generateRomLocation(system, game, metadata.rom, parents)) ) return;
+    await fsExtra.unlink(file).catch(err => {
+        if( err.code !== "ENOENT" ) console.warn("Could not remove the previous ROM:", err.code);
     });
-    return Promise.resolve(false);
 }
 
-/**
- * Determine if the file should not be extracted.
- * @param {string} file - The file name.
- * @return {boolean} - True if we should not extract.
- */
-function shouldNotExtract( file ) {
-    return (file.match(/\.exe$/i) || file.match(/\.iso$/i) || file.match(/\.msi$/i));// don't extract exes and iso
-}
-
-/**
- * Unpack a downloaded ROM, or copy a PC/DOS installer and its companion files.
- * A plain file or an archive with no eligible binary stays intact.
- */
-async function unpackGetLargestFile(file, gameDir) {
-    const temporary = await fsExtra.mkdtemp(path.join(os.tmpdir(), "guystation-unpack-"));
-    const candidates = [];
-    let filename = null;
+async function downloadRomBackground(url, system, game, parents, callback) {
+    let directory, file, percent = 0, updates = Promise.resolve();
+    const youtube = system === MEDIA && isYoutubeUrl(url);
+    const report = value => {
+        const next = Math.min(99, Math.floor(value));
+        if( !Number.isFinite(next) || next <= percent || (next < 99 && next - percent < 2) ) return;
+        percent = next;
+        // Stream events can arrive while a previous write is still pending.
+        // Drain them before installing the file or marking a transfer failed.
+        updates = updates.then(async () => {
+            const entry = getGameDictEntry(system, game, parents);
+            if( entry && entry.status === STATUS_DOWNLOADING ) entry.percent = next;
+            await updateGameMetaData(system, game, parents, meta =>
+                meta.status === STATUS_DOWNLOADING ? {percent: next} : {});
+        }).catch(() => {}); // A progress indicator is optional.
+    };
     try {
         try {
-            // Pass names directly to unar, including spaces and shell punctuation.
-            await execFile("unar", ["-q", "-D", "-s", "-p", "", "-o", temporary, path.resolve(file)]);
+            directory = await fsExtra.mkdtemp(path.join(os.tmpdir(), "guystation-download-"));
+            const fetchFile = youtube ? downloadYoutube : downloadFile;
+            file = await fetchFile(url, directory, report);
         } catch(err) {
-            if( err.code === "ENOENT" ) console.warn("Install unar to unpack games.");
-            return {filename, candidates};
+            // Do not put expiring URLs, tokens or downloader output in logs or metadata.
+            console.warn(youtube ? "YouTube import failed." : "File download failed.", err.code || "");
         }
-
-        // A wrapper directory may have the same name as the file inside it.
-        // Descend in place so nothing needs to be moved over its own parent.
-        let folder = temporary;
-        let entries = await fsExtra.readdir(folder, {withFileTypes: true});
-        while( entries.length === 1 && entries[0].isDirectory() ) {
-            folder = path.join(folder, entries[0].name);
-            entries = await fsExtra.readdir(folder, {withFileTypes: true});
+        await updates;
+        while( requestLocked ) await new Promise(resolve => setTimeout(resolve, REQUEST_LOCKED_CHECK_TIME));
+        requestLocked = true;
+        try {
+            const before = await readMetadataFile(generateGameMetaDataLocation(system, game, parents));
+            if( before.status !== STATUS_DOWNLOADING ) return;
+            let error = ERROR_MESSAGES.downloadRomError;
+            if( file ) {
+                try { error = await saveUploadedRom(file, system, game, parents); }
+                catch (_) { error = ERROR_MESSAGES.downloadRomError; }
+            }
+            if( error ) {
+                const restored = before.rom && await fsExtra.pathExists(generateRomLocation(system, game, before.rom, parents));
+                await updateGameMetaData(system, game, parents, {status: restored ? null : STATUS_ROM_FAILED, percent: null});
+                await getData();
+                return;
+            }
+            await removeReplacedRom(system, game, parents, before.rom);
+            if( callback ) await callback();
+            else await getData();
+        } finally {
+            requestLocked = false;
         }
+    } finally {
+        if( directory ) await fsExtra.remove(directory);
+    }
+}
 
-        // Keep station metadata, cover art and saves out of the extracted files.
-        entries = entries.filter(({name}) => !isInvalidFileName(name) && name !== SAVES_DIR);
-        let largest = -1;
-        for( const entry of entries ) {
-            if( !entry.isFile() || (gameDir && !/\.(exe|msi)$/i.test(entry.name)) ) continue;
-            const source = path.join(folder, entry.name);
-            if( !await isBinaryFile(source) ) continue;
-            candidates.push(entry.name);
-            const {size} = await fsExtra.stat(source);
+/**
+ * Honor explicit archive names, including from multipart or Content-Disposition.
+ * Some download URLs have no useful extension, so also check common signatures.
+ */
+async function gameArchiveType(file) {
+    const ext = path.extname(file.originalname).slice(1).toLowerCase();
+    if( /^(zip|rar|7z|tar|tgz|gz|bz2|xz|tbz2?|txz|lha|lzh)$/.test(ext) ) return ext;
+    if( /^(exe|msi|iso|com|bat)$/.test(ext) ) return null;
+    const handle = await fs.promises.open(file.path, "r");
+    try {
+        const header = Buffer.alloc(6);
+        await handle.read(header, 0, header.length, 0);
+        const hex = header.toString("hex");
+        if( /^(504b0304|504b0506|504b0708)/.test(hex) ) return "zip";
+        if( hex === "377abcaf271c" ) return "7z";
+        if( hex === "526172211a07" ) return "rar";
+        return null;
+    } finally { await handle.close(); }
+}
+
+/**
+ * Extract privately and find launchable files throughout the directory tree.
+ * Keep PC/DOS files together so relative paths inside installers still work.
+ */
+async function unpackGetLargestFile(file, root, system, archive) {
+    const fail = userMessage => { throw Object.assign(new Error(userMessage), {userMessage}); };
+    await fsExtra.mkdir(root);
+    try {
+        const flags = ["-q", "-D", "-s", "-k", "skip", "-p", "", "-o", root];
+        // A ZIP can itself contain an ISO. Keep the disc image intact.
+        if( archive === "zip" ) flags.push("-nr");
+        await execFile("unar", [...flags, path.resolve(file)]);
+    } catch(err) {
+        if( err.code === "ENOENT" ) fail("Install unar on GuyStation to unpack games.");
+        fail("Could not extract the game. Check the archive, password protection and available space.");
+    }
+
+    // Remove only archive copies of reserved names. Recheck at each level
+    // when peeling off redundant wrapper directories, including Mac exports.
+    async function contents(folder) {
+        const children = [];
+        for( const entry of await fsExtra.readdir(folder, {withFileTypes: true}) ) {
+            const name = entry.name.toLowerCase();
+            if( name === "__macosx" || name === ".ds_store" || name === "thumbs.db" || name.startsWith("._") ||
+                (folder === root && (isInvalidFileName(name) || name === SAVES_DIR)) ) {
+                await fsExtra.remove(path.join(folder, entry.name));
+            } else if( entry.isFile() || entry.isDirectory() ) children.push(entry);
+            else fail("Game archives can only contain files and folders.");
+        }
+        return children;
+    }
+    let entries = await contents(root);
+    while( entries.length === 1 && entries[0].isDirectory() ) {
+        root = path.join(root, entries[0].name);
+        entries = await contents(root);
+    }
+
+    const formats = {
+        pc: /^(exe|msi)$/, dos: /^(exe|com|bat)$/, gba: /^(gba|gbc?|sgb)$/, nds: /^nds$/,
+        nes: /^(nes|fds|unf|unif)$/, snes: /^(smc|sfc|fig|swc|bs)$/, n64: /^(n64|v64|z64|ndd)$/,
+        sg: /^(bin|gen|md|smd|sms|gg)$/, "3ds": /^(3ds|3dsx|cci|cxi|cia|app)$/,
+        ngc: /^(iso|gcm|rvz|gcz|wia|ciso|dol|elf)$/, wii: /^(iso|wbfs|rvz|gcz|wia|ciso|wad|dol|elf)$/,
+        psp: /^(iso|cso|pbp|chd|elf)$/, ps2: /^(iso|bin|chd|cso|gz|elf|mdf|nrg)$/,
+        media: /^(mp4|m4v|mkv|webm|mov|avi|mpg|mpeg|ogv|mp3|flac|ogg|opus|wav|m4a|aac)$/
+    };
+    const format = formats[system];
+    const candidates = [];
+    let largest = 0, filename;
+    async function visit(folder, children) {
+        for( const entry of children ) {
+            const location = path.join(folder, entry.name);
+            if( entry.isDirectory() ) {
+                await visit(location, await contents(location));
+                continue;
+            }
+            const ext = path.extname(entry.name).slice(1).toLowerCase();
+            if( format ? !format.test(ext) : !await isBinaryFile(location) ) continue;
+            const {size} = await fsExtra.stat(location);
+            if( !size ) continue;
+            const relative = path.relative(root, location);
+            candidates.push(relative);
             if( size > largest ) {
                 largest = size;
-                filename = entry.name;
+                filename = relative;
             }
         }
-        if( filename && gameDir ) {
-            const filter = async source => {
-                const stat = await fsExtra.lstat(source);
-                return stat.isFile() || stat.isDirectory();
-            };
-            for( const {name} of entries ) {
-                const target = path.join(gameDir, name);
-                if( target === file ) continue;
-                await fsExtra.copy(path.join(folder, name), target, {filter});
-            }
-        } else if( filename ) {
-            await fsExtra.rename(path.join(folder, filename), file);
-        }
-        return {filename, candidates};
-    } finally {
-        await fsExtra.remove(temporary);
     }
+    await visit(root, entries);
+    if( !filename ) fail(system === SYSTEM_PC ? "The archive contains no Windows EXE or MSI." :
+        system === SYSTEM_DOS ? "The archive contains no DOS EXE, COM or BAT." :
+        "The archive contains no supported file for this system.");
+    return {root, filename, candidates};
 }
 
-/**
- * Create a promise that resolves once the request is unlocked.
- * We need this, so we don't call getData in the downloadRomBackground function.
- * While we might be adding another game.
- */
-function requestLockedPromise() {
-    return new Promise(function( resolve, reject ) {
-        let checkInterval = setInterval( function() {
-            if( !requestLocked ) {
-                clearInterval(checkInterval);
-                resolve();
-            }
-        }, REQUEST_LOCKED_CHECK_TIME );
-    });
+// Moving a parent folder during a transfer would orphan its download.
+function hasPendingDownload(entry) {
+    return !!entry && (entry.status === STATUS_DOWNLOADING ||
+        (entry.isFolder && Object.values(entry.games || {}).some(hasPendingDownload)));
 }
 
 /**
@@ -5491,7 +5482,7 @@ async function updateGame( oldSystem, oldGame, oldParents=[], system, game, file
         } 
     }
     // Don't allow updates while still trying to download
-    if( getGameDictEntry( oldSystem, oldGame, oldParents ).status == STATUS_DOWNLOADING ) {
+    if( hasPendingDownload(getGameDictEntry(oldSystem, oldGame, oldParents)) ) {
         return Promise.resolve(ERROR_MESSAGES.romNotYetDownloaded);
     }
     // Can't change the save of a playing game
@@ -5528,7 +5519,7 @@ async function updateGame( oldSystem, oldGame, oldParents=[], system, game, file
     }
     if( !file && romCandidate ) {
         let gameDictEntry = getGameDictEntry(oldSystem, oldGame, oldParents);
-        if( !gameDictEntry.romCandidates.length || gameDictEntry.romCandidates.indexOf(romCandidate) == -1 ) {
+        if( !Array.isArray(gameDictEntry.romCandidates) || !gameDictEntry.romCandidates.includes(romCandidate) ) {
             return Promise.resolve(ERROR_MESSAGES.invalidRomCandidate);
         }
     }
@@ -5544,11 +5535,7 @@ async function updateGame( oldSystem, oldGame, oldParents=[], system, game, file
         await addSymlinksToPlaylist( oldSystem, oldGame, oldParents, playlistItems );
     }
 
-    // we need an extra promise here
-    let resolveDirsDone;
-    let dirsDonePromise = new Promise(function(resolve, reject) {
-        resolveDirsDone = resolve;
-    });
+    let download;
 
     // This function will run once we are sure we have the ROM downloaded
     let runWhenDone = async function() {
@@ -5568,7 +5555,6 @@ async function updateGame( oldSystem, oldGame, oldParents=[], system, game, file
     if( file && !isFolder && !isPlaylist ) {
 
         let errorMessage;
-        let oldRomPath;
         // Set the browser site url
         if( isBrowserOrClone(oldSystem) ) {
             if( typeof file == STRING_TYPE ) {
@@ -5589,42 +5575,23 @@ async function updateGame( oldSystem, oldGame, oldParents=[], system, game, file
             }
         }
         else {
-            // Get the current game file and its name. We will move it for now,
-            // but we will ultimately either move it back or get rid of it.
-            // upload into the old directory and that will change if necessary next
-            oldRomPath = getGameDictEntry(oldSystem, oldGame, oldParents).rom ? generateRomLocation( oldSystem, oldGame, getGameDictEntry(oldSystem, oldGame, oldParents).rom, oldParents ) : "";
-            if( oldRomPath ) {
-                oldRomNandPath = await getNandPath( oldSystem, oldGame, oldParents ); // We'll need this to clean up the old rom for NAND systems
-                await fsExtra.rename( oldRomPath, TMP_ROM_LOCATION );
+            const previous = getGameDictEntry(oldSystem, oldGame, oldParents).rom;
+            if( previous ) oldRomNandPath = await getNandPath(oldSystem, oldGame, oldParents);
+            if( typeof file === STRING_TYPE ) {
+                if( file.startsWith("/") ) {
+                    await updateGameMetaData(oldSystem, oldGame, oldParents, {
+                        rom: file, status: null, percent: null, installer: null, romCandidates: null
+                    });
+                } else {
+                    if( !downloadUrl(file) ) return ERROR_MESSAGES.invalidUrl;
+                    download = file;
+                }
+            } else {
+                errorMessage = await saveUploadedRom(file, oldSystem, oldGame, oldParents, system || oldSystem);
             }
-            
-            // Try to upload the new file
-            // Note: an async error will continue unlike a sync error
-            // A sync error to get the file - we'll just revert
-            // An async error, we'll just have to alert the user that we failed.
-            if( typeof file == STRING_TYPE && file.match(/^\//) ) {
-                // The item moves to its new directory after the replacement succeeds.
-                await updateGameMetaData(oldSystem, oldGame, oldParents, {rom: file});
-            }
-            else if( typeof file == STRING_TYPE ) errorMessage = await downloadRom( file, system ? system : oldSystem, game ? game : oldGame, parents ? parents : oldParents, runWhenDone, dirsDonePromise, oldSystem, oldGame, oldParents );
-            else errorMessage = await saveUploadedRom( file, oldSystem, oldGame, oldParents );
+            if( !errorMessage && !download ) await removeReplacedRom(oldSystem, oldGame, oldParents, previous);
         }
-
-        // We failed
-        // Note, that there can be errors in the async download that won't get caught here.
-        // In that case, the async download simply does not overwrite any file.
-        if( errorMessage ) {
-            // Deleting the new rom is not necessary, since error message implies the save failed
-            if( oldRomPath ) {
-                // Move the old rom back
-                await fsExtra.rename( TMP_ROM_LOCATION, oldRomPath );
-            }
-            return Promise.resolve(errorMessage);
-        }
-        // We succeeded, delete the old rom
-        else if( oldRomPath ) {
-            await fsExtra.unlink( TMP_ROM_LOCATION );
-        }
+        if( errorMessage ) return errorMessage;
     }
     if( !file && romCandidate ) { // for PC games
         await updateGameMetaData( oldSystem, oldGame, oldParents, {rom: romCandidate} );
@@ -5665,11 +5632,11 @@ async function updateGame( oldSystem, oldGame, oldParents=[], system, game, file
         await ensurePlaylistSymlinks(parents ? parents : oldParents, game ? game : oldGame, oldParents, oldGame, getGameDictEntry(oldSystem, oldGame, oldParents) );
     }
 
-    // After dirs are done, we can run getData
-    // Update the data (this will take care of making all the necessary directories for the game as well as updating the data)
-    if( !file || typeof file != STRING_TYPE || isBrowserOrClone(system) || file.match(/^\//) ) await runWhenDone();
-    else await getData(); // Run get data now, so we can have an updated gamesDict even if we haven't finished downloading yet
-    resolveDirsDone();
+    if( download ) {
+        const error = await downloadRom(download, system || oldSystem, game || oldGame, parents || oldParents, runWhenDone);
+        if( error ) return error;
+        await getData();
+    } else await runWhenDone();
 
     return Promise.resolve(false);
 }
@@ -5851,7 +5818,7 @@ async function deleteGame( system, game, parents=[], force, isPlaylist=false ) {
             }
         }
         // Don't allow updates while still trying to download
-        if( getGameDictEntry( system, game, parents ).status == STATUS_DOWNLOADING ) {
+        if( hasPendingDownload(getGameDictEntry(system, game, parents)) ) {
             return Promise.resolve(ERROR_MESSAGES.romNotYetDownloaded);
         }
         // Can't change the save of a playing game
@@ -6380,7 +6347,7 @@ function sleep(ms) {
  */
 function fetchGameData(system, game, parents, currentMetadata, force) {
     const platforms = PLATFORM_LOOKUP[system];
-    if( sambaOn || !platforms || !IGDB_CLIENT_ID || !IGDB_CLIENT_SECRET || pcUnpacking ) return;
+    if( sambaOn || !platforms || !IGDB_CLIENT_ID || !IGDB_CLIENT_SECRET ) return;
     if( currentMetadata && (currentMetadata.status || (!force && gamePreviewIsFresh(currentMetadata))) ) return;
     const filename = generateGameMetaDataLocation(system, game, parents);
     if( pendingGamePreviews.has(filename) ) return pendingGamePreviews.get(filename);
@@ -8596,93 +8563,6 @@ async function bindMicrophoneToChromeInput() {
     catch(err) {
         console.log(err);
     }
-    return Promise.resolve(false);
-}
-
-/**
- * Start looking for PC installations.
- * This will update the rom for a PC game. If no installation is needed, this won't do an update.
- * @returns {Promise} A promise containing false.
- */
-async function startPcChangeLoop() {
-    clearInterval( pcChangeLoop );
-    clearTimeout( pcChangeClear );
-    let mySystem = currentSystem;
-    let myGame = currentGame;
-    let myParents = currentParentsString.split(SEPARATOR).filter(el => el != '');
-
-    let watchFolders = [];
-    for( let watchFolder of PC_WATCH_FOLDERS ) {
-        watchFolders.push(watchFolder);
-        watchFolders.push(...( (await fsExtra.readdir(watchFolder, {withFileTypes: true})).filter(el => el.isDirectory() && el.name != INSTALLSHIELD && el.name != COMMON_FILES).map(el => watchFolder + SEPARATOR + el.name)));
-    }
-    // Get the original contents of each folder that contains programs
-    let originalFolderContents = await Promise.all(watchFolders.map( async folder => fsExtra.readdir(folder) ));
-
-    pcChangeLoop = setInterval( async function() {
-
-        // Get the new contents of each folder that contains programs
-        let currentFolderContents = await Promise.all(watchFolders.map( async folder => fsExtra.readdir(folder) ));
-
-        for( let i=0; i<originalFolderContents.length; i++ ) {
-            let originalFolderContent = originalFolderContents[i];
-            let currentFolderContent = currentFolderContents[i];
-
-            let difference = currentFolderContent.filter(el => !originalFolderContent.includes(el));
-            if( difference.length ) {
-                clearInterval( pcChangeLoop );
-                // we've found the new folder, we just have to consistently look for the largest .exe file now
-                let largestBinaryPath = null;
-                let largestBinarySize = 0;
-                let checkFolder = async function() {
-                    currentFolderContent = await fsExtra.readdir(watchFolders[i]); // reget current folder content
-                    difference = currentFolderContent.filter(el => !originalFolderContent.includes(el));
-                    let newFolderPaths = difference.map(el => watchFolders[i] + SEPARATOR + el);
-                    // link metadata to new location
-                    let currentMetadataContents = await readMetadataFile(generateGameMetaDataLocation(mySystem, myGame, myParents));
-                    let newContent = {};
-                    newContent.romCandidates = []; // reset rom candidates for updating
-                    let contentPotentiallyChanged = false;
-                    for( let newFolderPath of newFolderPaths ) { // sometimes there will be multiple new folders - one for the company, one for the program.
-                        let installedFiles = await fsExtra.readdir(newFolderPath, {withFileTypes: true});
-                        let foundExe = false;
-                        let subdirectories = [];
-                        // Get the largest binary file
-                        for( let installedFile of installedFiles ) {
-                            let curPath = newFolderPath + SEPARATOR + installedFile.name;
-
-                            if( installedFile.name.match(/\.exe$/i) ) {
-                                foundExe = true;
-                                let stats = await fsExtra.stat(curPath);
-                                if( await isBinaryFile(curPath) ) {
-                                    if( !largestBinaryPath || stats["size"] > largestBinarySize) {
-                                        largestBinaryPath = curPath;
-                                        largestBinarySize = stats["size"];
-                                    }
-                                    contentPotentiallyChanged = true;
-                                    if( newContent.romCandidates.indexOf(curPath) === -1 ) newContent.romCandidates.push(curPath);
-                                    newContent.installer = currentMetadataContents.installer ? currentMetadataContents.installer : currentMetadataContents.rom;
-                                    newContent.rom = largestBinaryPath;
-                                }
-                            }
-                            else if( installedFile.isDirectory() ) {
-                                subdirectories.push( curPath );
-                            }
-                        }
-                        // There was no exe in the main directory, add its children
-                        if( !foundExe && subdirectories.length ) {
-                            newFolderPaths.push( ...subdirectories );
-                        }
-                    }
-                    await updateGameMetaData( mySystem, myGame, myParents, newContent );
-                    if( contentPotentiallyChanged ) await getData();
-                };
-                checkFolder();
-                pcChangeLoop = setInterval( checkFolder, WATCH_FOLDERS_INTERVAL );
-            }
-        }
-
-    }, WATCH_FOLDERS_INTERVAL );
     return Promise.resolve(false);
 }
 

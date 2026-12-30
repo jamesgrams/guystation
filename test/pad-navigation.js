@@ -66,7 +66,7 @@ async function fixture(page, server, errors, remotes = [], sent) {
             id: "viewer", connected: true,
             on() {},
             emit(name, data, reply) {
-                if (name === "mirror-register") return;
+                if (name === "mirror-register" || name === "pip-register") return;
                 if (name === "menu-fullscreen") return reply(false);
                 if (name === "mirror-list") return data([{id: "other", name: "Other device"}, {id: "tv", name: "TV"}]);
                 const route = data.url && data.url.split("?")[0];

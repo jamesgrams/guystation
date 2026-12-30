@@ -16,6 +16,24 @@ const run = promisify(execFile), wait = promisify(setTimeout);
 
 function fixture(req, res) {
     res.setHeader("Content-Type", "text/html");
+    if (req.url === "/pip") return res.end(`<body style="background:red"><iframe
+        style="width:420px;height:250px;border:0" src="/player"></iframe></body>`);
+    if (req.url.startsWith("/player")) return res.end(`<body style="background:red"><script>
+        const canvas = document.createElement("canvas");
+        canvas.width = 368; canvas.height = 207;
+        const context = canvas.getContext("2d");
+        const paint = () => {
+            context.fillStyle = "#1e3";
+            context.fillRect(0, 0, canvas.width, canvas.height);
+        };
+        paint();
+        setInterval(paint, 80);
+        const video = window.player = document.createElement("video");
+        document.body.attachShadow({mode: "open"}).appendChild(video);
+        video.controls = true;
+        video.disablePictureInPicture = !!location.search;
+        video.srcObject = canvas.captureStream(12);
+        </script></body>`);
     if (req.url === "/child") return res.end("<title>Next game</title><body style='height:400vh;background:#c32'>Next</body>");
     if (req.url === "/red" || req.url === "/green") return res.end(`<title>Shared site</title><body>
         <script>
@@ -48,6 +66,79 @@ function fixture(req, res) {
     </script></body>`);
 }
 
+function inspectRelay() {
+    const Peer = window.RTCPeerConnection;
+    window.RTCPeerConnection = class extends Peer {
+        constructor() { super(); }
+        addTrack(track, stream) {
+            if (track.kind === "video") window.capture = new ImageCapture(track);
+            return super.addTrack(track, stream);
+        }
+    };
+}
+
+async function relayColor() {
+    if (!window.capture) return null;
+    const frame = await capture.grabFrame();
+    const ctx = document.createElement("canvas").getContext("2d");
+    ctx.drawImage(frame, 0, 0, 1, 1);
+    frame.close();
+    const [r, g] = ctx.getImageData(0, 0, 1, 1).data;
+    return r > 155 && g < 85 ? "red" : g > 155 && r < 85 ? "green" : "";
+}
+
+async function checkPip(browser, tv, origin, until) {
+    const worker = startShadowBrowser(browser);
+    const stopped = new Promise(resolve => worker.once("exit", resolve));
+    const send = (type, data) => worker.send({type, data});
+    let offer;
+    try {
+        await timeout(new Promise((resolve, reject) => {
+            worker.on("message", ({type, data}) => {
+                if (type === "ready") resolve();
+                if (type === "ended") reject(new Error(data));
+                if (type === "signal" && data.description) offer = data.description;
+            });
+            send("launch", {siteUrl: origin + "/pip", pip: true});
+        }), 14000, "Remote PiP did not find the video");
+        const pages = (await browser.pages()).filter(page => isShadowTarget(page.target()));
+        const player = pages.find(page => page.url().endsWith("/pip"));
+        const relay = pages.find(page => page !== player);
+        const child = player.frames().find(frame => frame.url().endsWith("/player"));
+        assert.deepStrictEqual(await player.evaluate(() => {
+            const frame = document.querySelector("iframe");
+            return [frame.offsetWidth, frame.offsetHeight, document.pictureInPictureElement];
+        }), [1280, 720, null]);
+        assert.deepStrictEqual(await child.evaluate(() => [window.player.offsetWidth, window.player.offsetHeight,
+            window.player.paused, window.player.controls, document.pictureInPictureElement]), [1280, 720, false, false, null]);
+        await relay.evaluate(inspectRelay);
+        send("watch");
+        await until(async () => offer && await relay.evaluate(relayColor) === "green", "PiP did not fill the tab");
+        send("input", {path: "/screencast/buttons", body: {buttons: [65], down: true}});
+        send("pip-control", "pause");
+        await until(() => child.evaluate(() => player.paused), "Remote PiP did not pause");
+        send("pip-control", "play");
+        await until(() => child.evaluate(() => !player.paused), "Remote PiP did not play");
+        assert.deepStrictEqual(await tv.evaluate(() => unwanted), []);
+    } finally {
+        send("quit");
+        await timeout(stopped, 6000, "PiP worker did not stop");
+        assert.strictEqual((await browser.pages()).length, 1);
+    }
+    const blocked = startShadowBrowser(browser);
+    const closed = new Promise(resolve => blocked.once("exit", resolve));
+    const events = [];
+    blocked.on("message", message => events.push(message));
+    try {
+        blocked.send({type: "launch", data: {siteUrl: origin + "/player?private-token", pip: true}});
+        await timeout(closed, 12000, "Blocked PiP did not close");
+        assert.deepStrictEqual(events.map(e => e.type), ["ended"]);
+        assert.match(events[0].data, /Picture-in-Picture is unavailable/);
+        assert(!events[0].data.includes("private-token"));
+        assert.strictEqual((await browser.pages()).length, 1);
+    } finally { blocked.kill(); }
+}
+
 // Two clients can launch different titles on the same website at the same
 // instant. Inspect each relay's outgoing track before any WebRTC encoding.
 async function checkParallel(browser, tv, origin, until) {
@@ -70,25 +161,8 @@ async function checkParallel(browser, tv, origin, until) {
         assert.strictEqual(pages.length, 4);
         const relays = pages.filter(p => p.url().startsWith("http://127.0.0.1/gs-shadow-"));
         assert.strictEqual(relays.length, 2);
-        await Promise.all(relays.map(p => p.evaluate(() => {
-            const Peer = window.RTCPeerConnection;
-            window.RTCPeerConnection = class extends Peer {
-                constructor() { super(); }
-                addTrack(track, stream) {
-                    if (track.kind === "video") window.capture = new ImageCapture(track);
-                    return super.addTrack(track, stream);
-                }
-            };
-        })));
-        const colors = () => Promise.all(relays.map(p => p.evaluate(async () => {
-            if (!window.capture) return null;
-            const frame = await capture.grabFrame();
-            const ctx = document.createElement("canvas").getContext("2d");
-            ctx.drawImage(frame, 0, 0, 1, 1);
-            frame.close();
-            const [r, g] = ctx.getImageData(0, 0, 1, 1).data;
-            return r > 155 && g < 85 ? "red" : g > 155 && r < 85 ? "green" : "";
-        })));
+        await Promise.all(relays.map(p => p.evaluate(inspectRelay)));
+        const colors = () => Promise.all(relays.map(p => p.evaluate(relayColor)));
         send(0, "watch");
         await until(async () => (await colors()).includes("red"), "First relay picked the wrong title");
         send(1, "watch");
@@ -186,6 +260,8 @@ async function check(env, origin, app) {
             for (let i = 0; i + 1 < buffer.length; i += 2) peak = Math.max(peak, Math.abs(buffer.readInt16LE(i)));
             samples += Math.floor(buffer.length / 2);
         });
+        await checkPip(browser, tv, origin, until);
+        assert.strictEqual(await active(), tvWindow);
         await checkParallel(browser, tv, origin, until);
         assert.strictEqual(await active(), tvWindow);
         worker = startShadowBrowser(browser);
