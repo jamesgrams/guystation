@@ -13,6 +13,7 @@ const supported = new Set(["gba", "snes", "nes", "sg", "n64", "nds", "3ds", "ps1
 const shared = new Set(["browser", "media"]);
 const dolphin = new Set(["ngc", "wii"]);
 const accelerated = new Set(["ngc", "wii", "n64", "psp", "3ds"]);
+const quitHint = "Open Shadow Launch to resume or quit the game.";
 const validPart = value => typeof value === "string" && value && value !== "." && value !== ".." && !/[\/\0]/.test(value);
 
 function conflict(system, other) {
@@ -103,38 +104,52 @@ function startWorker(home, save, system, account) {
     });
 }
 
-function createShadowSession({tvSystem, busy, resolve, authorize, recordLaunch, recordTime, onLocksChanged = () => {}, onGameChanged = () => {}, worker = startWorker,
+function createShadowSession({tvSystem, busy, resolve, authorize, recordLaunch, recordTime, onLocksChanged = () => {}, onGamesChanged = () => {}, worker = startWorker,
     browserWorker, grace = 5 * 60 * 1000, startup = 45000, guestTimeout = 30000}) {
-    let active;
+    // A socket can own several paused games but can only connect to one
+    // stream at a time. Reserve its viewer slot before the first async launch.
+    const sessions = new Map(); // public launch ID -> session
+    const viewers = new Map(); // owner or guest socket -> current stream
+    const find = predicate => {
+        for (const session of sessions.values()) if (predicate(session)) return session;
+    };
+    const byToken = token => find(session => session.token === token);
+    const byGame = item => find(session => sameGame(session.item, item));
+    function releaseViewer(session, socket) {
+        if (viewers.get(socket) === session) viewers.delete(socket);
+    }
+    function systemConflict(system, except) {
+        for (const session of sessions.values()) {
+            if (session === except) continue;
+            const reason = conflict(system, session.item.system);
+            if (reason) return reason + " " + quitHint;
+        }
+        return false;
+    }
 
     // Locks start before the worker is ready and can cover multiple systems.
     function locks() {
         const result = {};
-        if (active) {
-            for (const system of supported) {
-                const reason = conflict(system, active.item.system);
-                if (reason) result[system] = reason;
-            }
+        for (const system of supported) {
+            const reason = systemConflict(system);
+            if (reason) result[system] = reason;
         }
         return result;
     }
 
-    // Advertise a handoff only after an explicit Home. The owner token and
-    // controller settings never go into the public game marker.
-    function currentGame() {
-        if (!active || !active.ready) return null;
-        const {system, game, parents} = active.item;
-        const gameInfo = {system, game, parents};
-        if (active.available) Object.assign(gameInfo, {available: true, sessionId: active.id});
-        return gameInfo;
+    // Only publish catalog identity and lifecycle state. Private viewer
+    // tokens, saves, player profiles and device IDs stay with the server.
+    function games() {
+        return Array.from(sessions.values(), session => {
+            const {system, game, parents} = session.item;
+            return {system, game, parents, quitId: session.quitId, sessionId: session.id,
+                ready: !!session.ready && !session.closing, playing: session.started != null, paused: !!session.paused};
+        });
     }
-    function setAvailable(session, available) {
-        if (!!session.available === available) return;
-        session.available = available;
-        // Discard stale claims and guest reconnects from the last time this
-        // game was played, even when the same owner resumes multiple times.
-        if (available) session.id = randomBytes(12).toString("hex");
-        onGameChanged(currentGame());
+    function changed(session) {
+        // A new ownership or pause cycle invalidates stale controller claims.
+        if (session) session.id = randomBytes(12).toString("hex");
+        onGamesChanged(games());
     }
 
     function send(session, type, data) {
@@ -143,52 +158,87 @@ function createShadowSession({tvSystem, busy, resolve, authorize, recordLaunch, 
     function leave(session, guest, notify = false, error) {
         if (session.guests.get(guest.socket) !== guest) return;
         session.guests.delete(guest.socket);
+        releaseViewer(session, guest.socket);
         clearTimeout(guest.deadline);
         // Home and Quit already release every pad and peer in one step.
         if (guest.watching && session.watching && !session.closing) send(session, "unwatch", guest.peer);
-        if (notify) guest.socket.emit("shadow-ended", error ? {error} : {});
+        if (notify) guest.socket.emit("shadow-ended", error ? {error} : {}, session.quitId);
     }
     function endGuests(session, error) {
         for (const guest of session.guests.values()) leave(session, guest, true, error);
     }
-    function playerProfile(session, player) {
-        const padProfile = session.controllerProfiles && session.controllerProfiles[player];
-        return padProfile ? {padProfile} : {};
+    function validCount(count) {
+        return Number.isInteger(count) && count >= 0 && count <= 4;
     }
-    function join(socket, request) {
-        const session = active;
+    // A single video connection can own several emulator ports. Never move
+    // existing players, even if someone leaves a gap between two of them.
+    function addControllers(session, viewer, count = 1, previous = []) {
+        const limit = shadowPlayerCounts[session.item.system] || 1;
+        // The first port also serves the keyboard and touch controls at 0.
+        const wanted = Math.max(1, count);
+        if (viewer.players.length >= wanted) return;
+        const used = new Set(session.players);
+        for (const guest of session.guests.values()) {
+            for (const player of guest.players) used.add(player);
+        }
+        const free = [];
+        for (let i = 0; i < limit; i++) if (!used.has(i)) free.push(i);
+        if (!free.length) return;
+        // Preserve each reconnecting pad's port before filling any gaps. A
+        // displaced first pad must not take the second pad's available port.
+        const extra = Math.min(free.length, wanted - viewer.players.length);
+        const additions = Array.from({length: extra}, (_, i) => {
+            const index = free.indexOf(previous[viewer.players.length + i]);
+            if (index !== -1) return free.splice(index, 1)[0];
+        });
+        viewer.players = viewer.players.concat(additions.map(port => port === undefined ? free.shift() : port));
+        if (viewer.watching) send(session, "controllers", {...viewer.peer, players: viewer.players});
+    }
+    function controllerReply(session, peer, count) {
+        const profiles = session.controllerProfiles || [];
+        const padProfile = profiles[peer.players[0]];
+        const reply = padProfile ? {padProfile} : {};
+        if (count !== undefined) {
+            reply.players = peer.players.slice();
+            reply.padProfiles = peer.players.map(player => profiles[player] || null);
+        }
+        return reply;
+    }
+    function join(session, socket, request) {
         if (!session || session.closing || session.started == null || !sameGame(session.item, request) ||
-            (request.resumeOnly && request.sessionId !== session.id)) {
+            ((request.resumeOnly || request.sessionId !== undefined) && request.sessionId !== session.id)) {
             return {error: "That shadow game is no longer playing.", missing: true};
         }
         if (socket === session.socket || request.token === session.token) return {error: "The owner is already playing."};
         const limit = shadowPlayerCounts[session.item.system] || 1;
         if (limit < 2) return {error: "This system only supports one shadow player."};
-        const reply = player => ({ok: true, player, sessionId: session.id, ...playerProfile(session, player)});
+        const reply = guest => ({ok: true, player: guest.peer.player, sessionId: session.id, quitId: session.quitId,
+            ...controllerReply(session, guest, request.numControllers)});
         const existing = session.guests.get(socket);
         if (existing) {
-            return existing.token === request.token ? reply(existing.peer.player) : {error: "This device has already joined."};
+            return existing.token === request.token ? reply(existing) : {error: "This device has already joined."};
         }
-        const taken = new Set();
+        let previous = [];
+        if (request.resumeOnly) {
+            previous = Array.isArray(request.previousPlayers) ? request.previousPlayers : [request.previousPlayer];
+        }
         for (const guest of session.guests.values()) {
             if (guest.token === request.token) {
                 if (!request.resumeOnly) return {error: "This player has already joined."};
                 // A replacement connection can arrive before the previous
                 // socket times out. Revoke its input and stream first.
+                previous = guest.players;
                 leave(session, guest, true);
-            } else {
-                taken.add(guest.peer.player);
             }
         }
-        const previous = request.previousPlayer;
-        let player = request.resumeOnly && Number.isInteger(previous) && previous > 0 &&
-            previous < limit && !taken.has(previous) ? previous : 1;
-        while (taken.has(player)) player++;
-        if (player >= limit) return {error: "All shadow players are connected."};
-        const guest = {socket, token: request.token, peer: {player, generation: ++session.generation}};
+        const guest = {socket, token: request.token, players: []};
+        addControllers(session, guest, request.numControllers, previous);
+        if (!guest.players.length) return {error: "All shadow players are connected."};
+        guest.peer = {player: guest.players[0], generation: ++session.generation};
         session.guests.set(socket, guest);
+        viewers.set(socket, session);
         guest.deadline = setTimeout(() => leave(session, guest, true, "Joining the shadow game timed out."), guestTimeout);
-        return reply(player);
+        return reply(guest);
     }
     function input(session, guest, message) {
         if (!message) return;
@@ -198,8 +248,9 @@ function createShadowSession({tvSystem, busy, resolve, authorize, recordLaunch, 
             }
             return;
         }
-        const controllerNum = guest ? guest.peer.player : 0;
+        const players = (guest || session).players;
         if (message.path === "/screencast/buttons") {
+            const controllerNum = players[0];
             const {buttons, down} = message.body || {};
             if (!Array.isArray(buttons) || typeof down !== "boolean") return;
             const keys = buttons.filter(key => Number.isInteger(key) &&
@@ -208,15 +259,17 @@ function createShadowSession({tvSystem, busy, resolve, authorize, recordLaunch, 
             return;
         }
         if (message.path !== "/screencast/gamepad") {
-            if (!guest) send(session, "input", message);
+            if (!guest) send(session, "input", {path: message.path, body: message.body});
             return;
         }
-        // Each device controls one pad. Only the owner has access to Home,
-        // screenshots and non-controller input.
+        // A browser sends local slot numbers. Never trust it to select an
+        // absolute emulator port or address another viewer's controllers.
         const event = message.body && message.body.event;
         if (!event || !Number.isInteger(event.code)) return;
+        const {controllerNum: slot = 0} = message.body;
+        if (!Number.isInteger(slot) || slot < 0 || slot >= players.length) return;
         if (guest && (event.code === 0x13c || event.code === shadowKeys.Screenshot)) return;
-        const body = {controllerNum, event};
+        const body = {controllerNum: players[slot], event};
         if (message.body.profileMapped === true) body.profileMapped = true;
         send(session, "input", {path: message.path, body});
     }
@@ -231,6 +284,7 @@ function createShadowSession({tvSystem, busy, resolve, authorize, recordLaunch, 
     function play(session) {
         if (session.started != null) return;
         session.started = Date.now();
+        changed();
         send(session, "play");
         recordLaunch(session.item).catch(console.error);
         session.tick = setInterval(() => {
@@ -249,13 +303,12 @@ function createShadowSession({tvSystem, busy, resolve, authorize, recordLaunch, 
             // protected until the backup is complete.
             if (session.saveSlot && session.child) await saveHistory.record(session.saveSlot);
             if (session.home) await fs.remove(session.home).catch(console.error);
-            if (active === session) {
-                active = null;
-                onLocksChanged(locks());
-                if (session.ready) onGameChanged(null);
-            }
+            releaseViewer(session, session.socket);
+            sessions.delete(session.quitId);
+            onLocksChanged(locks());
+            changed();
             if (!session.ready) session.reject(new Error(error || "Shadow Launch stopped during startup."));
-            else if (session.socket) session.socket.emit("shadow-ended", error ? {error} : {});
+            else if (session.socket) session.socket.emit("shadow-ended", error ? {error} : {}, session.quitId);
         })();
         return session.releasing;
     }
@@ -267,8 +320,9 @@ function createShadowSession({tvSystem, busy, resolve, authorize, recordLaunch, 
             stopClock(session);
             clearTimeout(session.deadline);
             if (session.child) {
-                send(session, "quit");
+                changed();
                 session.deadline = setTimeout(() => session.child.kill("SIGKILL"), 10000);
+                send(session, "quit");
             } else session.finish(error);
         }
         return session.done;
@@ -277,8 +331,9 @@ function createShadowSession({tvSystem, busy, resolve, authorize, recordLaunch, 
         clearTimeout(session.deadline);
         session.deadline = setTimeout(() => stop(session, "Shadow Launch timed out."), ms);
     }
-    function detach(session, offer = false) {
+    function detach(session, deliberate = false, handoff = false) {
         if (session.closing) return;
+        releaseViewer(session, session.socket);
         if (session.watching) {
             session.watching = false;
             session.speedGeneration = undefined;
@@ -286,10 +341,16 @@ function createShadowSession({tvSystem, busy, resolve, authorize, recordLaunch, 
             send(session, "home");
             stopClock(session);
         }
-        if (offer) setAvailable(session, true);
-        // Home can stay paused while the owner's menu remains connected.
-        if (!session.socket) expire(session, grace);
-        else if (session.ready) clearTimeout(session.deadline);
+        session.players = [0];
+        session.paused = deliberate;
+        if (handoff) return;
+        if (session.ready) {
+            // Only abandoned connections expire. Closing the viewer explicitly
+            // leaves this game available even after the browser disconnects.
+            if (deliberate) clearTimeout(session.deadline);
+            else expire(session, grace);
+            changed(session);
+        }
     }
     async function launch(session) {
         try {
@@ -330,33 +391,33 @@ function createShadowSession({tvSystem, busy, resolve, authorize, recordLaunch, 
             child.once("exit", (code, signal) => session.finish(session.error ||
                 (!session.closing && (code || signal) ? "The shadow game stopped unexpectedly." : null)));
             child.on("message", ({type, data}) => {
-                if (active !== session || session.closing) return;
+                if (session.closing) return;
                 if (type === "ready" && !session.ready) {
                     session.ready = true;
-                    onGameChanged(currentGame());
-                    if (session.socket && session.rejoined) clearTimeout(session.deadline);
+                    changed();
+                    if (session.paused) clearTimeout(session.deadline);
                     else expire(session, session.socket ? 30000 : grace);
                     session.accept();
                 } else if ((type === "signal" || type === "peer-error") && session.watching && data) {
                     const payload = signalData(data);
                     if (data.player === undefined || data.player === 0) {
-                        if (payload && session.socket) session.socket.emit("shadow-signal", payload);
+                        if (payload && session.socket) session.socket.emit("shadow-signal", payload, session.quitId);
                         return;
                     }
                     for (const guest of session.guests.values()) {
                         if (!guest.watching || guest.peer.player !== data.player || guest.peer.generation !== data.generation) continue;
                         if (type === "peer-error") leave(session, guest, true, data.error);
-                        else if (payload) guest.socket.emit("shadow-signal", payload);
+                        else if (payload) guest.socket.emit("shadow-signal", payload, session.quitId);
                         break;
                     }
                 } else if (type === "speed" && session.started != null && session.socket) {
                     session.speedGeneration = data.generation;
-                    session.socket.emit("screencast-speed", data);
+                    session.socket.emit("screencast-speed", data, session.quitId);
                 } else if (type === "pointer" && session.watching && session.socket) {
-                    (session.socket.volatile || session.socket).emit("shadow-pointer", data);
+                    (session.socket.volatile || session.socket).emit("shadow-pointer", data, session.quitId);
                 } else if (type === "home" && session.watching) {
                     detach(session, true);
-                    if (session.socket) session.socket.emit("shadow-home");
+                    if (session.socket) session.socket.emit("shadow-home", undefined, session.quitId);
                 } else if (type === "ended") stop(session, data);
             });
             send(session, "launch", spec);
@@ -365,87 +426,125 @@ function createShadowSession({tvSystem, busy, resolve, authorize, recordLaunch, 
             else session.finish(err.message);
         }
     }
-    function launchError({system, game, parents = []}) {
+    function launchError(item, except) {
+        const {system, game, parents = []} = item;
         if (!validPart(system) || !validPart(game) || !Array.isArray(parents) || !parents.every(validPart)) {
             return "Select a game for Shadow Launch.";
         }
         if (busy()) return "GuyStation is busy. Try Shadow Launch again in a moment.";
         if (!supported.has(system)) return "Shadow Launch is not available for this system yet.";
-        return conflict(system, tvSystem());
+        const duplicate = byGame(item);
+        if (duplicate && duplicate !== except) return "This game is already running. " + quitHint;
+        return conflict(system, tvSystem()) || systemConflict(system, except);
     }
     async function quit(socket, request) {
-        const session = active;
-        if (!session || !request || session.token !== request.token || session.guests.has(socket)) {
+        const shared = request.quitId !== undefined;
+        const session = shared ? sessions.get(request.quitId) : byToken(request.token);
+        if (!session || (!shared && session.guests.has(socket))) {
             return {error: "This shadow game has ended.", missing: true};
         }
         if (request.next !== undefined) {
-            // Check the new game before closing the paused one. In particular,
-            // a busy TV emulator or a missing ROM should leave Resume available.
+            // Never switch out a game taken over or resumed while the caller
+            // was choosing the replacement or awaiting a network catalog.
             const next = launchItem(request.next || {});
+            const expectedId = request.sessionId === undefined ? session.id : request.sessionId;
             const switchError = () => {
-                if (active !== session || session.socket !== socket || session.token !== request.token ||
-                    !session.ready || session.closing || session.watching) {
+                if (session.closing || !session.ready || expectedId !== session.id || !session.paused ||
+                    (!shared && (session.socket !== socket || session.token !== request.token)) || socket.connected === false) {
                     return "The shadow session changed. Reopen Shadow Launch to check.";
                 }
-                return launchError(next);
+                return launchError(next, session);
             };
             const error = switchError();
             if (error) return {error};
             await resolve(next);
             if (authorize) await authorize(next, next.system);
-            // Reading a mounted catalog can take long enough for a different
-            // viewer to take over, or for the TV to start using this emulator.
             const changed = switchError();
             if (changed) return {error: changed};
         }
         await stop(session);
         return {ok: true};
     }
-    async function start(socket, request) {
+    async function shutdown() {
+        await Promise.all(Array.from(sessions.values(), session => stop(session)));
+    }
+    async function quitAll({quitIds}) {
+        // Validate the complete snapshot before stopping even one worker.
+        if (!Array.isArray(quitIds) || quitIds.length !== sessions.size ||
+            new Set(quitIds).size !== sessions.size || !quitIds.every(id => sessions.has(id))) {
+            return {error: "The list of shadow games changed. Check it before quitting all games.", missing: true};
+        }
+        await shutdown();
+        return {ok: true};
+    }
+    function ownerReply(session, request) {
+        return {ok: true, quitId: session.quitId, ...controllerReply(session, session, request.numControllers)};
+    }
+    async function start(socket, request, pending) {
         const {token, system, resumeOnly} = request;
-        if (typeof token !== "string" || token.length < 22 || token.length > 128) return {error: "Invalid Shadow Launch session."};
+        if (request.numControllers !== undefined && !validCount(request.numControllers)) {
+            return {error: "Choose between 0 and 4 virtual controllers."};
+        }
+        if (typeof token !== "string" || token.length < 22 || token.length > 128 || sessions.has(token) ||
+            find(session => session.id === token)) return {error: "Invalid Shadow Launch session."};
         const claim = request.claim === true;
-        if (active && authorize && (claim || request.join === true || token === active.token)) {
-            // Check the viewer against the running system, never a system
-            // supplied by a reconnect. A remote check may outlive this offer.
-            const session = active, id = session.id, owner = session.token;
-            await authorize(request, session.item.system);
-            if (session !== active || session.closing || session.id !== id || session.token !== owner || socket.connected === false) {
+        const joining = request.join === true;
+        const existing = claim || joining ? byGame(request) : byToken(token);
+        if ((claim && (!existing || !existing.ready || resumeOnly !== true || joining || request.sessionId !== existing.id)) ||
+            ((resumeOnly || joining) && !existing)) {
+            return {error: "That shadow game is no longer available.", missing: true};
+        }
+        if (existing && authorize) {
+            // Reconnects must be checked against the running system. A remote
+            // authorization can outlive the selected game or a change of owner.
+            const id = existing.id;
+            await authorize(request, existing.item.system);
+            if (!pending.has(request) || existing.closing || socket.connected === false ||
+                ((claim || joining) ? existing.id !== id : existing.token !== token)) {
                 return {error: "The shadow session changed. Reopen Shadow Launch to check.", missing: true};
             }
         }
-        if (claim && (!active || !active.available || active.closing || resumeOnly !== true || request.join ||
-            request.sessionId !== active.id || token === active.id || !sameGame(active.item, request))) {
-            return {error: "This shadow game is no longer available to resume.", missing: true};
+        const viewer = viewers.get(socket);
+        if (viewer && (viewer !== existing || (!claim && !joining && viewer.guests.has(socket)))) {
+            return {error: "Go Home or leave your current shadow game first."};
         }
-        if (request.join === true) return join(socket, request);
-        if (active && active.guests.has(socket)) return {error: "Leave the shadow game first."};
-        if (!claim && resumeOnly && (!active || active.token !== token)) return {error: "This shadow game has ended.", missing: true};
-        if (active) {
-            const session = active;
-            if (!claim && session.token !== token) return {error: "Another player is using Shadow Launch."};
-            if (session.closing) return {error: "The shadow game is closing."};
-            if (!resumeOnly && !sameGame(session.item, request)) return {error: "Quit your shadow game first."};
-            if (session.socket && session.socket !== socket) {
-                detach(session);
-                session.socket.emit("shadow-ended");
+        // Public IDs and tokens already held by other players cannot become
+        // new owner credentials, even if another request raced authorization.
+        if (claim || joining || !existing) {
+            const used = byToken(token) || find(session => (!joining || session !== existing) &&
+                Array.from(session.guests.values()).some(guest => guest.token === token));
+            if (used) return {error: "This Shadow Launch token is already in use."};
+        }
+        if (joining) return join(existing, socket, request);
+        if (existing) {
+            if (existing.closing) return {error: "The shadow game is closing."};
+            if (!resumeOnly && !sameGame(existing.item, request)) return {error: "Choose a new token for a different shadow game."};
+            if (claim || existing.socket !== socket || !viewer) {
+                const previous = existing.socket;
+                const guest = existing.guests.get(socket);
+                if (guest) leave(existing, guest);
+                detach(existing, false, true);
+                if (previous && previous !== socket) previous.emit("shadow-ended", {}, existing.quitId);
+                existing.token = token;
+                existing.socket = socket;
+                addControllers(existing, existing, request.numControllers);
+                viewers.set(socket, existing);
+                if (existing.ready) expire(existing, 30000);
+                changed(existing);
             }
-            // Reserve P1 before any await. A racing resume cannot take this
-            // slot, and the old owner's token can no longer quit the game.
-            session.token = token;
-            session.socket = socket;
-            session.rejoined = false;
-            setAvailable(session, false);
-            if (session.ready && !session.watching) expire(session, 30000);
-            await session.pending;
-            return {ok: true, ...playerProfile(session, 0)};
+            await existing.pending;
+            if (existing.closing || existing.token !== token) return {error: "This shadow game changed.", missing: true};
+            return ownerReply(existing, request);
         }
         const error = launchError(request);
         if (error) return {error};
-        // Reserve the system before reading any files so a simultaneous TV launch
-        // cannot take its emulator or change its save directory.
-        const session = active = {token, socket, item: launchItem(request),
-            id: randomBytes(12).toString("hex"), guests: new Map(), generation: 0};
+        // Reserve before reading any files. This protects the emulator and
+        // save directory from simultaneous Shadow and TV launches.
+        const session = {token, socket, item: launchItem(request), quitId: randomBytes(16).toString("hex"),
+            id: randomBytes(12).toString("hex"), players: [0], guests: new Map(), generation: 0};
+        addControllers(session, session, request.numControllers);
+        sessions.set(session.quitId, session);
+        viewers.set(socket, session);
         if (system === "wii" && ["Nunchuk", "Classic", "None"].includes(request.extension)) {
             session.item.extension = request.extension;
         }
@@ -466,108 +565,158 @@ function createShadowSession({tvSystem, busy, resolve, authorize, recordLaunch, 
         });
         expire(session, startup);
         onLocksChanged(locks());
+        changed();
         launch(session);
         await session.pending;
-        return {ok: true, ...playerProfile(session, 0)};
+        return ownerReply(session, request);
     }
     function attach(socket) {
-        const owns = () => active && active.socket === socket && active.ready && !active.closing;
-        const joined = () => active && active.guests.get(socket);
+        const pending = new Set();
+        // During rollout, older pages can omit their token only on their
+        // original stream. Never deliver an old input packet to a new game.
+        let legacyPeer;
+        function current(token, allowLegacy = false) {
+            const session = viewers.get(socket);
+            if (!session || !session.ready || session.closing) return;
+            const guest = session.guests.get(socket);
+            const peer = guest || session;
+            if (peer.socket !== socket) return;
+            if (token !== peer.token && !(allowLegacy && token === undefined && legacyPeer &&
+                legacyPeer.quitId === session.quitId && legacyPeer.token === peer.token)) return;
+            return {session, guest, peer};
+        }
+        function handle(event, method) {
+            socket.on(event, (request, ack) => {
+                const reply = typeof ack === "function" ? ack : () => {};
+                method(request || {}).then(reply, err => reply({error: err.message}));
+            });
+        }
         socket.on("shadow-start", (request, ack) => {
             if (typeof ack !== "function") return;
-            start(socket, request || {}).then(ack, err => ack({error: err.message}));
+            if (!request) return ack({error: "Select a game for Shadow Launch."});
+            pending.add(request);
+            start(socket, request, pending).finally(() => pending.delete(request)).then(ack, err => ack({error: err.message}));
         });
-        // A tab that was on the menu during a network interruption still owns
-        // its paused game. Rejoin without resuming or stealing another viewer.
+        // Reattach a saved menu entry without taking a stream or resuming it.
         socket.on("shadow-rejoin", async (request, ack) => {
             if (typeof ack !== "function") return;
-            if (!active || !request || active.token !== request.token || active.closing || joined()) return ack({missing: true});
+            const session = request && byToken(request.token);
+            const missing = () => !session || session.closing || session.token !== request.token ||
+                session.guests.has(socket) || socket.connected === false;
+            if (missing()) return ack({missing: true});
             if (authorize) {
-                const session = active;
                 try { await authorize(request, session.item.system); }
                 catch (error) { return ack({error: error.message}); }
-                if (session !== active || session.closing || session.token !== request.token || joined() || socket.connected === false) {
-                    return ack({missing: true});
-                }
+                if (missing()) return ack({missing: true});
             }
-            if (!active.socket) {
-                active.socket = socket;
-                if (!active.ready) {
-                    active.rejoined = true;
-                    // The original start acknowledgment is going to the tab
-                    // that reloaded. Report any boot failure to its replacement.
-                    active.pending.then(() => ack({ok: true}), () => ack({missing: true}));
-                    return;
+            if (!session.socket) {
+                session.socket = socket;
+                // Reopening the menu after a refresh is equivalent to Home.
+                // It must offer Keep or Quit even if the old tab disconnected
+                // during startup, before receiving its first video frame.
+                if (!session.paused) {
+                    session.paused = true;
+                    changed(session);
                 }
-                clearTimeout(active.deadline);
+                if (!session.ready) {
+                    try { await session.pending; }
+                    catch (_) { return ack({missing: true}); }
+                    if (missing() || session.socket !== socket) return ack({missing: true});
+                }
+                if (session.paused) clearTimeout(session.deadline);
             }
-            ack({ok: true});
+            ack({ok: true, quitId: session.quitId});
         });
         socket.on("shadow-watch", request => {
-            const guest = joined();
-            if (guest && request && guest.token === request.token && !guest.watching) {
-                guest.watching = true;
-                send(active, "watch", {...guest.peer, waitForVideo: true});
-                return;
+            if (!request) return;
+            if (!viewers.has(socket)) {
+                // Existing menus may directly watch their own paused game.
+                const session = byToken(request.token);
+                if (!session || !session.ready || session.closing || session.socket !== socket) return;
+                viewers.set(socket, session);
+                session.paused = false;
+                changed(session);
             }
-            if (!owns() || active.watching || !request || request.token !== active.token) return;
-            const session = active;
+            const viewer = current(request.token);
+            if (!viewer || viewer.peer.watching) return;
+            const {session, guest, peer} = viewer;
+            if (!legacyPeer) legacyPeer = {quitId: session.quitId, token: peer.token};
+            peer.watching = true;
+            const watch = {waitForVideo: true};
+            if (guest) Object.assign(watch, guest.peer);
+            if (peer.players.length > 1) watch.players = peer.players;
+            send(session, "watch", watch);
+            if (guest) return;
             clearTimeout(session.deadline);
-            setAvailable(session, false);
-            session.watching = true;
-            send(session, "watch", {waitForVideo: true});
-            // Already-open clients from before the video acknowledgment.
             if (!request.waitForVideo) play(session);
         });
         socket.on("shadow-playing", request => {
-            const guest = joined();
-            if (guest && guest.watching && request && guest.token === request.token) {
-                clearTimeout(guest.deadline);
-                guest.playing = true;
-                return;
-            }
-            if (owns() && active.watching && request && request.token === active.token) play(active);
+            const viewer = request && current(request.token);
+            if (!viewer || !viewer.peer.watching) return;
+            if (viewer.guest) {
+                clearTimeout(viewer.guest.deadline);
+                viewer.guest.playing = true;
+            } else play(viewer.session);
         });
         socket.on("shadow-signal", message => {
             const data = signalData(message);
-            if (!data) return;
-            const guest = joined();
-            if (guest && guest.watching) send(active, "signal", {...guest.peer, ...data});
-            else if (owns() && active.watching) send(active, "signal", data);
+            const viewer = data && current(message.token, true);
+            if (!viewer || !viewer.peer.watching) return;
+            send(viewer.session, "signal", viewer.guest ? {...viewer.guest.peer, ...data} : data);
+        });
+        handle("shadow-controllers", async ({token, numControllers}) => {
+            const viewer = current(token);
+            if (!viewer) return {error: "This shadow game is no longer connected.", missing: true};
+            if (!validCount(numControllers)) return {error: "Choose between 0 and 4 virtual controllers."};
+            const {session, peer} = viewer;
+            addControllers(session, peer, numControllers);
+            return {ok: true, ...controllerReply(session, peer, numControllers)};
         });
         socket.on("shadow-input", (message, ack) => {
-            const guest = joined();
-            if (guest ? guest.playing : owns() && active.started != null) input(active, guest, message);
+            const viewer = message && current(message.token, true);
+            if (viewer && (viewer.guest ? viewer.guest.playing : viewer.session.started != null)) {
+                input(viewer.session, viewer.guest, message);
+            }
             if (typeof ack === "function") ack();
         });
         socket.on("shadow-home", request => {
-            const guest = joined();
-            if (guest && request && guest.token === request.token) leave(active, guest);
-            else if (owns() && request && request.token === active.token) detach(active, !request.interrupted);
+            // A player can close a pending takeover before a remote
+            // authorization returns. Leave the existing owner undisturbed.
+            if (!request) return;
+            for (const proposal of pending) if (proposal.token === request.token) pending.delete(proposal);
+            const viewer = current(request.token);
+            if (!viewer) return;
+            if (viewer.guest) leave(viewer.session, viewer.guest);
+            else detach(viewer.session, !request.interrupted);
         });
-        socket.on("shadow-quit", (request, ack) => {
-            const reply = typeof ack === "function" ? ack : () => {};
-            quit(socket, request).then(reply, err => reply({error: err.message}));
-        });
+        handle("shadow-quit", request => quit(socket, request));
+        handle("shadow-quit-all", quitAll);
         socket.on("disconnect", () => {
-            const guest = joined();
-            if (guest) leave(active, guest);
-            else if (active && active.socket === socket) {
-                active.socket = null;
-                detach(active);
+            pending.clear();
+            const viewer = viewers.get(socket);
+            if (viewer && viewer.guests.has(socket)) leave(viewer, viewer.guests.get(socket));
+            for (const session of sessions.values()) {
+                if (session.socket !== socket) continue;
+                if (!session.paused) detach(session);
+                releaseViewer(session, socket);
+                session.socket = null;
             }
         });
     }
     return {
-        attach, locks, currentGame, supportedSystems: Array.from(supported), playerCounts: shadowPlayerCounts,
-        running: () => Boolean(active),
-        conflict: system => conflict(system, active && active.item.system),
+        attach, locks, games, supportedSystems: Array.from(supported), playerCounts: shadowPlayerCounts,
+        running: () => sessions.size > 0,
+        conflict: systemConflict,
         protects(system, game, parents = []) {
-            if (!active || active.item.system !== system || !game || !Array.isArray(parents)) return false;
-            const current = active.item.parents.concat(active.item.game);
-            return parents.concat(game).every((part, i) => part === current[i]);
+            if (!game || !Array.isArray(parents)) return false;
+            const path = parents.concat(game);
+            return !!find(({item}) => {
+                if (item.system !== system) return false;
+                const current = item.parents.concat(item.game);
+                return path.every((part, i) => part === current[i]);
+            });
         },
-        shutdown: () => active ? stop(active) : Promise.resolve()
+        shutdown
     };
 }
 

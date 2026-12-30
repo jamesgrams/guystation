@@ -49,44 +49,57 @@ async function checkShadowShortcuts(browser) {
         await page.evaluateOnNewDocument(() => Object.defineProperty(navigator, "getGamepads", {value: () => []}));
         await page.goto("http://guystation.invalid/");
         await page.waitForFunction(() => socket && socket.connected && document.querySelector("#systems.bookshelf"));
-        const token = "shortcut-test-shadow-owner";
-        await page.evaluate(token => {
+        const games = [
+            {system: "media", game: "Film", parents: [], quitId: "film", ready: true, playing: false},
+            {system: "nes", game: "Leaf", parents: ["Folder", "Archive"], quitId: "leaf", ready: true, playing: false},
+            {system: "browser", game: "Bookmark", parents: [], quitId: "web", ready: true, playing: true}
+        ];
+        await page.evaluate(games => {
             window.shortcutEvents = [];
             const emit = socket.emit.bind(socket);
             socket.emit = (name, data, ack) => {
-                if (name !== "shadow-quit") return emit(name, data, ack);
+                if (name !== "shadow-quit" && name !== "shadow-quit-all") return emit(name, data, ack);
                 shortcutEvents.push([name, data]);
+                updateShadowGames([]);
                 if (ack) ack({ok: true});
             };
             quitGame = () => shortcutEvents.push("TV Quit");
             goHome = () => shortcutEvents.push("TV Home");
             systemsDict.snes.games.Lake.playing = true;
-            shadowGame = {system: "nes", game: "Leaf", parents: ["Folder", "Archive"]};
-            rememberShadowSession({...shadowGame, token});
+            updateShadowGames(games);
+            rememberShadowVisit("film");
+            rememberShadowVisit("leaf");
+            rememberShadowSession({...games[1], token: "private-tab-token"});
             localStorage.guystationShadowMode = "true";
-            document.getElementById("search").value = currentSearch = "Lake";
-            draw({system: "snes", games: {}, openFolders: {}});
-        }, token);
+            document.getElementById("search").value = currentSearch = "Film";
+            draw({system: "media", games: {}, openFolders: {}});
+        }, games);
         const selected = () => page.$eval(".system.selected .game.selected", el =>
             [el.closest(".system").dataset.system, el.dataset.game, el.classList.contains("hidden")]);
-        assert.deepStrictEqual(await selected(), ["snes", "Lake", false]);
+        assert.deepStrictEqual(await selected(), ["media", "Film", false]);
         await page.keyboard.press("Escape");
-        assert.deepStrictEqual(await page.evaluate(() => shortcutEvents), [], "One press only selects the shadow game");
+        assert.deepStrictEqual(await selected(), ["nes", "Leaf", false],
+            "Home selects this browser's most recent visit, even when a different shadow game is selected");
+        assert.deepStrictEqual(await page.evaluate(() => shortcutEvents), []);
         await page.keyboard.press("Escape");
-        await page.waitForFunction(() => shadowSession === null && !disableMenuControls);
-        assert.deepStrictEqual(await selected(), ["nes", "Leaf", false]);
+        await page.waitForSelector(".modal #are-you-sure");
+        assert.match(await page.$eval("#are-you-sure", form => form.innerText), /Quit all 3 Shadow games for everyone/);
+        assert.deepStrictEqual(await page.evaluate(() => shortcutEvents), [], "Double Escape must wait for confirmation");
         assert.strictEqual(await page.$eval("#search", input => input.value), "");
         assert.strictEqual(await page.$$eval(".system.selected .game.children-showing", items => items.length), 2);
-        assert.deepStrictEqual(await page.evaluate(() => shortcutEvents), [["shadow-quit", {token}]]);
+        await page.click(".modal #are-you-sure button:last-child");
+        await page.waitForFunction(() => shadowSession === null && !disableMenuControls);
+        const quit = [["shadow-quit-all", {quitIds: games.map(game => game.quitId)}]];
+        assert.deepStrictEqual(await page.evaluate(() => shortcutEvents), quit);
 
-        // A public shadow marker does not give this tab permission to quit either game.
+        // No remaining Shadow games must never redirect a shortcut to the TV.
         await page.keyboard.press("Escape");
         await page.keyboard.press("Escape");
-        assert.deepStrictEqual(await page.evaluate(() => shortcutEvents), [["shadow-quit", {token}]]);
+        assert.deepStrictEqual(await page.evaluate(() => shortcutEvents), quit);
         await page.evaluate(() => { localStorage.guystationShadowMode = "false"; });
         await page.keyboard.press("Escape");
         assert.deepStrictEqual(await selected(), ["snes", "Lake", false]);
-        assert.deepStrictEqual(await page.evaluate(() => shortcutEvents), [["shadow-quit", {token}]]);
+        assert.deepStrictEqual(await page.evaluate(() => shortcutEvents), quit);
         assert.deepStrictEqual(errors, []);
     } finally {
         await context.close();
@@ -1598,7 +1611,7 @@ async function run() {
         assert.strictEqual(await page.$("#settings-form #back-to-power-options"), null);
         assert.deepStrictEqual(await page.$$eval("#settings-form h3, #settings-form input[type='checkbox'], #settings-form button",
             controls => controls.map(el => el.matches("input") ? el.id : el.textContent.trim())), [
-            "Browser", "classic-view", "require-manual-quit", "remote-mode-checkbox", "shadow-mode", "Preview",
+            "Browser", "classic-view", "require-manual-quit", "remote-mode-checkbox", "shadow-mode", "speed-overlay", "Preview",
             "System", "windowed-checkbox", "dedicated-menu-window", "motion-detect-game-checkbox", "Update"
         ]);
         assert.strictEqual(await page.$eval("#require-manual-quit", el => el.closest("label").textContent.trim()), "Require Quit");
@@ -1612,6 +1625,7 @@ async function run() {
         assert.strictEqual(await page.$eval("#require-manual-quit", el => el.checked), false);
         assert.strictEqual(await page.$eval("#remote-mode-checkbox", el => el.closest("label").textContent.trim()), "Remote Mode");
         assert.strictEqual(await page.$eval("#shadow-mode", el => el.closest("label").textContent.trim()), "Shadow Mode");
+        assert.strictEqual(await page.$eval("#speed-overlay", el => el.closest("label").textContent.trim()), "Speed Overlay");
         assert.deepStrictEqual(await page.$$eval("#screensaver-minutes option", options => options.map(o => o.text)),
             ["Off", "1 Minute", "5 Minutes", "10 Minutes", "15 Minutes", "30 Minutes"]);
         assert.strictEqual(await page.$eval("#screensaver-minutes", el => el.value), "5");
@@ -1620,6 +1634,7 @@ async function run() {
             await page.click("#classic-view");
             await page.click("#remote-mode-checkbox");
             await page.click("#shadow-mode");
+            await page.click("#speed-overlay");
             await page.select("#screensaver-minutes", "10");
             await page.click("#windowed-checkbox");
         }
@@ -1632,7 +1647,7 @@ async function run() {
         await page.reload();
         await page.waitForSelector("#systems.bookshelf");
         await settings();
-        for (const id of ["require-manual-quit", "classic-view", "remote-mode-checkbox", "shadow-mode", "windowed-checkbox"]) {
+        for (const id of ["require-manual-quit", "classic-view", "remote-mode-checkbox", "shadow-mode", "speed-overlay", "windowed-checkbox"]) {
             assert.strictEqual(await page.$eval("#" + id, el => el.checked), false);
         }
         assert.strictEqual(stationUpdates.length, 0);
@@ -1683,6 +1698,7 @@ async function run() {
         assert.strictEqual(await page.$eval("#require-manual-quit", el => el.checked), true);
         assert.strictEqual(await page.$eval("#remote-mode-checkbox", el => el.checked), true);
         assert.strictEqual(await page.$eval("#shadow-mode", el => el.checked), true);
+        assert.strictEqual(await page.$eval("#speed-overlay", el => el.checked), true);
         assert.strictEqual(await page.$eval("#screensaver-minutes", el => el.value), "10", "Saved delay survives a reload");
         assert.strictEqual(await page.$eval("#windowed-checkbox", el => el.checked), true);
         await page.click("#shadow-mode");
@@ -1876,12 +1892,18 @@ async function run() {
         const nested = {system: "nes", game: "Echo", parents: ["Folder"]};
         await checkLaunch(nested);
         assert.deepStrictEqual(await selected(), ["nes", "Echo"]);
-        io.emit("shadow-game", nested);
+        const shadowEcho = {...nested, quitId: "nes-echo", ready: true, playing: true};
+        const shadowSnes = {system: "snes", game: "Echo", parents: [], quitId: "snes-echo", ready: true, playing: false};
+        io.emit("shadow-games", [shadowEcho, {...shadowSnes, ready: false}]);
         await page.waitForSelector(card("nes", "Echo") + " .shadow-playing-icon");
         assert.deepStrictEqual(await selected(), ["nes", "Echo"]);
         assert.strictEqual(await page.$(".game.playing"), null, "the shadow marker must not enable TV controls");
         assert.strictEqual(await page.$$eval(".shadow-playing-icon", icons => icons.length), 2);
         assert.strictEqual(await page.$(card("snes", "Echo") + " .shadow-playing-icon"), null);
+        io.emit("shadow-games", [shadowEcho, shadowSnes]);
+        await page.waitForSelector(card("snes", "Echo") + " .shadow-playing-icon");
+        assert.strictEqual(await page.$$eval(".shadow-playing-icon", icons => icons.length), 3,
+            "Show both games and the NES game's Recent shortcut, without marking a pending launch");
         await page.evaluate(() => {
             systemsDict.nes.games.Folder.games.Echo.playing = true;
             redraw();
@@ -1902,7 +1924,10 @@ async function run() {
                     Math.min(shadow.top, bounds.top) >= el.parentElement.getBoundingClientRect().top;
             }));
         }
-        io.emit("shadow-game", null);
+        io.emit("shadow-games", [shadowSnes]);
+        await page.waitForFunction(() => document.querySelectorAll(".shadow-playing-icon").length === 1);
+        assert(await page.$(card("snes", "Echo") + " .shadow-playing-icon"));
+        io.emit("shadow-games", []);
         await page.waitForSelector(".shadow-playing-icon", {hidden: true});
         assert.strictEqual(await page.$(".shadow-playing"), null);
         assert(await page.$(".playing .fa-gamepad"));
@@ -2014,9 +2039,9 @@ async function run() {
         await checkFolder(folder, false, card("nes", "Echo"));
         await page.type("#search", "Echo");
         await page.waitForFunction(() => !document.querySelector(".bookshelf [data-is-recent]"));
-        io.emit("shadow-game", nested);
+        io.emit("shadow-games", [shadowEcho, shadowSnes]);
         await page.waitForSelector(card("nes", "Echo") + " .shadow-playing-icon");
-        assert.strictEqual(await page.$$eval(".shadow-playing-icon", icons => icons.length), 1);
+        assert.strictEqual(await page.$$eval(".shadow-playing-icon", icons => icons.length), 2);
         assert.strictEqual(await page.$$eval(".bookshelf-game", rows => rows.filter(row => row.getClientRects().length).length), 2);
         assert.deepStrictEqual(await coverSize("nes", "Echo"), rootSize);
         await checkFolderBackground("nes", "Echo", false);
@@ -2030,9 +2055,11 @@ async function run() {
         await page.waitForSelector("#systems:not(.bookshelf)");
         assert.strictEqual(await page.$eval("#search", el => el.value), "Echo");
         assert.deepStrictEqual(await selected(), searchSelection);
-        assert(await page.$$eval(scope("nes") + ' .game[data-game="Echo"]', copies =>
-            copies.length > 1 && copies.every(el => el.querySelector(".game-title .shadow-playing-icon.fa-moon"))));
-        io.emit("shadow-game", null);
+        for (const system of ["nes", "snes"]) {
+            assert(await page.$$eval(scope(system) + ' .game[data-game="Echo"]', copies =>
+                copies.length > 1 && copies.every(el => el.querySelector(".game-title .shadow-playing-icon.fa-moon"))));
+        }
+        io.emit("shadow-games", []);
         await page.waitForFunction(() => !document.querySelector(".shadow-playing-icon"));
         await page.reload();
         await page.waitForSelector(".player-wrapper");

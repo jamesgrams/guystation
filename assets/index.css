@@ -543,11 +543,16 @@ body:not(.bookshelf-mode) #time {
     margin-right: 8px;
 }
 
+#power-options-form {
+    width: min(390px, 100vw);
+    box-sizing: border-box;
+}
 #power-options-form button {
     width: 100%;
     margin-left: 0;
 }
 
+#power-options-form #refresh-page + button,
 #power-options-form #open-settings {
     margin-top: 12px;
 }
@@ -802,6 +807,13 @@ body:not(.bookshelf-mode) #time {
     margin-top: 6px;
 }
 #tv-remotes-form .tv-power { margin: 15px 0; }
+@media (max-width: 425px) {
+    #tv-remotes-form .tv-row:has([data-command=art], [data-command=pairPower]) button {
+        padding: 3px;
+        font-size: clamp(16px, 4.7vw, 20px);
+        line-height: 1.05;
+    }
+}
 #tv-remotes-form [data-command=wake] { color: #a8efbd; }
 #tv-remotes-form [data-command=powerOff], #tv-remotes-form .tv-manage button:last-child { color: #ffaca5; }
 #tv-remotes-form .tv-power button:before {
@@ -1395,7 +1407,7 @@ body {
     text-align: center;
 }
 
-.modal [data-shadow] .screencast-wrapper { position: relative; }
+.modal #remote-screencast-form .screencast-wrapper { position: relative; }
 /* The game already draws its pointer. Cover the fullscreen surface and
    letterboxing too, even when touch mode moves the video outside the modal.
    Browser tabs opt back into the local mouse while it's moving. */
@@ -1428,8 +1440,30 @@ body {
 }
 
 #shadow-status, .shadow-notice { text-align: center; overflow-wrap: anywhere; }
+#shadow-launch-form {
+    width: min(480px, 100vw);
+    box-sizing: border-box;
+}
+#shadow-launch-form #shadow-status {
+    padding: 12px 8px 22px;
+    line-height: 1.3;
+}
+#remote-screencast-form #shadow-status { padding: 4px 0 12px; }
 #shadow-controls { clear: both; display: flex; justify-content: flex-end; gap: 10px; }
-#shadow-controls button { margin-left: 0; }
+#shadow-controls button { margin-left: 0; min-width: 0; overflow-wrap: anywhere; }
+#shadow-launch-form .shadow-notice {
+    margin: 0 0 20px;
+    color: #ddd;
+    font-size: .8em;
+    line-height: 1.25;
+}
+#shadow-launch-form #shadow-controls:has(> :nth-child(3)) { flex-direction: column; }
+#shadow-launch-form #shadow-controls:has(> :nth-child(3)) button { width: 100%; }
+@media (max-width: 460px) {
+    #shadow-launch-form #shadow-controls { flex-direction: column; }
+    #shadow-launch-form #shadow-controls button { width: 100%; }
+    #remote-screencast-form #shadow-controls button { font-size: 22px; }
+}
 .screencast-tools { display: flex; flex-flow: row-reverse wrap; align-items: center; gap: 10px; }
 .modal:not(.fit-screen) .screencast-tools { margin-top: 20px; }
 .modal:not(.fit-screen) #remote-screencast-form .screencast-tools .screen-button {
@@ -1466,12 +1500,12 @@ body {
 }
 
 /* The normal preview has its own action. Expanded views use only their overlay. */
-.modal:not(.fit-screen) .screencast-wrapper:not(:fullscreen) #shadow-speed-button,
+.modal:not(.fit-screen) .screencast-wrapper:not(:fullscreen) .speed-overlay,
 .modal #remote-screencast-form:has(:fullscreen) .speed-action,
 .modal #remote-screencast-form:not(:has(.screencast-wrapper)) .speed-action,
-.black-background #shadow-speed-button { display: none; }
+.black-background .speed-overlay { display: none; }
 
-.modal #shadow-speed-button {
+.modal .speed-overlay {
     position: absolute;
     z-index: 2;
     top: 5px;
@@ -1484,7 +1518,7 @@ body {
     font-size: 22px;
 }
 
-.modal #shadow-speed-button:is(:hover, :focus-visible) { opacity: 1; }
+.modal .speed-overlay:is(:hover, :focus-visible) { opacity: 1; }
 
 .video-container {
     position: relative;
@@ -1858,13 +1892,13 @@ body {
     font-size: 28px;
 }
 
-.modal #shadow-speed-button[aria-pressed="true"] {
+.modal .speed-overlay[aria-pressed="true"] {
     opacity: 0.8;
 }
 
 .black-background .key-button.speed-up[aria-pressed="true"]::after,
 .modal .screencast-tools .speed-action[aria-pressed="true"]::after,
-.modal #shadow-speed-button[aria-pressed="true"]::after {
+.modal .speed-overlay[aria-pressed="true"]::after {
     display: block;
     content: attr(data-speed);
     font-size: 16px;

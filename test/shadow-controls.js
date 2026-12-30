@@ -9,7 +9,7 @@ const vm = require("vm");
 const {readEzNativeIni, readBlastemConfig} = require("../src/lib/ez-config-files");
 const {translateEzKey} = require("../src/lib/ez-bindings");
 const {inputNames} = require("../src/lib/x11map");
-const {prepareShadowControls, createShadowControls, shadowPadKeys, shadowPlayerCounts} = require("../src/lib/shadow-controls");
+const {prepareShadowControls, createShadowControls, createShadowBindings, shadowPadKeys, shadowPlayerCounts} = require("../src/lib/shadow-controls");
 
 async function dolphinProfiles(root) {
     const {inheritSettings} = require("../src/lib/shadow-preferences");
@@ -520,7 +520,69 @@ async function inputs() {
     assert.deepStrictEqual([commands, scrolls], [[], []]);
 }
 
-profiles().then(inputs).catch(err => {
+async function workerPorts() {
+    // Exercise the worker's IPC handler and real key tracking without a TV,
+    // emulator, or external display. One WebRTC viewer can own several pads.
+    const worker = require.resolve("../src/lib/shadow-worker");
+    const streams = [], errors = [], events = [];
+    const pads = shadowPadKeys("snes");
+    const bindings = createShadowBindings({system: "snes", send: (key, down) =>
+        events.push([pads.findIndex(pad => pad.A === key), down])});
+    const handle = vm.runInNewContext((await fs.readFile(worker, "utf8")) +
+        "\ncontrols = bindings; desktop = display; handle;", {
+        require: require("module").createRequire(worker), setTimeout,
+        process: Object.assign(new EventEmitter(), {connected: true, send: message => errors.push(message)}),
+        bindings, display: {
+            async watch(player = 0) { streams.push(["open", player]); },
+            async unwatch(player) { streams.push(["close", player]); },
+            async signal() { throw new Error("Invalid answer"); }
+        }
+    });
+    const action = (type, data) => handle({type, data});
+    const press = controllerNum => action("input", {path: "/screencast/gamepad",
+        body: {controllerNum, event: {type: 1, code: 0x130, value: 1}}});
+    const guest = {player: 2, generation: 1};
+    await action("watch", {players: [0, 1]});
+    await action("watch", guest);
+    for (const port of [0, 1, 2, 3]) await press(port);
+    assert.deepStrictEqual(events.splice(0), [[0, true], [1, true], [2, true]]);
+    await action("controllers", {...guest, players: [2, 3]});
+    await press(3);
+    assert.deepStrictEqual(events.splice(0), [[3, true]]);
+    assert.deepStrictEqual(streams.splice(0), [["open", 0], ["open", 2]]);
+    await action("unwatch", guest);
+    await press(3);
+    assert.deepStrictEqual(events.splice(0), [[2, false], [3, false]]);
+    assert.deepStrictEqual(streams.splice(0), [["close", 2]]);
+
+    const replacement = {player: 2, generation: 2, players: [2, 3]};
+    await action("watch", replacement);
+    await press(2);
+    await press(3);
+    await action("controllers", {...guest, players: [2]});
+    await action("unwatch", guest);
+    assert.deepStrictEqual(events.splice(0), [[2, true], [3, true]]);
+    await action("signal", replacement);
+    assert.strictEqual(errors[0].type, "peer-error");
+    await press(3);
+    assert.deepStrictEqual(events.splice(0), [[2, false], [3, false]]);
+    assert.deepStrictEqual(streams.splice(0), [["open", 2], ["close", 2]]);
+
+    // Assign the two free slots locally, then hand the game off. No pad
+    // leaks into the resumed game until that viewer claims its ports.
+    await action("controllers", {players: [0, 1, 2, 3]});
+    await press(2);
+    await press(3);
+    await action("home");
+    assert.deepStrictEqual(events.splice(0), [[2, true], [3, true], [0, false], [1, false], [2, false], [3, false]]);
+    await action("watch");
+    await press(1);
+    await press(0);
+    assert.deepStrictEqual(events.splice(0), [[0, true]]);
+    bindings.close();
+}
+
+profiles().then(inputs).then(workerPorts).catch(err => {
     console.error(err);
     process.exitCode = 1;
 });

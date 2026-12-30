@@ -16,7 +16,7 @@ const {inheritSettings} = require("./shadow-preferences");
 const run = promisify(execFile);
 const wait = promisify(setTimeout);
 
-let desktop, controls, speed, emulator, gameWindow, gamePage, paused, watching, closing;
+let desktop, controls, speed, emulator, gameWindow, gamePage, paused, closing;
 const send = (type, data) => {
     if (process.connected) process.send({type, data}, () => {});
 };
@@ -352,30 +352,40 @@ async function setPaused(value) {
     }, value);
 }
 
-// The owner controls the emulator's lifecycle. Guests can only join or
-// leave their own stream. A late packet must not affect a reused slot.
-const guests = new Map();
+// Each device has one stream, identified by its first player, and can
+// control several emulator ports. Releasing a viewer must release all
+// its keys, while adding a controller must preserve existing holds.
+const viewers = new Map();
+function assignPorts(player, generation, players = [player]) {
+    const previous = viewers.get(player);
+    if (previous) {
+        for (const port of previous.players) {
+            if (previous.generation !== generation || !players.includes(port)) controls.release(port);
+        }
+    }
+    if (players.length) viewers.set(player, {generation, players});
+    else viewers.delete(player);
+}
+
 async function handleGuest(type, data) {
     const {player, generation} = data;
-    if (!watching || !Number.isInteger(player) || player < 1 || player > 3) return;
-    if (type === "watch" && guests.get(player) >= generation) return;
-    if (type !== "watch" && (!guests.has(player) || guests.get(player) !== generation)) return;
+    if (!viewers.has(0) || !Number.isInteger(player) || player < 1 || player > 3) return;
+    const guest = viewers.get(player);
+    if (type === "watch" && guest && guest.generation >= generation) return;
+    if (type !== "watch" && (!guest || guest.generation !== generation)) return;
     try {
-        if (type === "watch") {
-            if (guests.has(player)) controls.release(player);
-            guests.set(player, generation);
-            await desktop.watch(player, generation);
+        if (type === "watch" || type === "controllers") {
+            assignPorts(player, generation, data.players);
+            if (type === "watch") await desktop.watch(player, generation);
         } else if (type === "signal") {
             await desktop.signal(data);
         } else if (type === "unwatch") {
-            guests.delete(player);
-            controls.release(player);
+            assignPorts(player, generation, []);
             await desktop.unwatch(player);
         }
     } catch (err) {
         // A bad SDP answer from one viewer must not quit everyone else's game.
-        guests.delete(player);
-        controls.release(player);
+        assignPorts(player, generation, []);
         await desktop.unwatch(player).catch(() => {});
         send("peer-error", {player, generation, error: "Could not connect to the shadow game. Try joining again."});
     }
@@ -384,28 +394,32 @@ async function handleGuest(type, data) {
 async function handle({type, data}) {
     if (closing) return;
     if (data && data.player !== undefined && data.player !== 0 &&
-        (type === "watch" || type === "unwatch" || type === "signal")) return handleGuest(type, data);
+        (type === "watch" || type === "unwatch" || type === "signal" || type === "controllers")) return handleGuest(type, data);
+    const watching = viewers.has(0);
     if (type === "launch") await launch(data);
     else if (type === "watch") {
-        watching = true;
+        assignPorts(0, undefined, data ? data.players : undefined);
         if (!data || !data.waitForVideo) await setPaused(false);
         await desktop.watch();
+    } else if (watching && type === "controllers") {
+        assignPorts(0, undefined, data.players);
     } else if (watching && type === "play") {
         await setPaused(false);
         if (speed) await speed.start();
     } else if (watching && type === "speed" && speed && !paused) {
         await speed.tap(data);
     } else if (type === "home" || type === "unwatch") {
-        watching = false;
-        guests.clear();
+        viewers.clear();
         if (speed) await speed.stop();
         controls.release();
         await setPaused(true);
         await desktop.unwatch();
     } else if (watching && type === "signal") await desktop.signal(data);
-    else if (watching && type === "input") {
-        const player = data && data.body && data.body.controllerNum;
-        if (!player || guests.has(player)) controls.input(data);
+    else if (watching && type === "input" && data && data.body) {
+        const {controllerNum = 0} = data.body;
+        for (const viewer of viewers.values()) {
+            if (viewer.players.includes(controllerNum)) return controls.input(data);
+        }
     }
 }
 

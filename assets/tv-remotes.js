@@ -6,11 +6,15 @@ window.tvRemotes = (() => {
     const types = {
         roku: "Roku TV",
         webos: "LG webOS",
+        samsung: "Samsung TV (Tizen)",
+        frame: "Samsung The Frame",
         bravia: "Sony BRAVIA"
     };
     const help = {
         roku: "Enable Control by mobile apps in Roku’s advanced system settings. For wake, turn on Fast TV Start under System → Power.",
         webos: "Accept the pairing prompt on your TV. For wake, enable Turn On via Wi-Fi under Mobile TV On or TV On With Mobile, or enable Wake on LAN.",
+        samsung: "Turn on the TV and choose Allow when GuyStation connects. Under Network → Expert Settings, enable IP Remote if available and Power On with Mobile for wake.",
+        frame: "Leave Art Mode, enable IP Remote in Network → Expert Settings and choose Allow on the TV. For full power control, use Edit Remote → Pair Power on supported models. For Wake-on-LAN, enable Power On with Mobile.",
         bravia: "Enable IP control with a pre-shared key on the TV. Turn on Remote Start for wake."
     };
 
@@ -21,7 +25,7 @@ window.tvRemotes = (() => {
     }
 
     function canWake(remote) {
-        return remote.type !== "webos" || !!remote.mac;
+        return !["webos", "samsung", "frame"].includes(remote.type) || !!remote.mac || !!remote.powerPaired;
     }
 
     async function request(body, signal) {
@@ -379,7 +383,8 @@ window.tvRemotes = (() => {
                 key.parentElement.hidden = !sony;
                 key.required = sony && !sameTV();
                 key.placeholder = sameTV() ? "Keep saved key" : "Enter the key set on your TV";
-                hint.textContent = help[type.value];
+                hint.textContent = sameTV() && previous.powerPaired ?
+                    "Power control is paired. Use Pair Power again if the TV has lost its authorization." : help[type.value];
             }
             type.onchange = updateFields;
             ip.oninput = updateFields;
@@ -397,7 +402,8 @@ window.tvRemotes = (() => {
                 submit.disabled = true;
                 try {
                     if( pairAgain || !sameTV() || remote.key ) {
-                        notify(remote.type === "webos" ? "Accept the pairing request on the LG TV…" : "Connecting to the TV…");
+                        notify(remote.type === "webos" ? "Accept the pairing request on the LG TV…" :
+                            ["samsung", "frame"].includes(remote.type) ? "Choose Allow on the Samsung TV…" : "Connecting to the TV…");
                     }
                     const result = await request(remote, signal);
                     if( signal.aborted ) return;
@@ -411,7 +417,28 @@ window.tvRemotes = (() => {
             if( previous ) {
                 const manage = document.createElement("div");
                 manage.className = "tv-row tv-manage";
-                if( previous.type === "webos" ) manage.appendChild(createButton("Pair Again", () => store(true)));
+                if( ["webos", "samsung", "frame"].includes(previous.type) ) manage.appendChild(createButton("Pair Again", () => store(true)));
+                if( previous.type === "frame" ) {
+                    const pair = createButton("Pair Power", async () => {
+                        if( submit.disabled ) return;
+                        if( !sameTV() ) return notify("Save the TV address and type before pairing power control.");
+                        submit.disabled = true;
+                        notify("Leave Art Mode and choose Allow on The Frame…");
+                        try {
+                            const result = await request({id: previous.id, action: "pairPower"}, signal);
+                            if( signal.aborted ) return;
+                            updateList(result.remotes);
+                            const current = list().find(r => r.id === previous.id);
+                            previous.powerPaired = current.powerPaired;
+                            updateFields();
+                            notify("Power control paired.");
+                        } catch(err) {
+                            if( !signal.aborted ) notify(err.message);
+                        } finally { submit.disabled = false; }
+                    });
+                    pair.dataset.command = "pairPower";
+                    manage.appendChild(pair);
+                }
                 async function removeRemote() {
                     submit.disabled = true;
                     try {
@@ -588,10 +615,12 @@ window.tvRemotes = (() => {
                 return;
             }
             const power = row("tv-power");
-            const on = control(power, "wake", "Power On");
-            on.disabled = !canWake(remote);
+            const tvModeOnly = remote.type === "frame" && !canWake(remote);
+            const on = tvModeOnly ? control(power, "tv", "TV Mode") : control(power, "wake", "Power On");
+            on.disabled = !tvModeOnly && !canWake(remote);
             control(power, "powerOff", "Power Off");
-            if( on.disabled ) status.textContent = "Edit this remote and enter the TV’s MAC address to enable wake.";
+            if( tvModeOnly ) status.textContent = "To wake from standby, edit this remote and choose Pair Power or enter its MAC address.";
+            else if( on.disabled ) status.textContent = "Edit this remote and enter the TV’s MAC address to enable wake.";
             const nav = row();
             control(nav, "back", "Back", "reply");
             control(nav, "home", "Home", "home");
@@ -623,7 +652,8 @@ window.tvRemotes = (() => {
             if( remote.type !== "bravia" ) control(playback, "forward", "Fast Forward", "forward");
             const more = row();
             if( remote.type !== "roku" ) control(more, "input", "Input");
-            if( remote.type !== "webos" ) {
+            if( remote.type === "frame" ) control(more, "art", "Art Mode");
+            if( remote.type === "roku" || remote.type === "bravia" ) {
                 const sources = document.createElement("select");
                 sources.setAttribute("aria-label", "Select Input");
                 sources.add(new Option(remote.type === "roku" ? "Input" : "HDMI", ""));

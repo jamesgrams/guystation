@@ -67,6 +67,7 @@ async function fixture(page, server, errors, remotes = [], sent) {
             on() {},
             emit(name, data, reply) {
                 if (name === "mirror-register") return;
+                if (name === "menu-fullscreen") return reply(false);
                 if (name === "mirror-list") return data([{id: "other", name: "Other device"}, {id: "tv", name: "TV"}]);
                 const route = data.url && data.url.split("?")[0];
                 // Leave Browser Controls' video preview waiting for its peer.
@@ -399,7 +400,7 @@ async function check(page, server) {
     await press("Down", "A");
     await focused("require-manual-quit");
     assert(await page.$eval(".modal #require-manual-quit", el => el.checked));
-    if (!server) await press("Down", "Down"); // Remote Mode and Shadow Mode.
+    if (!server) await press("Down", "Down", "Down"); // Remote Mode, Shadow Mode and its speed overlay.
     await press("Down");
     await focused("screensaver-minutes");
     assert.strictEqual(await value(".modal #screensaver-minutes"), "5");

@@ -396,6 +396,28 @@ async function checkTvPowerOff() {
     step(500);
     await settle();
     assert.deepStrictEqual(requests.slice(1), [["wake", "loft"]], "Minus alone still wakes the TV");
+    requests.length = 0;
+    delete client.localStorage.guystationPowerOffRemote;
+    client.syncTvWakeSettings();
+    pads[0] = {...local(0), mapping: "standard", id: "Logitech Gamepad F710 (STANDARD GAMEPAD Vendor: 046d Product: c21f)"};
+    press(0);
+    press(0, 6, 5);
+    press(0);
+    await settle();
+    assert.deepStrictEqual(requests, [], "Standard left trigger is not Select");
+    press(0, 8, 5);
+    step(1000);
+    press(0);
+    await settle();
+    assert.deepStrictEqual(requests.splice(0), [["off", "loft"]], "The Pi shortcut can use the wake TV without automatic disconnect power off");
+    disconnect(0);
+    step(3500);
+    assert.deepStrictEqual(requests, [], "Wake-only must never turn the TV off automatically");
+    pads[0] = {...local(0), mapping: "", id: "Logitech Gamepad F710 (Vendor: 046d Product: c21f)",
+        buttons: Array.from({length: 11}, (_, i) => ({pressed: i === 6 || i === 5}))};
+    step();
+    await settle();
+    assert.deepStrictEqual(requests, [["off", "loft"]], "Raw Linux F710 uses button 6 for Back");
     delete client.localStorage.guystationRemoteMode;
 }
 

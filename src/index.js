@@ -466,7 +466,7 @@ const shadowLaunch = createShadowSession({
     authorize: authorizeShadowPlayer,
     browserWorker: () => startShadowBrowser(browser),
     onLocksChanged: locks => io.emit("shadow-locks", locks),
-    onGameChanged: game => io.emit("shadow-game", game),
+    onGamesChanged: games => io.emit("shadow-games", games),
     recordLaunch: ({system, game, parents, playerId}) => recordItemLaunch(system, game, parents, {id: playerId}, (players.catalogs.get(playerId) || {}).systems),
     recordTime: ({system, game, parents, playerId}, start, end) => recordPlaytime(system, game, parents, start, end, {id: playerId})
 });
@@ -2009,9 +2009,7 @@ async function exposeFunctions() {
         if( action === "open" ) return launchYoutubeCast("");
         return youtubeDial.enabled();
     });
-    if( dedicatedMenuWindow ) {
-        await menuPage.exposeFunction("guystationSetMenuFullscreen", fullscreen => applyBrowserWindowMode(menuPage, fullscreen === true));
-    }
+    await menuPage.exposeFunction("guystationSetMenuFullscreen", fullscreen => applyBrowserWindowMode(menuPage, fullscreen === true));
     await menuPage.exposeFunction("guystationGetMotionDetectGame", async () =>
         getMotionDetectGame((await readSettings()).motionDetectGame));
     await menuPage.exposeFunction("guystationSpeakTranscript", async transcript => {
@@ -2618,14 +2616,18 @@ async function goBack() {
 }
 
 async function applyBrowserWindowMode(page, fullscreen) {
+    // No argument follows the saved launch preference. A null request only
+    // reads the live window state for another device's Power menu.
     if( fullscreen === undefined ) fullscreen = !(await readSettings()).windowed;
     const session = await page.target().createCDPSession();
     try {
         const {windowId, bounds} = await session.send("Browser.getWindowForTarget");
         const isFullscreen = bounds.windowState === "fullscreen";
+        if( fullscreen === null ) return isFullscreen;
         if( isFullscreen !== fullscreen ) {
             await session.send("Browser.setWindowBounds", {windowId, bounds: {windowState: fullscreen ? "fullscreen" : "normal"}});
         }
+        return fullscreen;
     }
     finally {
         await session.detach();
@@ -7504,8 +7506,15 @@ io.on('connection', function(socket) {
     socket.emit("shadow-systems", shadowLaunch.supportedSystems);
     socket.emit("shadow-players", shadowLaunch.playerCounts);
     socket.emit("shadow-locks", shadowLaunch.locks());
-    socket.emit("shadow-game", shadowLaunch.currentGame());
+    socket.emit("shadow-games", shadowLaunch.games());
     socket.emit("switch2-controller-active", switch2Stream.isActive());
+    socket.on("menu-fullscreen", async (fullscreen, reply) => {
+        if( typeof reply !== "function" ) return;
+        if( (fullscreen !== null && typeof fullscreen !== "boolean") || stoppingGuystation ||
+            !menuPage || menuPage.isClosed() ) return reply(null);
+        try { reply(await applyBrowserWindowMode(menuPage, fullscreen)); }
+        catch(err) { reply(null); }
+    });
     socket.on("connect-screencast-streamer", function() {
         if( !serverSocketId && cancelStreamingTimeouts.size ) {
             console.log("screencast streamer connected");

@@ -354,13 +354,16 @@ function checkShadowModeControls(device) {
     client.document.getElementById("screencast").click();
     assert.deepStrictEqual(actions.splice(0), ["cast"], "More still opens a regular screencast");
     client.displayPreferredScreencast = previousScreencast;
-    client.shadowSession = {system: "nes", game: "One", parents: ["Folder"]};
-    assert.strictEqual(client.selectsAnotherShadowGame(nested), false, "Recent points to the paused game");
+    const paused = {system: "nes", game: "One", parents: ["Folder"], ready: true, playing: false, quitId: "nested"};
+    client.shadowGames = [paused];
+    client.rememberShadowVisit(paused.quitId);
+    assert.strictEqual(client.shadowGameFor(nested), paused, "Recent points to the paused game");
     open(select("nes", "One", ["Folder"]), "shadow", 0); // Controller
     const other = select("nes", "One", []);
-    assert.strictEqual(client.selectsAnotherShadowGame(other), true, "same name in a different folder");
+    assert(!client.shadowGameFor(other), "same name in a different folder");
+    assert.strictEqual(client.lastShadowGame(), paused, "Selection alone must not change this browser's last visit");
     open(other, "shadow");
-    client.shadowSession = null;
+    client.shadowGames = [];
     open(select("browser", "Watch", []), "shadow");
     open(select("media", "Movie", []), "shadow");
     open(select("steam", "42", []), "TV");
@@ -537,12 +540,21 @@ function checkShadowMenuHome() {
     client.document.hasFocus = () => true;
     client.navigator.getGamepads = () => pads;
     client.window.localStorage.guystationShadowMode = "true";
-    client.shadowSession = {token: "first"};
-    client.goToPlayingGame = shadow => actions.push(shadow ? "select" : "TV");
-    client.openShadowLaunch = (row, automatic, quitOnly) => {
-        assert(quitOnly && !row && !automatic);
-        actions.push("quit " + client.shadowSession.token);
+    client.shadowGames = [{quitId: "first"}, {quitId: "other"}];
+    client.rememberShadowVisit("first");
+    client.goToPlayingGame = shadow => actions.push(shadow ? "select " + client.lastShadowGame().quitId : "TV");
+    let confirm;
+    client.displayConfirm = (question, yes) => {
+        assert.match(question, /Quit all 2 Shadow games for everyone/);
+        actions.push("confirm");
+        confirm = yes;
     };
+    client.socket.connected = true;
+    client.socket.on("shadow-quit-all", ({quitIds}, ack) => {
+        actions.push("quit " + quitIds.join(","));
+        ack({ok: true});
+    });
+    client.closeModal = client.createToast = () => {};
     client.setTimeout = (fn, delay) => {
         const timer = {fn, due: now + delay};
         if( fn !== client.manageGamepadInput ) timers.add(timer);
@@ -566,18 +578,23 @@ function checkShadowMenuHome() {
     const esc = {key: "Escape", keyCode: 27};
     client.document.onkeydown(esc);
     client.document.onkeyup(esc);
-    assert.deepStrictEqual(actions.splice(0), ["select", "select", "select"], "Mapped Escape and separate pads never combine");
+    assert.deepStrictEqual(actions.splice(0), ["select first", "select first", "select first"],
+        "Mapped Escape and separate pads never combine");
     poll(20, 1, true);
     poll(20, 1, false);
-    assert.deepStrictEqual(actions.splice(0), ["select", "quit first"]);
+    assert.deepStrictEqual(actions.splice(0), ["select first", "confirm"]);
+    confirm();
+    assert.deepStrictEqual(actions.splice(0), ["quit first,other"]);
     poll(600, 0, true);
     poll(2499);
-    assert.deepStrictEqual(actions.splice(0), ["select"]);
+    assert.deepStrictEqual(actions.splice(0), ["select first"]);
     poll(1);
     poll(50, 0, false);
-    assert.deepStrictEqual(actions.splice(0), ["quit first"]);
+    assert.deepStrictEqual(actions.splice(0), ["confirm"], "A long Home press also needs confirmation");
     poll(600, 0, true);
-    client.shadowSession = {token: "replacement"};
+    client.shadowGames[1] = {quitId: "replacement"};
+    client.alertError = message => assert.match(message, /games changed/);
+    confirm();
     poll(2500);
     poll(20, 0, false);
     poll(20, 1, true);
@@ -587,7 +604,8 @@ function checkShadowMenuHome() {
     client.window.localStorage.guystationShadowMode = "false";
     poll(2500);
     client.document.onkeyup(esc);
-    assert.deepStrictEqual(actions, ["select", "select", "select"], "A stale hold must not quit a replacement game or the TV");
+    assert.deepStrictEqual(actions, ["select first", "select first", "select first"],
+        "A stale confirmation or hold must not quit a replacement game or the TV");
 }
 
 function checkRemoteMediaHome() {

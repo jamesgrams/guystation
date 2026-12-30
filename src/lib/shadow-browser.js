@@ -13,6 +13,20 @@ const captureTitle = "GSShadow-" + nonce();
 const tabCaptureFlag = "--auto-select-tab-capture-source-by-title=" + captureTitle;
 const owned = new WeakSet();
 const opening = new Set();
+const selections = new WeakMap();
+
+// Chrome accepts one auto-select title per process. X11 also invalidates
+// xdotool's window search if another worker remaps a window mid-search.
+// Serialize just this setup, never the website loads or playback.
+async function selectTab(browser, task) {
+    const previous = selections.get(browser) || Promise.resolve();
+    const current = previous.then(task, task);
+    selections.set(browser, current);
+    try { await current; }
+    finally {
+        if (selections.get(browser) === current) selections.delete(browser);
+    }
+}
 
 // Puppeteer can report a target before Target.createTarget has returned its ID.
 // Identify it by the unique initial URL, then by object identity across navigation.
@@ -25,7 +39,7 @@ function isShadowTarget(target) {
 async function createStationPage(browser) {
     // In app mode the shadow window may be Chrome's only normal window.
     // Chrome would put newPage() there, including a new TV or PiP launch.
-    if (!browser.targets().some(target => owned.has(target))) return browser.newPage();
+    if (!selections.has(browser) && !browser.targets().some(isShadowTarget)) return browser.newPage();
     const {targetId} = await browser._connection.send("Target.createTarget", {
         url: "about:blank", newWindow: true, background: false
     });
@@ -35,7 +49,7 @@ async function createStationPage(browser) {
 // Open in the existing default context. A second Chrome process must never
 // open the live profile directory. Chrome needs a mapped window to draw the
 // captured tab, even though the TV must keep its own foreground window.
-async function openWindow(browser, title, windows, closed) {
+async function openWindow(browser, title, windows, closed, relay = false) {
     const url = "data:text/html,<title>" + title + "</title>";
     opening.add(url);
     try {
@@ -59,13 +73,18 @@ async function openWindow(browser, title, windows, closed) {
             req.abort()).catch(() => {});
         page.on("request", intercept);
         await page.goto(bootstrap, {timeout: 5000});
-        if (title === captureTitle) {
+        if (!relay) {
             await page.setRequestInterception(false);
             page.removeListener("request", intercept);
         }
         const options = {timeout: 2000};
-        const {stdout} = await run("xdotool", ["search", "--sync", "--onlyvisible", "--all", "--pid",
+        const search = () => run("xdotool", ["search", "--sync", "--onlyvisible", "--all", "--pid",
             String(browser.process().pid), "--name", "^" + title], options);
+        const {stdout} = await search().catch(error => {
+            // Another session can close while xdotool walks the window tree.
+            if (!/BadWindow/.test(error.stderr)) throw error;
+            return search();
+        });
         const id = stdout.trim().split("\n")[0];
         // Chrome can inherit --start-maximized. Even a restored window is
         // clamped to the visible desktop by the WM. Remap only this window
@@ -218,25 +237,37 @@ function startShadowBrowser(browser) {
             }
         }
     }
-    async function launch(spec) {
-        const player = await openWindow(browser, captureTitle, windows, () => closing);
+    async function openCapture() {
+        const title = "GSGame-" + nonce();
+        const player = await openWindow(browser, title, windows, () => closing);
         if (closing) return;
         game = player.page;
         cdp = player.cdp;
         game.once("close", () => close());
         await cdp.send("Emulation.setDeviceMetricsOverride", {width: 1280, height: 720, deviceScaleFactor: 1, mobile: false});
-        const handle = nonce();
-        await game.evaluate(handle => navigator.mediaDevices.setCaptureHandleConfig({
-            handle, permittedOrigins: [location.origin]
-        }), handle);
-        const capture = await openWindow(browser, "GSRelay-" + nonce(), windows, () => closing);
+        const capture = await openWindow(browser, "GSRelay-" + nonce(), windows, () => closing, true);
         if (closing) return;
         sender = capture.page;
         const lost = () => close(new Error("The shadow tab stopped sharing."));
         sender.once("close", lost);
         await sender.exposeFunction("sendSignal", data => notify("signal", data));
         await sender.exposeFunction("captureEnded", lost);
+        const handle = nonce();
+        await game.evaluate((handle, title) => {
+            navigator.mediaDevices.setCaptureHandleConfig({handle, permittedOrigins: [location.origin]});
+            document.title = title;
+        }, handle, captureTitle);
         await timeout(sender.evaluate(captureShadow, handle), 10000, "Chrome could not share the shadow tab.");
+        await game.evaluate(title => { document.title = title; }, title);
+    }
+    async function launch(spec) {
+        await selectTab(browser, async () => {
+            if (closing) return;
+            // Retire even a failed or cancelled picker before the next
+            // worker can claim the shared title.
+            try { await openCapture(); }
+            catch (error) { await close(error); }
+        });
         if (closing) return;
         await game.evaluateOnNewDocument(preparePage);
         await game.goto(spec.siteUrl, {waitUntil: "domcontentloaded", timeout: 25000});

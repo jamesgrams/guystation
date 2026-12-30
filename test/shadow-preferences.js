@@ -21,7 +21,7 @@ async function test() {
         ".config/blastem/blastem.cfg": "video {\n scaling nearest\n aspect 16:9\n fragment_shader /old/plugin\n width 1280\n}\nbindings {\n keys {\n  x ui.exit\n }\n}\n",
         ".config/citra-emu/qt-config.ini": "[Layout]\nlayout_option=2\nlayout_option\\default=false\n[Renderer]\nresolution_factor=3\ngraphics_api=2\ntexture_filter=2\ntexture_filter\\default=true\n[Data%20Storage]\nsdmc_directory=/old/save\n[Controls]\nprofile=6\n",
         ".config/ppsspp/PSP/SYSTEM/ppsspp.ini": "[General]\nCurrentDirectory=/old/save\n[Graphics]\nTextureFiltering=3\nInternalResolution=2\nGraphicsBackend=3 (VULKAN)\n[Sound]\nAudioBufferSize=300\nGlobalVolume=7\nAudioDevice=TV\n[SystemParam]\nLanguage=2\nMacAddress=01:02:03:04:05:06\n",
-        ".pcsxr/pcsxr.cfg": "Bios = HLE\nWidescreen = 1\nMcd1 = /old/save\nGpu = /old/plugin\n",
+        ".pcsxr/pcsxr.cfg": "Bios = HLE\nSpuIrq = 0\nWidescreen = 1\nMcd1 = /old/save\nGpu = /old/plugin\n",
         "pcsx2/bin/inis/PCSX2_ui.ini": "[Filenames]\nBIOS=test.bin\n[GSWindow]\nAspectRatio=16:9\nDefaultToFullscreen=disabled\n[Folders]\nMemoryCards=/old/save\n",
         "pcsx2/bin/inis/GSdx.ini": "Renderer = 1\ninterlace = 2\ncapture_out_dir = /old/capture\n",
         "pcsx2/bin/inis/spu2-x.ini": "[OUTPUT]\nOutput_Module=TV\n[MIXING]\nFinalVolume=74\n",
@@ -88,6 +88,12 @@ async function test() {
         assert.strictEqual(psp.Sound.AudioDevice, undefined);
         assert.strictEqual(psp.SystemParam.MacAddress, undefined);
         const ps1 = read(".pcsxr/pcsxr.cfg", true);
+        // PCSX-R's GetValue reads the first substring match, including partial keys.
+        const cfg = await fs.readFile(path.join(home, ".pcsxr/pcsxr.cfg"), "utf8");
+        const pcsxrValue = key => cfg.slice(cfg.indexOf(key) + key.length).replace(/^[ =]+/, "").split("\n")[0];
+        assert.strictEqual(pcsxrValue("Spu"), "libDFSound.so");
+        assert.strictEqual(pcsxrValue("SpuIrq"), "0");
+        assert.strictEqual(pcsxrValue("Bios"), "HLE");
         assert.strictEqual(ps1.Widescreen, "1");
         assert.strictEqual(ps1.Mcd1, path.join(save, "card1.mcd"));
         const ps2 = read("pcsx2/bin/inis/PCSX2_ui.ini");

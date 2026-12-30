@@ -17,6 +17,18 @@ const run = promisify(execFile), wait = promisify(setTimeout);
 function fixture(req, res) {
     res.setHeader("Content-Type", "text/html");
     if (req.url === "/child") return res.end("<title>Next game</title><body style='height:400vh;background:#c32'>Next</body>");
+    if (req.url === "/red" || req.url === "/green") return res.end(`<title>Shared site</title><body>
+        <script>
+            const color = location.pathname.slice(1);
+            let frame = 0;
+            function draw() {
+                document.body.style.background = color === "red" ? (frame % 2 ? "#d32" : "#e32") : (frame % 2 ? "#2d3" : "#2e3");
+                localStorage[color] = ++frame;
+                requestAnimationFrame(draw);
+            }
+            draw();
+            onkeydown = event => { if (event.isTrusted) localStorage[color + "Key"] = event.code; };
+        </script></body>`);
     if (req.url !== "/game") return res.end("<title>Test TV</title><body style='background:navy'>TV</body>");
     res.end(`<title>Test game</title><body style="margin:0;background:#c32;height:100vh">
     <script>
@@ -34,6 +46,73 @@ function fixture(req, res) {
         document.addEventListener("keydown", e => { if (e.isTrusted) localStorage.keyCode = e.code; });
         document.addEventListener("click", e => { if (e.isTrusted) localStorage.click = "yes"; });
     </script></body>`);
+}
+
+// Two clients can launch different titles on the same website at the same
+// instant. Inspect each relay's outgoing track before any WebRTC encoding.
+async function checkParallel(browser, tv, origin, until) {
+    const workers = [startShadowBrowser(browser), startShadowBrowser(browser)];
+    const stopped = workers.map(worker => new Promise(resolve => worker.once("exit", resolve)));
+    const send = (index, type, data) => workers[index].send({type, data});
+    const input = (index, key) => {
+        for (const down of [true, false]) send(index, "input", {path: "/screencast/buttons", body: {buttons: [key], down}});
+    };
+    const shadows = async () => (await browser.pages()).filter(page => isShadowTarget(page.target()));
+    try {
+        await timeout(Promise.all(workers.map((worker, i) => new Promise((resolve, reject) => {
+            worker.on("message", ({type, data}) => {
+                if (type === "ready") resolve();
+                if (type === "ended") reject(new Error(data));
+            });
+            send(i, "launch", {system: "browser", siteUrl: origin + (i ? "/green" : "/red")});
+        }))), 15000, "Concurrent browser launch stalled");
+        const pages = await shadows();
+        assert.strictEqual(pages.length, 4);
+        const relays = pages.filter(p => p.url().startsWith("http://127.0.0.1/gs-shadow-"));
+        assert.strictEqual(relays.length, 2);
+        await Promise.all(relays.map(p => p.evaluate(() => {
+            const Peer = window.RTCPeerConnection;
+            window.RTCPeerConnection = class extends Peer {
+                constructor() { super(); }
+                addTrack(track, stream) {
+                    if (track.kind === "video") window.capture = new ImageCapture(track);
+                    return super.addTrack(track, stream);
+                }
+            };
+        })));
+        const colors = () => Promise.all(relays.map(p => p.evaluate(async () => {
+            if (!window.capture) return null;
+            const frame = await capture.grabFrame();
+            const ctx = document.createElement("canvas").getContext("2d");
+            ctx.drawImage(frame, 0, 0, 1, 1);
+            frame.close();
+            const [r, g] = ctx.getImageData(0, 0, 1, 1).data;
+            return r > 155 && g < 85 ? "red" : g > 155 && r < 85 ? "green" : "";
+        })));
+        send(0, "watch");
+        await until(async () => (await colors()).includes("red"), "First relay picked the wrong title");
+        send(1, "watch");
+        await until(async () => (await colors()).sort().join() === "green,red", "The relays shared a capture source");
+        input(0, 65);
+        input(1, 66);
+        await until(() => tv.evaluate(() => localStorage.redKey === "KeyA" && localStorage.greenKey === "KeyB"),
+            "A key crossed between Browser games");
+        send(0, "home");
+        await wait(400);
+        const counts = () => tv.evaluate(() => [+localStorage.red, +localStorage.green]);
+        const [red, green] = await counts();
+        await until(async () => (await counts())[1] > green + 5, "Pausing red also paused green");
+        assert.strictEqual((await counts())[0], red, "Red did not pause independently");
+        send(0, "quit");
+        await timeout(stopped[0], 5000, "The first browser worker did not close");
+        assert.strictEqual((await shadows()).length, 2);
+        input(1, 67);
+        await until(() => tv.evaluate(() => localStorage.greenKey === "KeyC"), "Closing red interrupted green");
+        assert.deepStrictEqual(await tv.evaluate(() => unwanted), []);
+    } finally {
+        for (const worker of workers) worker.kill();
+        await timeout(Promise.all(stopped), 6000, "The concurrent browser workers did not close");
+    }
 }
 
 // Receive the offer in a muted, unattached player so the null sink only
@@ -107,6 +186,8 @@ async function check(env, origin, app) {
             for (let i = 0; i + 1 < buffer.length; i += 2) peak = Math.max(peak, Math.abs(buffer.readInt16LE(i)));
             samples += Math.floor(buffer.length / 2);
         });
+        await checkParallel(browser, tv, origin, until);
+        assert.strictEqual(await active(), tvWindow);
         worker = startShadowBrowser(browser);
         stopped = new Promise(resolve => worker.once("exit", () => { ended = true; resolve(); }));
         let signals = Promise.resolve();

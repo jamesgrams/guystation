@@ -7,6 +7,11 @@ const landscape = {width: 844, height: 390, isMobile: true, hasTouch: true};
 const video = ".black-background video";
 const haptics = "#screencast-haptics-checkbox";
 const fullscreen = 'button[aria-label="Fullscreen"]';
+const speedOverlay = ".screencast-wrapper .speed-overlay";
+
+function overlayVisible(page) {
+    return page.$$eval(speedOverlay, buttons => buttons.some(button => button.offsetWidth > 0));
+}
 
 async function loadViewer(page, supportsHaptics = true, preferred = false) {
     await page.goto("http://guystation.invalid/");
@@ -76,6 +81,7 @@ async function checkSpeedAction(page, count) {
     assert(await page.$eval(action, el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight));
     await page.click("#screencast-size-change");
     assert(!await visible());
+    assert(!await overlayVisible(page), "Expanded video has no speed overlay by default");
     await page.click("#screencast-stretch");
     assert(!await visible());
     await page.click("#screencast-size-change");
@@ -114,6 +120,7 @@ async function checkSpeedUp(page, touch) {
     await status({});
     assert(await visible());
     assert(await page.$eval(".modal .speed-action", el => !el.offsetWidth));
+    assert(!await overlayVisible(page), "Touch mode uses only its movable speed button");
     assert(await page.$eval(speed + " .fa-forward", icon => getComputedStyle(icon).fontSize !== "0px"));
     assert(await matchesTouchOpacity(), "Speed Up should match the other touch buttons");
     const before = await page.evaluate(() => { sent.length = 0; return screencastCounter; });
@@ -142,6 +149,57 @@ async function checkSpeedUp(page, touch) {
     await page.evaluate(() => notify("disconnect"));
     await status({active: true});
     assert.strictEqual(await visible(), false);
+}
+
+async function checkDesktopSpeedOverlay(page) {
+    // A 16:9 viewport keeps the control over the picture in all three views.
+    await page.setViewport({width: 1280, height: 720});
+    await page.evaluate(() => { localStorage.guystationShadowSpeedButton = "true"; });
+    await loadViewer(page);
+    const status = data => page.evaluate(state => notify("screencast-speed", state), {
+        shadow: false, available: true, active: false, generation: "desktop", label: "1×", ...data
+    });
+    async function clickOverlay(active) {
+        assert(await overlayVisible(page));
+        assert(await page.$eval(".modal .speed-action", button => !button.offsetWidth));
+        assert.deepStrictEqual(await page.$eval(speedOverlay, button =>
+            [button.getAttribute("aria-label"), button.getAttribute("aria-pressed"), button.dataset.speed]),
+            ["Speed Up", String(active), active ? "2×" : ""]);
+        await page.evaluate(() => { sent.length = 0; });
+        await page.click(speedOverlay);
+        assert.deepStrictEqual(await page.evaluate(() => sent),
+            [{path: "/screencast/speed", data: {generation: "desktop"}}],
+            "Only the speed request should be sent, with no click through to the game");
+        assert(await page.$eval(speedOverlay, button => button !== document.activeElement));
+    }
+    await page.click("#screencast-size-change");
+    await status({shadow: true});
+    assert(!await overlayVisible(page));
+    await status({});
+    await clickOverlay(false);
+    await status({active: true, label: "2×"});
+    await page.click("#screencast-stretch");
+    assert(await page.$(".modal.fit-screen.screencast-stretched"));
+    await clickOverlay(true);
+    await status({});
+    await page.click("#screencast-size-change");
+    assert(!await overlayVisible(page), "The preview already has a toolbar action");
+    assert(await page.$eval(".modal .speed-action", button => !!button.offsetWidth));
+    await page.click(fullscreen);
+    await page.waitForSelector(".screencast-wrapper:fullscreen", {timeout: 3000});
+    await clickOverlay(false);
+
+    // The same spot must reach the game when speed is no longer available.
+    const point = await page.$eval(speedOverlay, button => {
+        const rect = button.getBoundingClientRect();
+        return [rect.left + rect.width / 2, rect.top + rect.height / 2];
+    });
+    await status({available: false});
+    assert(!await overlayVisible(page));
+    await page.mouse.click(...point);
+    assert.deepStrictEqual(await page.evaluate(() => sent.filter(e =>
+        e.path === "/screencast/pointer" && e.data.down !== undefined).map(e => e.data.down)), [true, false]);
+    await page.evaluate(() => document.exitFullscreen());
 }
 
 async function checkDesktopViews(page) {
@@ -341,6 +399,7 @@ async function run() {
         await rotate(page, landscape);
         assert.deepStrictEqual(await rect(page), landscapeDraft);
         await rotate(page, portrait);
+        await page.evaluate(() => { localStorage.guystationShadowSpeedButton = "true"; });
         await loadViewer(page, false);
         await openOptions(page);
         assert(await page.$eval(haptics, el => el.disabled));
@@ -348,12 +407,14 @@ async function run() {
         await page.touchscreen.tap(80, 705);
         assert(await page.evaluate(() => sent.some(e => e.path === "/screencast/buttons" && e.data.down)));
         await checkSpeedUp(page, touch);
+        await page.evaluate(() => { delete localStorage.guystationShadowSpeedButton; });
         await page.setViewport({width: 1024, height: 768, hasTouch: false, isMobile: false});
         await loadViewer(page);
         await checkSpeedAction(page, 5);
         await openOptions(page);
         assert.strictEqual(await page.$(haptics), null);
         await checkDesktopViews(page);
+        await checkDesktopSpeedOverlay(page);
         assert.deepStrictEqual(errors, []);
     } finally {
         await browser.close();

@@ -60,6 +60,34 @@ class Ps1MediaTest(unittest.TestCase):
         exe.write_bytes(b'PS-X EXE')
         self.assertEqual(json.loads(self.prepare(exe).stdout), [str(exe)])
 
+    def test_iso_sector_addresses_are_bcd_and_source_is_untouched(self):
+        image = self.base / 'Game.iso'
+        data = bytearray(76 * 2048)
+        data[16 * 2048:16 * 2048 + 7] = b'\x01CD001\x01'
+        image.write_bytes(data)
+        image.with_suffix('.SBI').write_bytes(b'patch')
+        result = self.prepare(image)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        disc = Path(json.loads(result.stdout)[0])
+        self.assertEqual(disc.parent.parent, self.work)
+        self.assertEqual(disc.with_suffix('.sbi').read_bytes(), b'patch')
+        self.assertEqual(image.read_bytes(), data)
+        raw = disc.read_bytes()
+        self.assertEqual(len(raw), 76 * 2352)
+        for sector, address in [(0, b'\x00\x02\x00'), (16, b'\x00\x02\x16'), (75, b'\x00\x03\x00')]:
+            start = sector * 2352
+            self.assertEqual(raw[start + 12:start + 16], address + b'\x02')
+            self.assertEqual(raw[start + 24:start + 24 + 2048], data[sector * 2048:(sector + 1) * 2048])
+
+    def test_raw_disc_named_iso_needs_no_copy(self):
+        image = self.base / 'Game.iso'
+        # The file size happens to be a multiple of both sector sizes.
+        data = bytearray(128 * 2352)
+        data[16 * 2352 + 24:16 * 2352 + 31] = b'\x01CD001\x01'
+        image.write_bytes(data)
+        self.assertEqual(json.loads(self.prepare(image).stdout), [str(image)])
+        self.assertEqual(list(self.work.iterdir()), [])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,0 +1,278 @@
+"use strict";
+
+const WebSocket = require("ws");
+const {randomBytes} = require("crypto");
+const {request} = require("./http-remotes");
+const {pairPower, controlPower} = require("./samsung-power");
+
+// Samsung Tizen's local v2 remote channel. Only the TV's pairing prompt
+// grants control. Older models which require PIN pairing use a different API.
+const keys = new Map(Object.entries({
+    up: "UP", down: "DOWN", left: "LEFT", right: "RIGHT", select: "ENTER",
+    back: "RETURN", home: "HOME", menu: "MENU", input: "SOURCE",
+    volumeUp: "VOLUP", volumeDown: "VOLDOWN", mute: "MUTE",
+    channelUp: "CHUP", channelDown: "CHDOWN",
+    play: "PLAY", pause: "PAUSE", rewind: "REWIND", forward: "FF"
+}));
+for( const digit of "0123456789" ) keys.set(digit, digit);
+const name = Buffer.from("GuyStation").toString("base64");
+const pairAgain = "Edit this remote, choose Pair Again and allow GuyStation on the Samsung TV.";
+const offline = "Cannot reach the Samsung TV. Check its power, IP address and IP Remote setting.";
+const sessions = new Map();
+const poweringOff = new Set();
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function isFrame(remote, info) {
+    return remote.type === "frame" || !!(info && (String(info.FrameTVSupport).toLowerCase() === "true" ||
+        /LS03/i.test(info.modelName) || /_FTV$/i.test(info.model)));
+}
+
+// The public status endpoint can stay online in standby. Never infer that
+// the screen is on just because its WebSocket port is reachable.
+async function deviceInfo(ip) {
+    for( const port of [8001, 8002] ) {
+        try {
+            const data = JSON.parse(await request(ip, port, "/api/v2/", undefined, {}, 900));
+            if( data.device && typeof data.device === "object" ) return data.device;
+        } catch(err) { /* Some models expose only one endpoint. */ }
+    }
+}
+
+function connect(ip, secure, token, pairing, art = false) {
+    return new Promise((resolve, reject) => {
+        const origin = secure ? "wss://" + ip + ":8002" : "ws://" + ip + ":8001";
+        const query = new URLSearchParams({name});
+        if( secure && token ) query.set("token", token);
+        const channel = art ? "com.samsung.art-app" : "samsung.remote.control";
+        const socket = new WebSocket(origin + "/api/v2/channels/" + channel + "?" + query,
+            {rejectUnauthorized: false, perMessageDeflate: false, followRedirects: false,
+                maxPayload: 65536, handshakeTimeout: 2500});
+        let opened = false, finished = false, key;
+        const timer = setTimeout(() => fail(pairAgain), pairing ? 45000 : 4500);
+        function fail(message, fallback = false) {
+            if( finished ) return;
+            finished = true;
+            clearTimeout(timer);
+            socket.terminate();
+            reject(Object.assign(new Error(message), {fallback}));
+        }
+        socket.once("open", () => { opened = true; });
+        socket.on("error", () => fail(offline, !opened));
+        socket.once("close", () => fail(opened ? pairAgain : offline, !opened));
+        socket.once("unexpected-response", (req, res) => {
+            res.destroy();
+            const denied = res.statusCode === 401 || res.statusCode === 403;
+            fail(denied ? pairAgain : offline, !denied);
+        });
+        function receive(raw) {
+            let reply;
+            try { reply = JSON.parse(raw); }
+            catch(err) { return fail("Unexpected response from the Samsung TV."); }
+            if( !reply || typeof reply.event !== "string" ) return fail(pairAgain);
+            if( ["ms.channel.unauthorized", "ms.channel.timeOut", "ms.error"].includes(reply.event) ) return fail(pairAgain);
+            if( reply.event === "ms.channel.connect" ) {
+                const next = reply.data && reply.data.token;
+                if( next != null && !Number.isSafeInteger(next) &&
+                    (typeof next !== "string" || !/^[!-~]{1,500}$/.test(next)) ) return fail(pairAgain);
+                // A saved token is never retried over the cleartext channel.
+                key = secure ? "8002:" + (next == null ? token : next) : "8001";
+                if( art ) return; // Art requests require the subsequent ready event.
+            } else if( !art || !key || reply.event !== "ms.channel.ready" ) return;
+            finished = true;
+            clearTimeout(timer);
+            socket.removeListener("message", receive);
+            resolve({socket, key});
+        }
+        socket.on("message", receive);
+    });
+}
+
+async function pair(remote) {
+    const {ip, mac} = remote;
+    // A fresh pairing should not compete with a cached remote still connected
+    // to a TV which accepts only one remote from this host.
+    const previous = sessions.get(ip);
+    if( previous ) previous.socket.close();
+    const {socket, key} = await connect(ip, true, "", true).catch(err => {
+        if( !err.fallback ) throw err;
+        return connect(ip, false, "", true);
+    });
+    socket.close();
+    const info = await deviceInfo(ip);
+    // Ethernet models can report a different, inactive Wi-Fi MAC. Let
+    // GuyStation consult its neighbor table for the wired address instead.
+    const detected = info && (info.macAddress || info.mac ||
+        (!/^(wired|ethernet)$/i.test(info.networkType) && info.wifiMac));
+    const result = {key, mac: mac || detected || ""};
+    if( isFrame(remote, info) ) result.frame = true;
+    return result;
+}
+
+function authorized({ip, key}, art = false) {
+    if( !key || !(key === "8001" || key.startsWith("8002:")) ) throw new Error(pairAgain);
+    return connect(ip, key !== "8001", key.slice(5), false, art);
+}
+
+// The Frame's art app replies asynchronously, mixed with unsolicited status
+// broadcasts. Old firmware echoes id, newer firmware echoes request_id.
+function artRequest(socket, value) {
+    return new Promise((resolve, reject) => {
+        const id = randomBytes(16).toString("hex");
+        const request = value ? "set_artmode_status" : "get_artmode_status";
+        const params = {event: "art_app_request", to: "host", data: JSON.stringify({request, id, request_id: id, value})};
+        const timer = setTimeout(fail, 3500);
+        function finish(reply) {
+            clearTimeout(timer);
+            socket.removeListener("message", receive);
+            socket.removeListener("close", fail);
+            if( reply ) resolve(reply);
+            else reject(new Error("The Frame did not confirm Art Mode. Check the TV and its IP Remote setting."));
+        }
+        function fail() { finish(); }
+        function receive(raw) {
+            let reply;
+            try {
+                const frame = JSON.parse(raw);
+                if( frame.event !== "d2d_service_message" ) return;
+                reply = typeof frame.data === "string" ? JSON.parse(frame.data) : frame.data;
+            } catch(err) { return; }
+            if( !reply || (reply.request_id || reply.id) !== id ) return;
+            if( reply.event === "error" || (!value && !["on", "off"].includes(reply.value)) ||
+                (value && reply.value != null && reply.value !== value) ) return fail();
+            finish(reply);
+        }
+        socket.on("message", receive);
+        socket.once("close", fail);
+        socket.send(JSON.stringify({method: "ms.channel.emit", params}), err => { if( err ) fail(); });
+    });
+}
+
+async function setArt(remote, value) {
+    const {socket, key} = await authorized(remote, true);
+    try {
+        const status = await artRequest(socket);
+        if( status.value !== value ) await artRequest(socket, value);
+        return {key, changed: status.value !== value};
+    } finally { socket.close(); }
+}
+
+async function wakeSamsung(remote, wake) {
+    const {ip, mac, powerKey} = remote;
+    let useWake = !powerKey;
+    if( powerKey ) {
+        try {
+            if( await controlPower(ip, powerKey) === "powerOff" ) await controlPower(ip, powerKey, "powerOn");
+        } catch(err) {
+            if( !err.offline || !mac ) throw err;
+            useWake = true;
+        }
+    }
+    if( useWake ) await wake(mac, ip);
+    for( let attempt = 0; attempt < 6; attempt++ ) {
+        if( attempt ) await wait(1000);
+        // A confirmed IP power state is more reliable than the public REST
+        // status, which may be missing or stale on recent Frame firmware.
+        const info = useWake ? await deviceInfo(ip) : {PowerState: "on"};
+        if( info && isFrame(remote, info) ) {
+            // Some Frames report standby while visibly displaying art.
+            // Ask the art app directly, never send a power toggle to wake.
+            try {
+                const result = await setArt(remote, "off");
+                if( result.changed || !info.PowerState || info.PowerState === "on" ) return result;
+            } catch(err) {
+                // The art app can lag behind the network when booting.
+                if( attempt === 5 || (attempt && !err.fallback) ) throw err;
+            }
+        } else if( info && (!info.PowerState || info.PowerState === "on") ) return {};
+        if( !attempt && useWake ) await wake(mac, ip, "direct");
+    }
+    throw new Error("The Samsung TV stayed offline. Enable Power On with Mobile and check its MAC address.");
+}
+
+// Reuse the authorized channel during rapid remote taps, but never replay
+// a key after a socket error. Samsung does not acknowledge individual clicks.
+async function press(remote, button, hold = false) {
+    const {ip, key} = remote;
+    let session = sessions.get(ip);
+    if( !session || session.key !== key || session.socket.readyState !== WebSocket.OPEN ) {
+        if( session ) session.socket.close();
+        session = await authorized(remote);
+        sessions.set(ip, session);
+        session.socket.once("close", () => {
+            clearTimeout(session.idle);
+            if( sessions.get(ip) === session ) sessions.delete(ip);
+        });
+    }
+    clearTimeout(session.idle);
+    function send(Cmd) {
+        const params = {Cmd, DataOfCmd: "KEY_" + button, Option: "false", TypeOfRemote: "SendRemoteKey"};
+        return new Promise((resolve, reject) => session.socket.send(JSON.stringify({method: "ms.remote.control", params}),
+            err => err ? reject(new Error(offline)) : resolve()));
+    }
+    try {
+        // Give the TV a short interval between queued key presses, without
+        // delaying the first click or opening a connection for every button.
+        const now = Date.now();
+        const sendAt = Math.max(now, session.nextClick || 0);
+        session.nextClick = sendAt + 100;
+        if( sendAt > now ) await wait(sendAt - now);
+        if( hold ) {
+            // A tap (or a single Press followed by a delayed Release) only
+            // changes Art Mode on recent Frames. Emulate a held IR remote.
+            try {
+                for( let i = 0; i < 40 && session.socket.readyState === WebSocket.OPEN; i++ ) {
+                    await send("Press");
+                    await wait(100);
+                }
+            } finally {
+                if( session.socket.readyState === WebSocket.OPEN ) await send("Release");
+            }
+        } else await send("Click");
+        return {key: session.key};
+    } finally {
+        clearTimeout(session.idle);
+        if( button === "POWER" || button === "POWEROFF" ) session.socket.close();
+        else session.idle = setTimeout(() => session.socket.close(), 15000).unref();
+    }
+}
+
+async function samsungCommand(remote, action, wake) {
+    if( action === "pair" ) return pair(remote);
+    if( remote.type === "frame" && action === "pairPower" ) return {powerKey: await pairPower(remote.ip)};
+    if( remote.type === "frame" && (action === "art" || action === "tv") ) {
+        return setArt(remote, action === "art" ? "on" : "off");
+    }
+    if( action === "wake" ) return wakeSamsung(remote, wake);
+    if( action === "powerOff" ) {
+        if( poweringOff.has(remote.ip) ) return {};
+        poweringOff.add(remote.ip);
+        let usedToggle = false;
+        try {
+            if( remote.powerKey ) {
+                await controlPower(remote.ip, remote.powerKey, "powerOff");
+                return {};
+            }
+            const info = await deviceInfo(remote.ip);
+            if( isFrame(remote, info) ) {
+                // The art channel can report a stale 'on' after real power-off.
+                // Without discrete IP control, never hold Power in standby.
+                if( !info || !info.PowerState ) throw new Error("Cannot confirm The Frame is on. Try Pair Power in Edit Remote.");
+                if( info.PowerState !== "on" ) return {};
+                usedToggle = true;
+                return await press(remote, "POWER", true);
+            }
+            if( info && info.PowerState && info.PowerState !== "on" ) return {};
+            // Modern Tizen TVs use a toggle. Only send it for confirmed
+            // "on", otherwise use the discrete off key on older models.
+            usedToggle = !!info && info.PowerState === "on";
+            return await press(remote, usedToggle ? "POWER" : "POWEROFF");
+        } finally {
+            if( usedToggle ) setTimeout(() => poweringOff.delete(remote.ip), 3000).unref();
+            else poweringOff.delete(remote.ip);
+        }
+    }
+    if( !keys.has(action) ) throw new Error("Unsupported Samsung TV button.");
+    return press(remote, keys.get(action));
+}
+
+module.exports = {samsungCommand};

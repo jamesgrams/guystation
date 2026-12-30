@@ -491,7 +491,8 @@ var shadowSession = null;
 var shadowSystems = null;
 var shadowPlayerCounts = {};
 var shadowLaunchLocks = {};
-var shadowGame = null;
+var shadowGames = [];
+var shadowVisits = [];
 var touchCount = 0;
 var touchDirection = null;
 var screencastCounter = 0;
@@ -962,12 +963,11 @@ function load() {
         sambaUrl = urlParams.get("smb");
     }
     if( window.tvRemotes ) window.tvRemotes.refresh();
-    if( !isServer ) {
-        try {
-            var savedShadow = JSON.parse(window.sessionStorage.guystationShadow || "null");
-            if( savedShadow && savedShadow.token && savedShadow.game ) shadowSession = savedShadow;
-        } catch(err) { /* Session storage can be disabled. */ }
-    }
+    try {
+        var savedShadow = JSON.parse(window.sessionStorage.guystationShadow || "null");
+        if( savedShadow && savedShadow.token && savedShadow.game ) shadowSession = savedShadow;
+    } catch(err) { /* Session storage can be disabled. */ }
+    loadShadowVisits();
     window.addEventListener("storage", function(event) {
         var viewChanged = event.key === "guystationMenuView" || event.key === null;
         if( viewChanged ) syncSettingsCheckbox("classic-view", !isBookshelfView());
@@ -979,6 +979,11 @@ function load() {
         }
         if( event.key === "guystationShadowMode" || event.key === null ) {
             syncSettingsCheckbox("shadow-mode", shadowModeEnabled());
+        }
+        if( event.key === "guystationShadowVisits" || event.key === null ) loadShadowVisits();
+        if( event.key === "guystationShadowSpeedButton" || event.key === null ) {
+            syncSettingsCheckbox("speed-overlay", speedOverlayEnabled());
+            refreshSpeedOverlay();
         }
         if( event.key === "guystationScreensaverMinutes" || event.key === null ) {
             var delay = document.querySelector(".modal #screensaver-minutes");
@@ -1126,20 +1131,14 @@ function load() {
         // Preserve HTTP authentication on the public proxy's signaling port.
         socket = io.connect(window.location.protocol + "//" + window.location.hostname + ":3000", {withCredentials: true});
         if( window.screenMirror ) window.screenMirror.attach(socket);
-        if( !isServer ) watchScreencastSpeed();
+        watchScreencastSpeed();
         socket.on("switch2-controller-active", setSwitch2ScreencastActive);
         socket.on("shadow-systems", function(systems) { shadowSystems = new Set(systems); });
         socket.on("shadow-players", function(counts) { shadowPlayerCounts = counts; });
-        socket.on("shadow-locks", function(locks) { shadowLaunchLocks = locks; });
-        socket.on("shadow-game", function(game) {
-            if( !shadowGame && !game ) return;
-            shadowGame = game;
-            renderShadowGame();
-            if( !isServer ) updateShadowLaunchButton(document.querySelector(".system.selected .game.selected:not([data-status])"));
-            if( !isBookshelfView() ) setMarquee();
-        });
-        if( !isServer ) socket.on("shadow-ended", function(reply) {
-            if( !shadowSession || shadowViewer ) return;
+        socket.on("shadow-locks", updateShadowLocks);
+        socket.on("shadow-games", updateShadowGames);
+        socket.on("shadow-ended", function(reply, id) {
+            if( !shadowSession || shadowViewer || (id && id !== shadowSession.quitId) ) return;
             rememberShadowSession(null);
             if( reply && reply.error ) alertError(reply.error);
         });
@@ -1151,7 +1150,7 @@ function load() {
         socket.on("connect", function() {
             console.log("socket connected")
             if( didRestart ) window.location.reload();
-            else if( !isServer && !shadowViewer ) rejoinPausedShadow();
+            else if( !shadowViewer ) rejoinPausedShadow();
         });
 
         setTimeout( function() {
@@ -1451,7 +1450,7 @@ function enableControls() {
                     toggleAutoloadProfile();
                 }
                 if( !slDown ) {
-                    slDown = setTimeout(quitMenuShortcut, QUIT_TIME, shadowModeEnabled(), shadowSession);
+                    slDown = setTimeout(quitMenuShortcut, QUIT_TIME, shadowModeEnabled(), shadowQuitKey());
                 }
             }
         }
@@ -1523,12 +1522,12 @@ function quitMenuShortcut(shadow, session) {
     // Never redirect a delayed hold to the TV or a replacement Shadow game.
     if( disableMenuControls || shadow !== shadowModeEnabled() ) return;
     if( !shadow ) document.querySelector("#quit-game").click();
-    else if( session && session === shadowSession ) openShadowLaunch(null, false, true);
+    else if( session && session === shadowQuitKey() ) confirmQuitAllShadows();
 }
 
 function startMenuHome(source) {
     var shadow = shadowModeEnabled();
-    var session = shadow ? shadowSession : null;
+    var session = shadow ? shadowQuitKey() : null;
     var last = keysTime[source];
     var now = performance.now();
     goToPlayingGame(shadow);
@@ -1554,11 +1553,11 @@ function clearPadHome(index) {
 // Home selects the running game in the catalog. Explicit TV controls always use .playing.
 function goToPlayingGame(shadow) {
     if( shadow ) {
-        var target = shadowSession || shadowGame;
-        if( !target || !systemsDict || !systemsDict[target.system] ||
-            document.querySelector(".system.selected .game.selected.shadow-playing") ) return;
+        var target = lastShadowGame();
+        if( !target || !systemsDict || !systemsDict[target.system] ) return;
+        if( shadowMatchesRow(target, document.querySelector(".system.selected .game.selected")) ) return;
         var start = generateStartSystem();
-        if( currentSearch && !document.querySelector(".game.shadow-playing:not(.hidden)") ) clearSearch();
+        if( currentSearch ) clearSearch();
         start.system = target.system;
         start.games[target.system] = {game: target.game, parents: parentsArrayToString(target.parents)};
         draw(start);
@@ -1611,11 +1610,15 @@ function renderShadowGame() {
         row.removeAttribute("aria-description");
         row.querySelector(".shadow-playing-icon").remove();
     }
-    if( !shadowGame ) return;
-    var selector = '#systems .game[data-game="' + encodeURIComponent(shadowGame.game) +
-        '"][data-parents="' + parentsArrayToString(shadowGame.parents) + '"]';
-    for( var row of document.querySelectorAll(selector) ) {
-        if( gameSourceSystem(row) !== shadowGame.system ) continue;
+    for( var game of shadowGames ) {
+        if( !game.ready ) continue;
+        var selector = '#systems .game[data-game="' + encodeURIComponent(game.game) +
+            '"][data-parents="' + parentsArrayToString(game.parents) + '"]';
+        for( var row of document.querySelectorAll(selector) ) {
+            if( gameSourceSystem(row) === game.system ) markShadowGame(row);
+        }
+    }
+    function markShadowGame(row) {
         row.classList.add("shadow-playing");
         var moon = document.createElement("span");
         moon.className = "shadow-playing-icon fas fa-moon";
@@ -2327,7 +2330,7 @@ function draw( startSystem ) {
     if( bookshelf ) drawBookshelves(systemElements, startIndex, performance.now() - buildStarted);
     else drawCarousel(systemElements, startIndex);
     resetBubbleScreenshots();
-    if( shadowGame ) renderShadowGame();
+    if( shadowGames.length ) renderShadowGame();
     // Classic rows handle their own clicks and the carousel clones them. Catch folder links first.
     document.getElementById("systems").addEventListener("click", goToTitleFolder, true);
 
@@ -3217,8 +3220,8 @@ function toggleButtons() {
     }
 
     var screencastButton = document.getElementById("screencast");
+    updateShadowLaunchButton(selectedGame);
     if( !isServer ) {
-        updateShadowLaunchButton(selectedGame);
         screencastButton.onclick = function(e) { e.stopPropagation(); if( !document.querySelector("#remote-screencast-form") ) displayPreferredScreencast(); };
         screencastButton.classList.remove("inactive");
     }
@@ -5328,16 +5331,11 @@ function displayJoypadConfig() {
 
     // Virtual controller section
     var warningSecond = createWarning("Virtual Controller Configuration");
-    warningSecond.setAttribute("title", "The client-connected controller maps to a virtual server controller while streaming. Note: it is recommended to autoload the \"GuyStation Virtual Controller\" EZ config when using a remote controller. This will set up the emulators to know button 0 is A, button 1 is B, etc - the correct mapping for the GuyStation virtual controller. Your controller will be mapped to the GuyStation virtual controller using the mapping below, but it is the GuyStation virtual controller that will be interacting with the emulators.");
+    warningSecond.setAttribute("title", "Virtual Controllers sets how many gamepads this device uses for Screencast and Shadow Launch. Auto detects connected gamepads. In Shadow Launch, other devices can join using the remaining player slots. For regular Screencast, autoload the GuyStation Virtual Controller EZ Config profile to match the virtual button numbers below.");
     warningSecond.classList.add("break", "clear");
     form.appendChild(warningSecond);
 
-    var connectController = localStorage.guystationConnectController;
-    if( connectController ) {
-        connectController = parseInt(connectController); // parseInt of "auto" will fail into default
-        if( !connectController && connectController !== 0 ) connectController = CONTROLLER_CONNECT_OPTIONS[0];
-    }
-    else connectController = CONTROLLER_CONNECT_OPTIONS[0];
+    var connectController = virtualControllerSetting();
 
     var connectMenu = createMenu( connectController.toString(), CONTROLLER_CONNECT_OPTIONS, "connect-controller-select", "Virtual Controllers", function() {
         connectController = this.options[this.selectedIndex].value;
@@ -5621,6 +5619,11 @@ function getClientGamepads(unavailable = []) {
         if( err.name === "SecurityError" || err.name === "NotAllowedError" ) return unavailable;
         throw err;
     }
+}
+
+function virtualControllerSetting() {
+    var count = parseInt(localStorage.guystationConnectController, 10);
+    return CONTROLLER_CONNECT_OPTIONS.includes(count) ? count : "auto";
 }
 
 /**
@@ -5925,10 +5928,24 @@ function createScreencastTools(video, viewer) {
     }).id = "screencast-stretch";
     viewButton("clone", "Picture in picture", function() { video.querySelector("video").requestPictureInPicture(); });
     if( !viewer || !viewer.guest ) {
-        var speed = viewButton("forward", "Speed Up", function() {
-            if( this.closest(".modal") && (!viewer || shadowViewer === viewer) ) requestScreencastSpeed(!!viewer);
-        });
+        function changeSpeed(event) {
+            event.preventDefault();
+            event.stopPropagation();
+            this.blur();
+            if( this.closest(".modal") && !this.classList.contains("hidden") && (!viewer || shadowViewer === viewer) ) {
+                requestScreencastSpeed(!!viewer);
+            }
+        }
+        var speed = viewButton("forward", "Speed Up", changeSpeed);
         speed.classList.add("speed-action", "hidden");
+        if( usesDesktopScreencastView() ) {
+            // Fullscreen includes only the wrapper. Keep this button outside the video’s pointer handlers.
+            var overlay = createButton(speed.innerHTML, changeSpeed);
+            overlay.classList.add("speed-overlay", "no-top", "hidden");
+            overlay.title = speed.title;
+            overlay.setAttribute("aria-label", speed.title);
+            video.appendChild(overlay);
+        }
     }
     return tools;
 }
@@ -5965,37 +5982,62 @@ function applyScreencastView(wrapper, view) {
     else if( view === "fit" || view === "stretch" ) fitscreenVideo(view);
 }
 
-function selectsAnotherShadowGame(row) {
-    if( !shadowSession || !row || !row.hasAttribute("data-game") ||
-        row.hasAttribute("data-is-folder") || row.hasAttribute("data-status") ) return false;
-    var system = gameSourceSystem(row);
-    if( shadowSystems && !shadowSystems.has(system) ) return false;
-    return shadowSession.system !== system || shadowSession.game !== decodeURIComponent(row.getAttribute("data-game")) ||
-        JSON.stringify(shadowSession.parents) !== JSON.stringify(parentsStringToArray(row.getAttribute("data-parents") || ""));
+// Only public launch IDs are shared across tabs. Viewer credentials stay in this tab.
+function loadShadowVisits() {
+    try {
+        var ids = JSON.parse(window.localStorage.guystationShadowVisits || "[]");
+        shadowVisits = Array.isArray(ids) ? ids.filter(id => typeof id === "string") : [];
+    } catch(err) { shadowVisits = []; }
 }
 
-function shadowGameAction(row) {
-    if( shadowSession || !shadowGame || !row || !row.hasAttribute("data-game") ||
-        row.hasAttribute("data-is-folder") || row.hasAttribute("data-status") ||
-        gameSourceSystem(row) !== shadowGame.system || decodeURIComponent(row.dataset.game) !== shadowGame.game ||
-        JSON.stringify(parentsStringToArray(row.dataset.parents || "")) !== JSON.stringify(shadowGame.parents) ) return;
-    // A released game has a free first player, even on single-player systems.
-    if( shadowGame.available && shadowGame.sessionId ) return "claim";
-    if( shadowPlayerCounts[shadowGame.system] > 1 ) return "join";
+function rememberShadowVisit(id) {
+    if( !id ) return;
+    var live = new Set(shadowGames.map(game => game.quitId));
+    shadowVisits = [id, ...shadowVisits.filter(other => other !== id && live.has(other))];
+    try { window.localStorage.guystationShadowVisits = JSON.stringify(shadowVisits); }
+    catch(err) { /* Home still works in this tab when storage is disabled. */ }
+}
+
+function lastShadowGame() {
+    for( var id of shadowVisits ) {
+        var game = shadowGames.find(item => item.quitId === id);
+        if( game ) return game;
+    }
+    // A refresh can restore a tab's token before the initial snapshot arrives.
+    return shadowSession && !shadowSession.quitId ? shadowSession : null;
+}
+
+function shadowMatchesRow(item, row) {
+    return !!(item && row && row.hasAttribute("data-game") && !row.hasAttribute("data-is-folder") &&
+        !row.hasAttribute("data-status") && item.system === gameSourceSystem(row) &&
+        item.game === decodeURIComponent(row.getAttribute("data-game")) &&
+        parentsArrayToString(item.parents) === (row.getAttribute("data-parents") || ""));
+}
+
+function shadowGameFor(row) {
+    return shadowGames.find(item => shadowMatchesRow(item, row)) ||
+        (shadowSession && !shadowSession.quitId && shadowMatchesRow(shadowSession, row) ? shadowSession : null);
+}
+
+function shadowBlocker(system) {
+    if( system === "browser" || system === "media" ) return;
+    var dolphin = ["ngc", "wii"];
+    return shadowGames.find(game => game.system === system || (dolphin.includes(system) && dolphin.includes(game.system)));
 }
 
 function updateShadowLaunchButton(row) {
     var button = document.getElementById("shadow-launch");
     if( !button ) return;
-    button.hidden = false;
-    document.getElementById("game-functions").classList.add("has-shadow");
-    var enabled = shadowSession || (row && !row.hasAttribute("data-is-folder"));
+    var running = shadowGameFor(row);
+    // The TV may take over an existing shadow. Its normal launch still goes directly to the TV.
+    button.hidden = !!isServer && !running;
+    var group = document.getElementById("game-functions");
+    if( button.hidden ) group.classList.remove("has-shadow");
+    else group.classList.add("has-shadow");
+    var enabled = !button.hidden && (running || lastShadowGame() || (row && !row.hasAttribute("data-is-folder")));
     if( enabled ) button.classList.remove("inactive");
     else button.classList.add("inactive");
-    var manage = shadowSession && (!selectsAnotherShadowGame(row) || requireManualQuitBeforeSwitching());
-    var action = shadowGameAction(row);
-    button.title = manage ? "Shadow Launch · " + menuGameTitle(shadowGameEntry(shadowSession)) :
-        action === "claim" ? "Resume Shadow Launch" : action === "join" ? "Join Shadow Launch" : "Shadow Launch";
+    button.title = running ? "Shadow Launch · " + menuGameTitle(shadowGameEntry(running)) : "Shadow Launch";
     button.setAttribute("aria-label", button.title);
     button.onclick = enabled ? function(event) {
         event.stopPropagation();
@@ -6028,26 +6070,38 @@ function shadowPlayerContext() {
     return payload;
 }
 
-function rejoinPausedShadow(onMissing) {
+function rejoinPausedShadow() {
     var saved = shadowSession;
     if( !saved ) return;
     socket.emit("shadow-rejoin", {token: saved.token, ...shadowPlayerContext()}, function(reply) {
-        if( !reply || !reply.missing || shadowSession !== saved ) return;
-        if( onMissing ) onMissing();
-        else if( !shadowViewer ) rememberShadowSession(null);
+        if( !reply || shadowSession !== saved || shadowViewer ) return;
+        if( reply.missing ) rememberShadowSession(null);
+        else if( reply.ok && reply.quitId && !saved.quitId ) {
+            // Reloading during startup can precede the launch acknowledgment.
+            rememberShadowSession({...saved, quitId: reply.quitId});
+            rememberShadowVisit(reply.quitId);
+        }
     });
 }
 
-function shadowLaunchTarget(row, resuming) {
+function shadowToken() {
     var bytes = window.crypto.getRandomValues(new Uint8Array(16));
+    return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+}
+
+function shadowLaunchTarget(row, running) {
+    // Resuming and joining keep the original worker's profiles and attachments.
+    if( running ) return running.sessionId ? {
+        system: running.system, game: running.game, parents: running.parents, token: shadowToken()
+    } : running;
     var target = {
-        token: Array.from(bytes, b => b.toString(16).padStart(2, "0")).join(""),
+        token: shadowToken(),
         system: gameSourceSystem(row),
         game: decodeURIComponent(row.getAttribute("data-game")),
         parents: parentsStringToArray(row.getAttribute("data-parents") || "")
     };
     // The server resolves these names once, without applying EZ Config to the TV.
-    if( !resuming && !["browser", "media", "steam"].includes(target.system) ) {
+    if( !["browser", "media", "steam"].includes(target.system) ) {
         var gameProfiles = gameEzAssignments(target);
         if( gameProfiles.some(Boolean) ) target.gameProfiles = gameProfiles;
         var profiles = getCurrentAutoloadProfiles();
@@ -6074,21 +6128,77 @@ function shadowGameEntry(target) {
     return entry || {game: target.game};
 }
 
-// Resuming a released game transfers Player 1. Guests still join a running game.
-function openShadowLaunch(row, automatic, quitOnly) {
-    if( isServer || makingRequest || shadowViewer || pendingScreencastOpen || screencastViewerId || document.querySelector(".modal") ) return;
+// The server assigns game ports. The first two pads in a browser can be
+// Players 1 and 3 if a guest already has Player 2.
+function startShadowControllers(viewer, reply, setting, requested, limit, changed) {
+    var pending = false, retryAfter = 0;
+    viewer.padMaps = [];
+    function assign(info, count) {
+        var previous = viewer.players;
+        var players = info.players || [info.player || 0];
+        viewer.players = players;
+        viewer.padProfiles = info.padProfiles || [info.padProfile];
+        // Even with gamepads disabled, keyboard and touch use the first slot.
+        currentConnectedVirtualControllers = setting === 0 ? 0 : players.length;
+        var partial = players.length < Math.min(count, limit);
+        if( partial ) retryAfter = performance.now() + SCREENCAST_GAMEPAD_RETRY_INTERVAL;
+        if( !previous || previous.length !== players.length || partial !== viewer.partial ) {
+            viewer.partial = partial;
+            changed(players, partial);
+        }
+    }
+    function expand() {
+        if( pending || !viewer.ready || !socket.connected || viewer.players.length >= limit ||
+            performance.now() < retryAfter ) return;
+        var count = Math.min(limit, defaultVirtualControllerCount());
+        if( count <= viewer.players.length ) return;
+        pending = true;
+        var timeout = setTimeout(() => finish(), SCREENCAST_GAMEPAD_REQUEST_TIMEOUT);
+        function finish(info) {
+            if( !timeout ) return;
+            clearTimeout(timeout);
+            timeout = null;
+            pending = false;
+            if( shadowViewer !== viewer || autoExpandScreencastPads !== expand || !viewer.ready ) return;
+            if( info && info.ok && info.players ) assign(info, count);
+            else retryAfter = performance.now() + SCREENCAST_GAMEPAD_RETRY_INTERVAL;
+        }
+        socket.emit("shadow-controllers", {token: viewer.token, numControllers: count}, finish);
+    }
+    viewer.players = null;
+    assign(reply, requested);
+    autoExpandScreencastPads = setting === "auto" && reply.players ? expand : null;
+    if( autoExpandScreencastPads ) expand();
+}
+
+// The selected game's window and this tab's previous game are independent.
+// Only an explicit replacement may end the previous game.
+function openShadowLaunch(row, automatic) {
+    if( makingRequest || shadowViewer || pendingScreencastOpen || screencastViewerId || document.querySelector(".modal") ) return;
     if( !socket || !socket.connected ) return alertError("Waiting for a connection to GuyStation");
-    if( !shadowSession && (!row || row.hasAttribute("data-is-folder") || row.hasAttribute("data-status")) ) return;
-    var different = selectsAnotherShadowGame(row);
-    var notice = different && requireManualQuitBeforeSwitching() ? "Quit the current shadow game before opening another." : "";
-    var previous = different && !notice ? shadowSession : null;
-    var action = shadowGameAction(row);
-    var claimId = action === "claim" ? shadowGame.sessionId : null;
-    var target = previous || !shadowSession ? shadowLaunchTarget(row, !!claimId) : shadowSession;
+    var last = lastShadowGame();
+    var selected = row && row.hasAttribute("data-game") && !row.hasAttribute("data-is-folder") && !row.hasAttribute("data-status");
+    var running = selected ? shadowGameFor(row) : last;
+    if( !running && (!selected || isServer) ) return;
+    var notice = "";
+    var blocker = !running && shadowBlocker(gameSourceSystem(row));
+    var previous = !running && (blocker || (last && !last.playing && last.paused !== false && last));
+    if( previous && (requireManualQuitBeforeSwitching() || previous.playing || previous.paused === false) ) {
+        notice = "Quit the current Shadow game before opening another game on this emulator.";
+        if( requireManualQuitBeforeSwitching() ) notice = "Require Quit is on. Quit the current Shadow game before opening another.";
+        running = previous;
+        previous = null;
+    }
+    var claimId = running && running.sessionId;
+    var target = shadowLaunchTarget(row, running);
     var launchPlayer = shadowPlayerContext();
-    var guest = action === "join";
-    if( guest ) target.join = true;
-    var viewer = { ready: false, guest: guest };
+    var guest = false;
+    var viewer = {ready: false, guest: false, token: target.token, quitId: running && running.quitId};
+    if( previous ) {
+        var lastTitle = menuGameTitle(shadowGameEntry(previous));
+        notice = blocker ? lastTitle + " uses the same emulator. Quit it for everyone to launch this game?" :
+            "Keep " + lastTitle + " paused or quit it for everyone?";
+    }
     var opened = performance.now();
     if( document.activeElement ) document.activeElement.blur();
     var form = document.createElement("div");
@@ -6100,19 +6210,19 @@ function openShadowLaunch(row, automatic, quitOnly) {
     status.id = "shadow-status";
     status.setAttribute("role", "status");
     form.appendChild(status);
-    if( notice ) {
-        var message = document.createElement("p");
-        message.className = "shadow-notice";
-        message.textContent = notice;
-        form.appendChild(message);
-    }
+    var message = document.createElement("p");
+    message.className = "shadow-notice";
+    message.hidden = !notice;
+    message.textContent = notice;
+    form.appendChild(message);
     var controls = document.createElement("div");
     controls.id = "shadow-controls";
     form.appendChild(controls);
     var resume = createButton("Resume", function() { start(true); });
     resume.id = "shadow-resume";
-    var quit = guest ? createButton("Leave Game", function() { closeModal(true); }) : createButton("Quit Shadow", quitShadow);
-    quit.id = guest ? "shadow-leave" : "shadow-quit";
+    var quit = createButton("Quit Shadow", quitShadow);
+    quit.id = "shadow-quit";
+    quit.title = "End Shadow Launch for everyone";
     var cancel = createButton("Cancel", function() { closeModal(true); });
     cancel.id = "shadow-cancel";
 
@@ -6124,13 +6234,13 @@ function openShadowLaunch(row, automatic, quitOnly) {
         // Closing the viewer over a visible shelf or Cocoa button must not also launch a game on the TV.
         event.preventDefault();
         event.stopImmediatePropagation();
-        if( (automatic || different) && performance.now() - opened < DOUBLE_TAP_TIME ) return;
+        if( (automatic || previous) && performance.now() - opened < DOUBLE_TAP_TIME ) return;
         closeModal(true);
     }
     // A captured Chrome tab has no system pointer. Show the stick position
     // inside the video, including the black bars in Fit and fullscreen.
-    function showPointer(point) {
-        if( !cursor ) return;
+    function showPointer(point, id) {
+        if( !cursor || (id && viewer.quitId !== id) ) return;
         clearTimeout(hideCursor);
         cursor.hidden = true;
         if( !point || !viewer.ready ) return;
@@ -6170,9 +6280,6 @@ function openShadowLaunch(row, automatic, quitOnly) {
     function dispose() {
         ++request;
         stopStream();
-        // A replacement viewer can open before this form finishes fading.
-        // Its label must target the new checkbox immediately.
-        form.querySelectorAll('label[for="shadow-show-speed"], #shadow-speed-button').forEach(el => el.remove());
         socket.off("connect", reconnect);
         socket.off("disconnect", disconnect);
         socket.off("shadow-home", paused);
@@ -6183,28 +6290,33 @@ function openShadowLaunch(row, automatic, quitOnly) {
         sampleHeldGameInputs = true;
         shadowViewer = null;
         if( !quitting && !detached && socket.connected ) {
-            var pendingOwner = starting && !shadowSession && !guest;
-            if( pendingOwner ) storeShadowSession(null);
-            if( pendingOwner && !claimId ) {
+            var pendingOwner = starting && !guest && !wrapper;
+            if( pendingOwner ) storeShadowSession(shadowSession === target ? null : shadowSession);
+            if( pendingOwner && !running ) {
                 socket.emit("shadow-quit", { token: target.token });
             }
             else if( wrapper || starting ) {
                 // A canceled or timed-out claim may have succeeded. Release
                 // it unless the viewer kept a token for recovering a lost stream.
                 var home = {token: target.token};
-                if( interrupted && shadowSession && !guest ) home.interrupted = true;
+                if( interrupted && shadowSession === target && !guest ) home.interrupted = true;
                 socket.emit("shadow-home", home);
             }
         }
     }
-    function paused() {
-        if( !active() ) return;
+    function paused(reply, id) {
+        if( !active() || (id && id !== viewer.quitId) ) return;
         detached = true;
         closeModal(true);
     }
-    function ended(reply) {
+    function ended(reply, id) {
         if( !active() ) return;
-        if( !guest ) rememberShadowSession(null);
+        if( id && id !== viewer.quitId ) {
+            if( shadowSession && shadowSession.quitId === id ) rememberShadowSession(null);
+            return;
+        }
+        if( !guest && (shadowSession === target || shadowSession === previous ||
+            (shadowSession && viewer.quitId && shadowSession.quitId === viewer.quitId)) ) rememberShadowSession(null);
         // The outgoing game ends before its quit acknowledgment. Keep the
         // dialog open, but wait for that acknowledgment to start the next one.
         if( previous && !(reply && reply.error) ) return;
@@ -6223,24 +6335,29 @@ function openShadowLaunch(row, automatic, quitOnly) {
         if( previous && typeof RTCPeerConnection === "undefined" ) return fail("Shadow Launch requires WebRTC");
         quitting = true;
         quit.disabled = true;
+        message.remove();
+        if( previous ) cancel.textContent = "Cancel Launch";
+        if( !wrapper ) controls.replaceChildren(previous ? cancel : quit);
         status.textContent = (previous ? "Switching to " : "Quitting ") + title + "…";
         var attempt = ++request;
         clearTimeout(timeout);
         timeout = setTimeout(() => fail("Could not confirm quit. Reopen Shadow Launch to check."), previous ? 45000 : 15000);
-        var payload = previous ? { token: previous.token, next: {...target, ...launchPlayer} } : { token: target.token };
+        var payload = previous ? (previous.quitId ? {quitId: previous.quitId, sessionId: previous.sessionId} : {token: previous.token}) :
+            viewer.quitId ? {quitId: viewer.quitId} : {token: target.token};
+        if( previous ) payload.next = {...target, ...launchPlayer};
         socket.emit("shadow-quit", payload, function(reply) {
             if( !active() || request !== attempt ) return;
             clearTimeout(timeout);
             quitting = false;
             quit.disabled = false;
             if( previous && reply && reply.missing ) {
-                rememberShadowSession(null);
+                if( shadowSession && (shadowSession === previous || shadowSession.quitId === previous.quitId) ) rememberShadowSession(null);
                 return fail(reply.error || "The shadow game changed. Open Shadow Launch again.");
             }
             if( !reply || (!reply.ok && !reply.missing) ) return fail(reply && reply.error || "Could not quit Shadow Launch");
             if( !previous ) return ended();
+            if( shadowSession && (shadowSession === previous || shadowSession.quitId === previous.quitId) ) rememberShadowSession(null);
             previous = null;
-            rememberShadowSession(null);
             start(false);
         });
     }
@@ -6250,7 +6367,7 @@ function openShadowLaunch(row, automatic, quitOnly) {
         stopStream();
         if( previous ) return closeModal(true);
         if( !wrapper && !starting && !quitting ) return;
-        if( starting && !shadowSession && !guest ) rememberShadowSession(target);
+        if( starting && !guest ) rememberShadowSession(target);
         status.textContent = "Reconnecting to " + title + "…";
         if( wrapper ) createToast("Reconnecting to Shadow Launch…");
     }
@@ -6260,15 +6377,16 @@ function openShadowLaunch(row, automatic, quitOnly) {
             quitting = false;
             quitShadow();
         } else if( wrapper || starting ) start(true);
-        else rejoinPausedShadow(ended);
+        else closeModal(true);
     }
     function start(resumeOnly) {
-        if( !active() || quitting ) return;
+        if( !active() || quitting || (starting && !resumeOnly) ) return;
         if( !socket.connected ) return alertError("Waiting for a connection to GuyStation");
         if( typeof RTCPeerConnection === "undefined" ) return fail("Shadow Launch requires WebRTC");
         starting = true;
-        if( message ) message.remove();
+        message.remove();
         if( !wrapper ) {
+            cancel.textContent = "Cancel";
             controls.textContent = "";
             controls.appendChild(cancel);
         }
@@ -6277,25 +6395,37 @@ function openShadowLaunch(row, automatic, quitOnly) {
         timeout = setTimeout(() => fail("Shadow Launch did not respond"), 45000);
         // A reload can happen before the game has a window. Store the token
         // now, but keep Cancel available until the server accepts the launch.
-        if( !shadowSession && !guest ) storeShadowSession(target);
-        var payload = {...target, ...launchPlayer, resumeOnly: resumeOnly};
+        if( !guest ) storeShadowSession(target);
+        var setting = virtualControllerSetting();
+        var count = setting === "auto" ? Math.max(1, defaultVirtualControllerCount()) : setting;
+        var payload = {...target, ...launchPlayer, resumeOnly: resumeOnly, numControllers: count};
+        delete payload.quitId;
         // Only the initial request uses the public handoff ID. Reconnects and
         // future resumes must prove ownership with this tab's private token.
-        if( claimId && !shadowSession ) Object.assign(payload, {claim: true, sessionId: claimId});
+        if( claimId && !guest ) {
+            Object.assign(payload, {claim: true, sessionId: claimId});
+            claimId = null;
+        }
         socket.emit("shadow-start", payload, function(reply) {
             if( !active() || request !== attempt ) return;
             starting = false;
             clearTimeout(timeout);
             if( !reply || !reply.ok ) {
-                if( !guest && (!shadowSession || (reply && reply.missing)) ) rememberShadowSession(null);
+                if( !guest ) {
+                    if( shadowSession === target && reply && reply.missing ) rememberShadowSession(null);
+                    else storeShadowSession(shadowSession);
+                }
                 return fail(reply && reply.error || "Could not start Shadow Launch");
             }
-            viewer.padProfile = reply.padProfile;
+            if( reply.quitId ) viewer.quitId = target.quitId = reply.quitId;
             if( guest ) {
                 // A guest may rejoin this instance only. Never save an owner token for a guest.
                 target.sessionId = reply.sessionId;
                 target.previousPlayer = reply.player;
-            } else rememberShadowSession(target);
+            } else {
+                rememberShadowSession(target);
+                rememberShadowVisit(viewer.quitId);
+            }
             status.textContent = "Waiting for video from " + title + "…";
             if( !wrapper ) {
                 form.id = "remote-screencast-form";
@@ -6307,7 +6437,12 @@ function openShadowLaunch(row, automatic, quitOnly) {
                     wrapper.appendChild(cursor);
                 }
                 form.insertBefore(wrapper, controls);
-                controls.replaceChild(quit, cancel);
+                if( guest ) {
+                    var leave = createButton("Leave Game", function() { closeModal(true); });
+                    leave.id = "shadow-leave";
+                    controls.replaceChild(leave, cancel);
+                    if( viewer.quitId ) controls.appendChild(quit);
+                } else controls.replaceChild(quit, cancel);
                 var tools = createScreencastTools(wrapper, viewer);
                 tools.id = "shadow-tools";
                 var muted = window.localStorage.guystationShadowMute || window.localStorage.guystationScreencastMute;
@@ -6321,7 +6456,6 @@ function openShadowLaunch(row, automatic, quitOnly) {
                     if( !audio.muted ) audio.play().catch(errorHandler);
                 };
                 tools.appendChild(mute);
-                if( !guest && usesDesktopScreencastView() ) addShadowSpeedButton(viewer, tools, wrapper);
                 form.insertBefore(tools, controls);
             }
             var video = wrapper.querySelector("video");
@@ -6333,16 +6467,22 @@ function openShadowLaunch(row, automatic, quitOnly) {
                 viewer.ready = true;
                 // Keep the emulator and playtime paused until a frame actually appears.
                 socket.emit("shadow-playing", {token: target.token});
-                var player = guest ? "Player " + (reply.player + 1) : "";
-                status.textContent = guest ? title + " · " + player : title;
-                if( guest ) createToast(player, null, false, wrapper);
-                currentConnectedVirtualControllers = 1;
+                startShadowControllers(viewer, reply, setting, count, shadowPlayerCounts[target.system] || 1, (players, partial) => {
+                    if( guest ) {
+                        if( players.length > 1 ) target.previousPlayers = players;
+                        else delete target.previousPlayers;
+                    }
+                    var label = (players.length > 1 ? "Players " : "Player ") + players.map(n => n + 1).join(", ");
+                    var show = guest || players.length > 1 || partial;
+                    status.textContent = show ? title + " · " + label : title;
+                    if( show ) createToast(label + (partial ? " · No more slots available" : ""), null, false, wrapper);
+                });
                 if( viewer.shown ) return;
                 viewer.shown = true;
                 applyScreencastView(wrapper, savedScreencastView(true));
             }
             try {
-                stopWatching = watchShadowStream(target.token, wrapper, playing, fail);
+                stopWatching = watchShadowStream(target.token, wrapper, playing, fail, viewer.quitId);
             } catch(err) { fail("Could not connect to Shadow Launch"); }
         });
     }
@@ -6356,29 +6496,67 @@ function openShadowLaunch(row, automatic, quitOnly) {
     socket.on("shadow-home", paused);
     socket.on("shadow-ended", ended);
     socket.on("shadow-pointer", showPointer);
-    if( quitOnly ) quitShadow();
-    else if( previous ) {
-        controls.appendChild(cancel);
-        quitShadow();
+    function choice(id, label, action) {
+        var button = createButton(label, action);
+        button.id = id;
+        controls.appendChild(button);
     }
-    else if( shadowSession && (!automatic || notice) ) {
+    function showRunningGame() {
         status.textContent = title;
-        controls.appendChild(resume);
+        message.textContent = notice;
+        if( running.playing ) {
+            message.textContent += (notice ? " " : "") + "Someone is playing. Resume takes over Player 1 and disconnects the other players. Quit ends the game for everyone.";
+        }
+        message.hidden = !message.textContent;
+        controls.replaceChildren();
+        if( running.playing && shadowPlayerCounts[running.system] > 1 ) {
+            choice("shadow-join", "Join", function() {
+                guest = viewer.guest = target.join = true;
+                target.sessionId = running.sessionId;
+                start(false);
+            });
+        }
+        if( running.ready !== false ) controls.appendChild(resume);
         controls.appendChild(quit);
     }
-    else start(!!(shadowSession || claimId));
+    // A second device can open this dialog before the first video frame.
+    // Follow startup, but never redirect a pending choice to a new owner.
+    viewer.updateGames = function() {
+        var item = running || previous;
+        if( !item || !item.quitId || starting || quitting || wrapper ) return;
+        var current = shadowGames.find(game => game.quitId === item.quitId);
+        if( !current || current.sessionId !== item.sessionId ) {
+            closeModal(true);
+            return createToast(current ? "Shadow game changed. Reopen Shadow Launch." : "Shadow game ended");
+        }
+        if( running && (current.ready !== running.ready || current.playing !== running.playing) ) {
+            running = current;
+            showRunningGame();
+            if( window.padNavigation ) window.padNavigation.changed();
+        }
+    };
+    if( previous ) {
+        status.textContent = title;
+        if( !blocker ) choice("shadow-keep", "Keep & Launch", function() {
+            previous = null;
+            start(false);
+        });
+        else controls.appendChild(cancel);
+        choice("shadow-replace", "Quit & Launch", quitShadow);
+    } else if( running ) showRunningGame();
+    else start(false);
 }
 
 // Shadow signaling never shares the TV's peer, controller reservation, or reconnect callbacks.
-function watchShadowStream(token, wrapper, playing, fail) {
+function watchShadowStream(token, wrapper, playing, fail, quitId) {
     var peer = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
     var video = wrapper.querySelector("video");
     var open = true, pendingIce = [];
     function failed() {
         if( open ) fail("Shadow video disconnected. Reopen Shadow Launch to resume.");
     }
-    async function signal(message) {
-        if( !open ) return;
+    async function signal(message, id) {
+        if( !open || (id && id !== quitId) ) return;
         try {
             if( message.candidate ) {
                 if( !peer.remoteDescription ) pendingIce.push(message.candidate);
@@ -6392,11 +6570,11 @@ function watchShadowStream(token, wrapper, playing, fail) {
             var answer = await peer.createAnswer();
             if( !open ) return;
             await peer.setLocalDescription(answer);
-            if( open && socket.connected ) socket.emit("shadow-signal", { description: peer.localDescription });
+            if( open && socket.connected ) socket.emit("shadow-signal", {token, description: peer.localDescription});
         } catch(err) { failed(); }
     }
     peer.onicecandidate = function(event) {
-        if( open && socket.connected && event.candidate ) socket.emit("shadow-signal", { candidate: event.candidate });
+        if( open && socket.connected && event.candidate ) socket.emit("shadow-signal", {token, candidate: event.candidate});
     };
     peer.oniceconnectionstatechange = function() {
         if( peer.iceConnectionState === "failed" ) failed();
@@ -6624,8 +6802,8 @@ function displayScreencast( view, callback, onConnectFailure ) {
             return;
         }
         didGetStream = false;
-        var savedCount = parseInt(localStorage.guystationConnectController);
-        var autoControllers = !Number.isInteger(savedCount);
+        var savedCount = virtualControllerSetting();
+        var autoControllers = savedCount === "auto";
         var connectController = autoControllers ? defaultVirtualControllerCount() : savedCount;
         makeRequest( "GET", "/screencast/connect", { id: viewerId, numControllers: connectController }, function(responseText) {
             if( viewerId !== socket.id || (reconnecting && !form.closest(".modal")) ) return;
@@ -7092,8 +7270,9 @@ function speedViewerActive(shadow) {
     return !!screencastViewerId && (screencastViewerId === socket.id || resumedScreencastSocketId === socket.id);
 }
 
-function setScreencastSpeed(state) {
+function setScreencastSpeed(state, id) {
     // Ignore status for a different viewer, including delayed TV updates during Shadow.
+    if( id && (!shadowViewer || shadowViewer.quitId !== id) ) return;
     if( state && !speedViewerActive(state.shadow) ) return;
     screencastSpeed = state && state.available ? state : null;
     var action = document.querySelector(".modal .screencast-tools .speed-action");
@@ -7103,7 +7282,7 @@ function setScreencastSpeed(state) {
         action.parentNode.classList.toggle("with-speed", !!current);
         updateSpeedButton(action, current);
     }
-    if( shadowViewer && shadowViewer.refreshSpeed ) shadowViewer.refreshSpeed();
+    refreshSpeedOverlay();
     refreshTouchSpeed();
 }
 
@@ -7122,34 +7301,17 @@ function updateSpeedButton(button, state) {
     button.dataset.speed = state && state.active && state.label || "";
 }
 
-function addShadowSpeedButton(viewer, tools, wrapper) {
-    var option = createInput(window.localStorage.guystationShadowSpeedButton === "true", "shadow-show-speed", "Speed Button", "checkbox");
-    option.title = "Show the speed button in Fit, Stretch and Fullscreen";
-    var checkbox = option.querySelector("input");
-    // Keep the overlay inside the fullscreen surface, separate from the video's pointer handlers.
-    var button = createButton('<i class="fas fa-forward" aria-hidden="true"></i>', function(event) {
-        event.preventDefault();
-        event.stopPropagation();
-        this.blur();
-        if( shadowViewer === viewer && checkbox.checked ) requestScreencastSpeed(true);
-    });
-    button.id = "shadow-speed-button";
-    button.classList.add("no-top");
-    button.setAttribute("aria-label", "Speed Up");
-    button.title = "Speed Up";
-    tools.appendChild(option);
-    wrapper.appendChild(button);
-    viewer.refreshSpeed = function() {
-        var state = viewerSpeedState(true);
-        option.classList.toggle("hidden", !state);
-        button.classList.toggle("hidden", !state || !checkbox.checked);
-        updateSpeedButton(button, state);
-    };
-    checkbox.onchange = function() {
-        window.localStorage.guystationShadowSpeedButton = checkbox.checked;
-        viewer.refreshSpeed();
-    };
-    viewer.refreshSpeed();
+function speedOverlayEnabled() {
+    // Reuse the original Shadow preference for both viewers.
+    return window.localStorage.guystationShadowSpeedButton === "true";
+}
+
+function refreshSpeedOverlay() {
+    var button = document.querySelector(".modal .screencast-wrapper .speed-overlay");
+    if( !button ) return;
+    var state = viewerSpeedState(!!button.closest("[data-shadow]"));
+    button.classList.toggle("hidden", !state || !speedOverlayEnabled());
+    updateSpeedButton(button, state);
 }
 
 function refreshTouchSpeed() {
@@ -7816,6 +7978,122 @@ function screensaverIdleMinutes() {
     return SCREENSAVER_MINUTES.includes(saved) ? Number(saved) : 5;
 }
 
+function updateShadowLocks(locks, oldQuitId) {
+    shadowLaunchLocks = locks;
+    // A refreshed menu can load the new JS while a pre-update server still
+    // has one game running. Keep Power → Quit usable until it can restart.
+    if( oldQuitId || (shadowGames[0] && shadowGames[0].legacy) ) {
+        updateShadowGames(oldQuitId ? [{quitId: oldQuitId, legacy: true, game: "Shadow Launch", parents: []}] : []);
+    }
+}
+
+function updateShadowGames(games) {
+    shadowGames = games;
+    if( shadowViewer && shadowViewer.updateGames ) shadowViewer.updateGames();
+    if( shadowSession && shadowSession.quitId && !shadowViewer && !games.some(item => item.quitId === shadowSession.quitId) ) {
+        rememberShadowSession(null);
+    }
+    renderShadowGame();
+    updateShadowLaunchButton(document.querySelector(".system.selected .game.selected:not([data-status])"));
+    if( !isBookshelfView() ) setMarquee();
+    var form = document.querySelector(".modal #power-options-form");
+    if( form ) updatePowerShadowQuit(form);
+}
+
+// A delayed Home hold or an old confirmation must never stop replacement games.
+function shadowQuitKey() {
+    return shadowGames.map(game => game.quitId).sort().join(",");
+}
+
+function confirmQuitAllShadows() {
+    var ids = shadowGames.map(game => game.quitId);
+    if( !ids.length ) return;
+    var key = shadowQuitKey();
+    var what = ids.length === 1 ? menuGameTitle(shadowGameEntry(shadowGames[0])) : "all " + ids.length + " Shadow games";
+    displayConfirm("Quit " + what + " for everyone?", function() {
+        closeModal();
+        if( !socket || !socket.connected ) return alertError("Waiting for a connection to GuyStation");
+        if( key !== shadowQuitKey() ) return alertError("The Shadow games changed. Check Power Options.");
+        var timer = setTimeout(function() {
+            timer = null;
+            alertError("Could not confirm quit. Check Power Options.");
+        }, 20000);
+        var legacy = shadowGames[0].legacy;
+        socket.emit(legacy ? "shadow-quit" : "shadow-quit-all", legacy ? {quitId: ids[0]} : {quitIds: ids}, function(reply) {
+            if( !timer ) return;
+            clearTimeout(timer);
+            if( !reply || !reply.ok ) return alertError(reply && reply.error || "Could not quit all Shadow games");
+            if( shadowSession && ids.includes(shadowSession.quitId) ) rememberShadowSession(null);
+            createToast("All Shadow games ended");
+        });
+    }, closeModal);
+}
+
+function updatePowerShadowQuit(form) {
+    var button = form.querySelector("#quit-shadow-game");
+    if( !shadowGames.length ) {
+        if( button ) button.remove();
+        return;
+    }
+    if( button ) return;
+    button = createButton("Quit All Shadow Games", confirmQuitAllShadows);
+    button.id = "quit-shadow-game";
+    form.insertBefore(button, form.querySelector("#open-settings"));
+}
+
+async function toggleLocalFullscreen(form) {
+    try {
+        if( document.fullscreenElement || document.webkitFullscreenElement ) {
+            await (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+        } else {
+            const fullscreen = window.matchMedia("(display-mode: fullscreen)").matches;
+            if( typeof window.guystationSetMenuFullscreen === "function" ) {
+                await window.guystationSetMenuFullscreen(!fullscreen);
+            } else if( fullscreen ) {
+                return createToast("Use F11 or your browser’s fullscreen control to exit.");
+            } else {
+                const page = document.documentElement;
+                const enter = page.requestFullscreen || page.webkitRequestFullscreen;
+                if( !enter ) return createToast("This browser doesn’t support page fullscreen.");
+                // The browser requires this call directly inside the click.
+                await enter.call(page);
+            }
+        }
+        if( form.closest(".modal") ) closeModal();
+    } catch(err) {
+        createToast("Click or tap the fullscreen button directly to change fullscreen.");
+    }
+}
+
+function tvFullscreenButton(form) {
+    const button = createButton("TV Fullscreen", () => request(fullscreen === null ? null : !fullscreen));
+    button.id = "tv-menu-fullscreen";
+    let fullscreen = null;
+    function request(value) {
+        if( button.disabled ) return;
+        button.disabled = true;
+        let settled = false;
+        const done = state => {
+            if( settled ) return;
+            settled = true;
+            clearTimeout(timer);
+            button.disabled = false;
+            fullscreen = typeof state === "boolean" ? state : null;
+            button.textContent = fullscreen === null ? "Retry TV Fullscreen" :
+                fullscreen ? "Exit Fullscreen on TV" : "Enter Fullscreen on TV";
+            if( value !== null && form.closest(".modal") ) {
+                if( fullscreen === value ) closeModal();
+                else createToast("Couldn’t change fullscreen on the TV.");
+            }
+        };
+        const timer = setTimeout(() => done(null), 5000);
+        if( socket && socket.connected ) socket.emit("menu-fullscreen", value, done);
+        else done(null);
+    }
+    request(null);
+    return button;
+}
+
 /**
  * Display power options.
  */
@@ -7823,17 +8101,14 @@ function displayPowerOptions() {
     var form = document.createElement("div");
     form.appendChild( createFormTitle("Power Options") );
     form.setAttribute("id", "power-options-form");
-    if( typeof window.guystationSetMenuFullscreen === "function" ) {
-        var fullscreenButton = createButton('<span class="enter-fullscreen">Enter fullscreen</span><span class="exit-fullscreen">Exit fullscreen</span>', async function() {
-            try {
-                await window.guystationSetMenuFullscreen(!window.matchMedia("(display-mode: fullscreen)").matches);
-                if( form.closest(".modal") ) closeModal();
-            }
-            catch(err) { alertError("Could not change the menu window’s fullscreen mode"); }
-        });
-        fullscreenButton.id = "menu-fullscreen";
-        form.appendChild(fullscreenButton);
-    }
+    var fullscreenButton = createButton('<span class="enter-fullscreen">Enter Fullscreen</span><span class="exit-fullscreen">Exit Fullscreen</span>',
+        () => toggleLocalFullscreen(form));
+    fullscreenButton.id = "menu-fullscreen";
+    form.appendChild(fullscreenButton);
+    if( !isServer ) form.appendChild(tvFullscreenButton(form));
+    var refresh = createButton("Refresh Page", () => window.location.reload());
+    refresh.id = "refresh-page";
+    form.appendChild(refresh);
     var updateButton = createButton("Update GuyStation", function(event) {
         if( (!event.detail || event.detail == 1) && !makingRequest && !this.classList.contains("inactive") ) {
             displayConfirm( "Are you sure you want to update GuyStation?", function() { 
@@ -7900,6 +8175,7 @@ function displayPowerOptions() {
             }, closeModal);
         }
     }) );
+    updatePowerShadowQuit(form);
     var settingsButton = createButton("Settings", displaySettings);
     settingsButton.id = "open-settings";
     form.appendChild(settingsButton);
@@ -7956,7 +8232,7 @@ function displaySettings() {
     var manualQuit = createInput(requireManualQuitBeforeSwitching(), "require-manual-quit", "Require Quit", "checkbox");
     var manualQuitInput = manualQuit.querySelector("input");
     form.appendChild(manualQuit);
-    var remoteInput, shadowInput;
+    var remoteInput, shadowInput, speedOverlayInput;
     if( !isServer ) {
         var remoteMode = createInput(window.localStorage.guystationRemoteMode === "true", "remote-mode-checkbox", "Remote Mode", "checkbox");
         remoteInput = remoteMode.querySelector("input");
@@ -7964,6 +8240,12 @@ function displaySettings() {
         var shadowMode = createInput(shadowModeEnabled(), "shadow-mode", "Shadow Mode", "checkbox");
         shadowInput = shadowMode.querySelector("input");
         form.appendChild(shadowMode);
+        if( usesDesktopScreencastView() ) {
+            var speedOverlay = createInput(speedOverlayEnabled(), "speed-overlay", "Speed Overlay", "checkbox");
+            speedOverlay.title = "Show Speed Up over supported games in Screencast and Shadow Launch";
+            speedOverlayInput = speedOverlay.querySelector("input");
+            form.appendChild(speedOverlay);
+        }
     }
     var delayMenu = createMenu(screensaverIdleMinutes(), SCREENSAVER_MINUTES, "screensaver-minutes", "Screensaver");
     var delay = delayMenu.querySelector("select");
@@ -8055,6 +8337,8 @@ function displaySettings() {
             var updateRemote = remoteInput && remote !== remoteInput.defaultChecked;
             var shadow = shadowInput && shadowInput.checked;
             var updateShadow = shadowInput && shadow !== shadowInput.defaultChecked;
+            var speedOverlay = speedOverlayInput && speedOverlayInput.checked;
+            var updateOverlay = speedOverlayInput && speedOverlay !== speedOverlayInput.defaultChecked;
             var minutes = delay.value;
             var updateDelay = minutes !== delay.dataset.savedValue;
             var tvChanges = {};
@@ -8075,6 +8359,10 @@ function displaySettings() {
                 if( updateShadow ) {
                     window.localStorage.guystationShadowMode = shadow;
                     shadowInput.defaultChecked = shadow;
+                }
+                if( updateOverlay ) {
+                    window.localStorage.guystationShadowSpeedButton = speedOverlay;
+                    speedOverlayInput.defaultChecked = speedOverlay;
                 }
                 if( updateDelay ) {
                     window.localStorage.guystationScreensaverMinutes = minutes;
@@ -10381,22 +10669,23 @@ function sendButtonsToServer( clientButton, down, clientControllerNum, actualCon
     // the client controller presses button 0, we send A, which means button 0 on the server unless a mapping specifies otherwise
     // i is the client controller button
     var slot = screencastPadSlots.indexOf(actualControllerNum);
-    var screencastControllerMap = screencastControllerMaps[slot] || screencastControllerMaps[actualControllerNum] || [];
+    var screencastControllerMap = screencastControllerMaps[slot] || (!shadowViewer && screencastControllerMaps[actualControllerNum]) || [];
     var switchMap = switch2ScreencastButtonMaps.get(actualControllerNum);
-    if( shadowViewer && shadowViewer.padProfile ) {
+    var profile = shadowViewer && shadowViewer.padProfiles && shadowViewer.padProfiles[clientControllerNum];
+    if( profile ) {
         // The departing pad may already be absent from getGamepads() when
-        // we release its held inputs, so keep the map until the slot is freed.
-        if( shadowViewer.padIndex !== actualControllerNum ) {
-            shadowViewer.padIndex = actualControllerNum;
-            shadowViewer.mapPad = shadowPhysicalPad(getClientGamepads()[actualControllerNum],
-                shadowViewer.padProfile, screencastControllerMap, switchMap || {});
+        // we release its held inputs. Each pad has independent stick state.
+        if( shadowViewer.padMaps[clientControllerNum] === undefined ) {
+            shadowViewer.padMaps[clientControllerNum] = shadowPhysicalPad(getClientGamepads()[actualControllerNum],
+                profile, screencastControllerMap, switchMap || {});
         }
-        if( shadowViewer.mapPad ) {
+        var mapPad = shadowViewer.padMaps[clientControllerNum];
+        if( mapPad ) {
             var input = String(clientButton);
             if( /[+-]$/.test(input) ) return; // The full axis event follows.
             var value = input.startsWith("a") ? gamepadAxisLastValues[actualControllerNum][input.slice(1)] :
                 down !== undefined ? down : gamepadButtonsDown[actualControllerNum][input];
-            return shadowViewer.mapPad(input, value, clientControllerNum);
+            return mapPad(input, value, clientControllerNum);
         }
     }
     var scMapKeys = Object.keys(screencastControllerMap); // the keys here are the buttons for the fake controller created on the server, the values are the buttons on the client controller
@@ -10457,10 +10746,7 @@ function releaseScreencastPad(slot, index, disconnected) {
     }
     delete gamepadButtonsDown[index];
     delete gamepadAxisLastValues[index];
-    if( shadowViewer && shadowViewer.padIndex === index ) {
-        delete shadowViewer.padIndex;
-        delete shadowViewer.mapPad;
-    }
+    if( shadowViewer && shadowViewer.padMaps ) delete shadowViewer.padMaps[slot];
     if( disconnected ) {
         delete screencastPadSlots[slot];
         switch2ScreencastButtonMaps.delete(index);
@@ -10522,7 +10808,7 @@ async function requestTvWake(selection, now) {
     selection.pending = true;
     selection.next = now + TV_WAKE_COOLDOWN_MS;
     try {
-        if( tvPowerOff.id === selection.id ) {
+        if( tvPowerOff.id === selection.id || tvPowerOff.pendingId === selection.id ) {
             tvPowerOff.ignoreDisconnectUntil = 0;
             if( tvPowerOff.pending ) await tvPowerOff.pending;
         }
@@ -10572,13 +10858,28 @@ function suspendTvDisconnectPolling() {
     if( !tvPowerOff.confirmed ) tvPowerOff.deadline = 0;
 }
 
-function tvPowerShortcutEnabled() {
-    return tvPowerOff.id && !isServer && window.localStorage.guystationRemoteMode === "true";
+function tvPowerShortcutTarget() {
+    // A wireless receiver can stay connected permanently. An explicit power
+    // chord can use the wake TV without opting into disconnect automation.
+    var target = tvPowerOff.id || tvWake.id;
+    return target && !isServer && window.localStorage.guystationRemoteMode === "true" ? target : "";
+}
+
+function tvSelectButton(pad) {
+    // Linux exposes Back at index 6 on an unmapped F710 in XInput mode.
+    if( pad.mapping !== "standard" && pad.buttons.length === 11 &&
+        /Logitech.*F710|Vendor: 046d Product: c21f/i.test(pad.id) ) return 6;
+    return TV_MINUS_BUTTON;
 }
 
 function powerOffTvOnDisconnect(gamepads, foreground, now) {
     var state = tvPowerOff;
-    if( !state.id ) return;
+    var shortcutTarget = tvPowerShortcutTarget();
+    if( !state.id && !shortcutTarget ) {
+        state.shortcutPad = undefined;
+        state.shortcutRequested = false;
+        return;
+    }
     if( !gamepads && localTvPadCount === null ) {
         state.pads.clear();
         state.deadline = 0;
@@ -10592,8 +10893,8 @@ function powerOffTvOnDisconnect(gamepads, foreground, now) {
         var pad = gamepads[i];
         if( !isLocalTvController(pad) || pad.connected === false ) continue;
         state.pads.add(i);
-        if( pad.buttons && buttonPressed(pad.buttons[TV_MINUS_BUTTON]) &&
-            buttonPressed(pad.buttons[TV_R_BUTTON]) && tvPowerShortcutEnabled() ) shortcutPad = i;
+        if( shortcutTarget && pad.buttons && buttonPressed(pad.buttons[tvSelectButton(pad)]) &&
+            buttonPressed(pad.buttons[TV_R_BUTTON]) ) shortcutPad = i;
     }
     // The browser can turn off the TV even when no local helper disconnects the pad.
     if( shortcutPad !== undefined ) {
@@ -10604,20 +10905,23 @@ function powerOffTvOnDisconnect(gamepads, foreground, now) {
     if( state.pads.size || localTvPadCount > 0 ) {
         state.deadline = 0;
         state.confirmed = false;
-    } else if( foreground && state.foreground && hadPads ) {
+    } else if( state.id && foreground && state.foreground && hadPads ) {
         scheduleTvPowerOff(now, false);
     } else if( !foreground && !state.confirmed ) {
         state.deadline = 0;
     }
     state.foreground = foreground;
     if( !state.shortcutRequested && (!state.deadline || now < state.deadline) ) return;
-    if( state.pending || (state.id === tvWake.id && tvWake.pending) ) return;
+    var target = state.shortcutRequested ? shortcutTarget : state.id;
+    if( !target ) { state.shortcutRequested = false; return; }
+    if( state.pending || (target === tvWake.id && tvWake.pending) ) return;
     state.shortcutRequested = false;
     state.deadline = 0;
-    if( state.id === tvWake.id ) tvWake.next = 0;
-    state.pending = window.tvRemotes.powerOff(state.id)
+    if( target === tvWake.id ) tvWake.next = 0;
+    state.pendingId = target;
+    state.pending = window.tvRemotes.powerOff(target)
         .catch(err => console.warn("TV power off failed", err.message))
-        .finally(() => { state.pending = null; });
+        .finally(() => { state.pending = null; state.pendingId = ""; });
 }
 
 function wakeTvOnControllerPress(gamepads, now) {
@@ -10638,7 +10942,7 @@ function wakeTvOnControllerPress(gamepads, now) {
             var down = buttonPressed(pad.buttons[j]);
             if( down && !previous.buttons[j] ) {
                 // Give the other half of Minus + R a moment to arrive before waking the TV.
-                if( (j === TV_MINUS_BUTTON || j === TV_R_BUTTON) && tvPowerShortcutEnabled() ) {
+                if( (j === tvSelectButton(pad) || j === TV_R_BUTTON) && tvPowerShortcutTarget() ) {
                     previous.wakeAt = now + TV_POWER_CHORD_MS;
                 } else pressed = true;
             }
@@ -10751,7 +11055,11 @@ function manageGamepadInput() {
                 if( slot === -1 ) {
                     slot = screencastPadSlots.findIndex(index => index == null);
                     if( slot === -1 ) slot = screencastPadSlots.length;
-                    if( (autoExpandScreencastPads || shadowViewer) && slot >= currentConnectedVirtualControllers ) continue;
+                    if( (autoExpandScreencastPads || shadowViewer) && slot >= currentConnectedVirtualControllers ) {
+                        // Some browsers expose a controller without a connection event.
+                        if( shadowViewer && autoExpandScreencastPads ) autoExpandScreencastPads();
+                        continue;
+                    }
                     screencastPadSlots[slot] = i;
                     gamepadButtonsDown[i] = {};
                     gamepadAxisLastValues[i] = {};
@@ -11455,7 +11763,7 @@ function emitScreencastInput(path, body, ack) {
         if( ack ) ack();
         return;
     }
-    var message = { path: path, body: body };
+    var message = { token: viewer.token, path: path, body: body };
     if( ack ) socket.emit("shadow-input", message, ack);
     else socket.emit("shadow-input", message);
 }

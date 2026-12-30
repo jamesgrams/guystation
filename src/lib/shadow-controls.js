@@ -212,19 +212,24 @@ async function prepareCitra({home, sourceHome, env, save, rom, metadata}, settin
     }
 }
 
-async function preparePcsxr({home, sourceHome, save}, settings) {
+async function preparePcsxr({home, sourceHome, save}) {
     // Honor the selected BIOS without touching the installed profile, memory
     // cards or plugin settings. The worker mounts sourceHome read-only.
     const source = path.join(sourceHome, ".pcsxr");
     const profile = path.join(home, ".pcsxr");
     const previous = await readBiosSettings(path.join(source, "pcsxr.cfg"), true);
     const config = readEzNativeIni("", true, " = ");
+    // PCSX-R uses strstr on the entire file. Put the plugin names first so
+    // "Spu" resolves to the sound plugin, not the prefix of "SpuIrq" or a path.
+    Object.assign(config.values, {
+        Gpu: "libpeopsxgl.so", Spu: "libDFSound.so", Cdr: "libDFCdrom.so",
+        Sio1: "libBladeSio1.so", Net: "Disabled", Pad1: "libDFInput.so", Pad2: "libDFInput.so"
+    });
     inheritSettings(config.values, previous, {"": "SioIrq Mdec SlowBoot SpuIrq RCntFix VSyncWA Widescreen"});
     Object.assign(config.values, {
         Bios: previous.Bios || "HLE", BiosDir: previous.BiosDir || path.join(source, "bios/"),
-        PluginsDir: path.join(profile, "plugins/"), Gpu: "libpeopsxgl.so", Spu: "libDFSound.so",
-        Cdr: "libDFCdrom.so", Sio1: "libBladeSio1.so", Net: "Disabled", Pad1: "libDFInput.so",
-        Pad2: "libDFInput.so", Mcd1: path.join(save, "card1.mcd"), Mcd2: path.join(save, "card2.mcd"), PsxAuto: 1
+        PluginsDir: path.join(profile, "plugins/"), Mcd1: path.join(save, "card1.mcd"),
+        Mcd2: path.join(save, "card2.mcd"), PsxAuto: 1
     });
     await fs.writeFile(path.join(profile, "pcsxr.cfg"), config.stringify(), {flag: "wx"});
 }
@@ -312,7 +317,7 @@ async function prepareShadowControls(spec) {
         else if (system === "ps1") {
             setPcsxrControls(settings, metadata.config.controls, keys, 0);
             setPcsxrControls(settings, metadata.config.controls, inputs(pads[1]), 1);
-            await preparePcsxr(spec, settings);
+            await preparePcsxr(spec);
         }
         else {
             settings.JOYKEYS = {Debug: 0xffff, Lid: 0xffff};

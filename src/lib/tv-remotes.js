@@ -11,9 +11,11 @@ const path = require("path");
 const {randomBytes} = require("crypto");
 const {rokuCommand, braviaCommand} = require("./http-remotes");
 const {webosCommand} = require("./webos-remote");
+const {samsungCommand} = require("./samsung-remote");
 const {findVideo} = require("./pip-video");
 
-const commands = new Map([["roku", rokuCommand], ["webos", webosCommand], ["bravia", braviaCommand]]);
+const commands = new Map([["roku", rokuCommand], ["webos", webosCommand], ["samsung", samsungCommand],
+    ["frame", samsungCommand], ["bravia", braviaCommand]]);
 const navigationKeys = new Map([["up", "ArrowUp"], ["left", "ArrowLeft"], ["select", "Enter"],
     ["right", "ArrowRight"], ["down", "ArrowDown"]]);
 const mediaCommands = new Set([...navigationKeys.keys(), "playPause", "status", "previous", "next", "rewind", "forward", "volumeDown", "mute", "volumeUp"]);
@@ -227,7 +229,11 @@ function createTvRemoteRouter(file, onChange = () => {}, send = sendCommand, sen
             const records = JSON.parse(fs.readFileSync(file, "utf8"));
             saved = records.map(record => {
                 if( typeof record.id !== "string" || !record.id ) invalid("Missing remote ID.");
-                return {id: record.id, ...profile(record)};
+                const remote = {id: record.id, ...profile(record)};
+                if( remote.type === "frame" && typeof record.powerKey === "string" && record.powerKey ) {
+                    remote.powerKey = record.powerKey;
+                }
+                return remote;
             });
         } catch(err) {
             if( err.code !== "ENOENT" ) invalid("Could not read the saved TV remotes.", 500);
@@ -236,7 +242,9 @@ function createTvRemoteRouter(file, onChange = () => {}, send = sendCommand, sen
     }
 
     function list() {
-        return saved.map(({id, name, type, ip, mac}) => ({id, name, type, ip, mac}));
+        return saved.map(({id, name, type, ip, mac, powerKey}) => ({
+            id, name, type, ip, mac, ...(powerKey ? {powerPaired: true} : {})
+        }));
     }
 
     // Commit the small list in one synchronous step. Pairing runs outside this
@@ -297,27 +305,42 @@ function createTvRemoteRouter(file, onChange = () => {}, send = sendCommand, sen
             commit(saved.filter(r => r !== previous));
             return {remotes: list()};
         }
+        if( action === "pairPower" ) {
+            if( previous.type !== "frame" ) invalid("Power pairing is only available on Samsung The Frame.");
+            const {powerKey} = await send(previous, action);
+            if( cancelled() ) return;
+            if( !saved.includes(previous) ) invalid("This TV remote changed during pairing. Reload the remotes and try again.", 409);
+            commit(saved.map(r => r === previous ? {...r, powerKey} : r));
+            return {id: previous.id, remotes: list()};
+        }
         if( !importing && action !== "save" ) {
-            await send(previous, action);
+            const result = await send(previous, action);
+            // Tizen may renew the pairing token when an approved client reconnects.
+            if( commands.get(previous.type) === samsungCommand && result && result.key && result.key !== previous.key && saved.includes(previous) ) {
+                commit(saved.map(r => r === previous ? {...r, key: result.key} : r));
+            }
             return {};
         }
 
         const remote = profile(body);
+        if( importing && commands.get(remote.type) === samsungCommand ) invalid("Add this Samsung TV and accept the pairing request.");
         const duplicate = () => saved.find(r => r.ip === remote.ip && r !== previous);
         const existing = duplicate();
         if( existing && importing ) return {id: existing.id, remotes: list()};
         if( existing ) invalid("That TV address is already saved.", 409);
         remote.id = previous ? previous.id : randomBytes(16).toString("hex");
         const sameTV = previous && previous.ip === remote.ip && previous.type === remote.type;
+        if( sameTV && previous.powerKey ) remote.powerKey = previous.powerKey;
         const newKey = remote.type === "bravia" && remote.key && (!sameTV || remote.key !== previous.key);
         if( !importing && !newKey ) {
-            const keepKey = sameTV && !(remote.type === "webos" && body.pairAgain);
+            const keepKey = sameTV && !(["webos", "samsung", "frame"].includes(remote.type) && body.pairAgain);
             remote.key = keepKey ? previous.key : "";
         }
         if( remote.type === "bravia" && !/^[\x20-\x7e]{1,128}$/.test(remote.key) ) invalid("Enter the BRAVIA pre-shared key.");
         if( !importing && (!sameTV || newKey || body.pairAgain) ) {
             const result = await send(remote, "pair");
             if( result.key ) remote.key = result.key;
+            if( remote.type === "samsung" && result.frame ) remote.type = "frame";
             remote.mac = remote.mac || normalizeMac(result.mac) || await learnedMac(remote.ip);
             if( cancelled() ) return;
             if( (previous && !saved.includes(previous)) || duplicate() ) {

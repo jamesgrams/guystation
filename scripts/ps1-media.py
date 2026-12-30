@@ -41,6 +41,53 @@ def is_psx_exe(path):
         return source.read(8) == b'PS-X EXE'
 
 
+def link_subchannels(image, disc, root):
+    for sidecar in image.parent.iterdir():
+        extension = sidecar.suffix.lower()
+        if extension in ('.sbi', '.sub') and sidecar.stem.lower() == image.stem.lower():
+            (disc / ('disc' + extension)).symlink_to(companion(image, sidecar.name, root))
+
+
+def prepare_iso(image, disc, root):
+    # PCSX-R's 2048-byte reader returns binary sector timestamps. Games that
+    # check the BCD timestamps can repeatedly seek the same sector at boot.
+    # Only expand a cooked ISO 9660 image, never a raw dump named .iso.
+    size = image.stat().st_size
+    if size % 2048:
+        return image
+    with image.open('rb', buffering=1024 * 1024) as source:
+        source.seek(16 * 2048)
+        if source.read(7) != b'\x01CD001\x01':
+            return image
+        source.seek(0)
+        sectors = size // 2048
+        if sectors + 150 > 100 * 60 * 75:
+            raise ValueError('Invalid PS1 disc size: ' + image.name)
+        required = sectors * 2352
+        if shutil.disk_usage(disc.parent).free < required:
+            raise ValueError('Not enough temporary space for the PS1 disc ({} MiB needed).'.format(
+                (required + 1048575) // 1048576))
+        disc.mkdir()
+        link_subchannels(image, disc, root)
+        target = disc / 'disc.bin'
+        # The emulator reads the Mode 2 data payload and ignores the trailing
+        # error-correction bytes. This copy only lives in the launch directory.
+        sync = b'\0' + b'\xff' * 10 + b'\0'
+        subheader = b'\0\0\x08\0' * 2
+        padding = bytes(280)
+        bcd = [(n // 10) * 16 + n % 10 for n in range(100)]
+        with target.open('xb', buffering=1024 * 1024) as raw:
+            for sector in range(150, sectors + 150):
+                data = source.read(2048)
+                if len(data) != 2048:
+                    raise ValueError('Incomplete PS1 disc: ' + image.name)
+                minute, frame = divmod(sector, 75 * 60)
+                second, frame = divmod(frame, 75)
+                header = bytes((bcd[minute], bcd[second], bcd[frame], 2))
+                raw.write(sync + header + subheader + data + padding)
+        return target
+
+
 def playable_images(files, root):
     playlists = [f for f in files if f.suffix.lower() == '.m3u']
     if len(playlists) > 1:
@@ -93,12 +140,11 @@ def prepare(source, work):
                 lines.append(line)
             if not any(TRACK.match(line) for line in lines):
                 raise ValueError('No tracks listed in ' + image.name)
-            for sidecar in image.parent.iterdir():
-                extension = sidecar.suffix.lower()
-                if extension in ('.sbi', '.sub') and sidecar.stem.lower() == image.stem.lower():
-                    (disc / ('disc' + extension)).symlink_to(companion(image, sidecar.name, root))
+            link_subchannels(image, disc, root)
             image = disc / 'disc.cue'
             image.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        elif kind in ('.iso', '.img', '.bin'):
+            image = prepare_iso(image, work / str(index), root)
         elif kind == '.chd':
             tool = shutil.which('chdman')
             if not tool:

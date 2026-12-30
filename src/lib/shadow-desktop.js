@@ -1,6 +1,7 @@
 "use strict";
 
 const path = require("path");
+const {randomBytes} = require("crypto");
 const {spawn, execFile} = require("child_process");
 const {promisify} = require("util");
 const puppeteer = require("puppeteer");
@@ -137,7 +138,11 @@ async function createShadowDesktop({onSignal, onExit, fullscreenBrowser = true})
         "PULSE_SERVER", "PULSE_SINK", "PULSE_SOURCE", "PULSE_RUNTIME_PATH", "PULSE_COOKIE", "PULSE_CLIENTCONFIG"]) {
         delete launchEnv[key];
     }
-    const desktop = spawn("xvfb-run", ["-a", "-n", "191", "-s", "-screen 0 1280x720x24 -noreset -nolisten tcp",
+    // Sandboxes have separate /tmp lock files but share Linux's abstract X11
+    // socket namespace. Don't make every worker contend for display 191.
+    // xvfb-run also retries occupied numbers with -a.
+    const display = 191 + randomBytes(2).readUInt16BE(0) % 10000;
+    const desktop = spawn("xvfb-run", ["-n", String(display), "-a", "-s", "-screen 0 1280x720x24 -noreset -nolisten tcp",
         "sh", path.resolve(__dirname, "../../scripts/headless-session.sh"), "--shadow-desktop"], {
         env: launchEnv, stdio: ["pipe", "ignore", "inherit", "pipe"], detached: true
     });

@@ -162,7 +162,7 @@ async function run() {
         const state = await page.evaluate(async () => {
             closeModal(true);
             const shadow = shadowLaunchTarget(game);
-            const resume = shadowLaunchTarget(game, true);
+            const resume = shadowLaunchTarget(game, {...shadow, sessionId: "running"});
             profiles.Alternate.A = "key(67)";
             await launchGame(target.system, target.game, target.parents);
             const normal = sent.find(request => request.route === "/launch").body;
@@ -183,6 +183,8 @@ async function run() {
         assert.deepStrictEqual(state.shadow.profileNames, ["Regular"]);
         assert.deepStrictEqual(state.shadow.gameProfiles, [{name: "Alternate", extension: "None"}, {name: "", extension: "Nunchuk"}]);
         assert.strictEqual(state.resume.gameProfiles, undefined);
+        assert.strictEqual(state.resume.profileNames, undefined);
+        assert.notStrictEqual(state.resume.token, state.shadow.token);
         assert.strictEqual(state.sibling, undefined);
         assert.strictEqual(state.other, undefined);
         assert.strictEqual(state.deleted[0].values.A[0].button, "65");

@@ -17,18 +17,25 @@ function connect(manager) {
     const requests = new EventEmitter();
     const events = [];
     manager.attach({on: requests.on.bind(requests), emit: (...args) => events.push(args)});
+    let watched;
+    function send(name, data, ack) {
+        if (name === "shadow-watch") watched = data.token;
+        if (name === "shadow-input" || name === "shadow-signal") data = {token: watched, ...data};
+        return requests.emit(name, data, ack);
+    }
     return {
-        events, send: requests.emit.bind(requests),
-        request: (name, data) => new Promise(resolve => requests.emit(name, data, resolve))
+        events, send,
+        request: (name, data) => new Promise(resolve => send(name, data, resolve))
     };
 }
 
-function availableGame(manager, item) {
-    const game = manager.currentGame();
+function availableGame(manager, item, paused = true, playing = false) {
+    const game = manager.games()[0];
     const {system, game: name, parents} = item;
     assert(game.sessionId && game.sessionId !== item.token);
-    assert.deepStrictEqual(game, {system, game: name, parents, sessionId: game.sessionId, available: true},
-        "advertise the paused game without publishing its owner token or profiles");
+    assert(game.quitId && game.quitId !== item.token && game.quitId !== game.sessionId);
+    assert.deepStrictEqual(game, {system, game: name, parents, sessionId: game.sessionId, quitId: game.quitId,
+        ready: true, playing, paused}, "advertise the game without publishing its owner token or profiles");
     return game;
 }
 
@@ -45,7 +52,7 @@ async function sessions() {
         },
         recordTime: async (...args) => times.push(args),
         onLocksChanged: update => locks.push(update),
-        onGameChanged: game => markers.push(game),
+        onGamesChanged: games => markers.push(games),
         recordLaunch: async item => launches.push(item),
         grace: 50, startup: 3000,
         worker: home => {
@@ -81,18 +88,24 @@ async function sessions() {
         assert.match((await start({game: "missing"})).error, /No ROM/);
         assert(!manager.conflict("wii"));
         const ready = start();
-        assert.strictEqual(manager.currentGame(), null);
-        assert.deepStrictEqual(markers, [], "failed and pending launches have no icon");
+        const [{quitId, sessionId}] = manager.games();
+        assert(quitId && quitId !== token);
+        assert.deepStrictEqual(markers[markers.length - 1],
+            [{...marker, quitId, sessionId, ready: false, playing: false, paused: false}], "reserve before startup");
+        assert.deepStrictEqual(markers[markers.length - 2], [], "failed launches release the slot");
         assert.deepStrictEqual(Object.keys(locks[locks.length - 1]).sort(), ["ngc", "wii"]);
         assert.deepStrictEqual(locks[locks.length - 1], manager.locks());
         assert(manager.conflict("ngc") && manager.conflict("wii") && !manager.conflict("gba"));
         assert(manager.protects("wii", "Folder"));
         assert(manager.protects("wii", "Game", ["Folder"]));
         assert(!manager.protects("wii", "Other", ["Folder"]));
-        assert((await other.request("shadow-start", {...target, token: token + "2"})).error);
-        assert((await ready).ok);
-        assert.deepStrictEqual(markers, [marker], "publish only the catalog identity");
-        assert.deepStrictEqual(manager.currentGame(), marker, "new menus get the same marker");
+        assert.match((await other.request("shadow-start", {...target, token: token + "2"})).error, /already running/);
+        assert.match(manager.locks().wii, /Shadow Launch/);
+        assert.deepStrictEqual(await ready, {ok: true, quitId});
+        assert((await other.request("shadow-start", {token: quitId, resumeOnly: true})).error);
+        assert((await other.request("shadow-rejoin", {token: quitId})).missing);
+        assert((await other.request("shadow-quit", {quitId, next: target})).error, "only paused games can switch");
+        assert.deepStrictEqual(markers[markers.length - 1], [availableGame(manager, target, false)]);
         const child = workers[0];
         assert.deepStrictEqual(child.messages[0].data, targetWithoutToken());
         const message = type => child.messages.filter(m => m.type === type);
@@ -122,7 +135,8 @@ async function sessions() {
         assert.strictEqual(first.events[0][0], "shadow-signal");
         first.send("shadow-home", {token});
         const available = availableGame(manager, target);
-        assert.deepStrictEqual(markers, [marker, available]);
+        assert.deepStrictEqual(markers[markers.length - 1], [available]);
+        assert(markers[markers.length - 2][0].playing);
         assert(manager.locks().ngc && manager.locks().wii);
         first.send("shadow-input", {body: "paused"});
         assert.strictEqual(message("input").length, 1);
@@ -139,10 +153,10 @@ async function sessions() {
         assert.strictEqual(message("play").length, 1);
         assert.strictEqual(launches.length, 1);
         assert((await start({resumeOnly: true})).ok);
-        assert.deepStrictEqual(manager.currentGame(), marker, "the original owner can resume");
+        availableGame(manager, target, false);
         first.send("shadow-watch", {token});
         first.send("disconnect");
-        assert.deepStrictEqual(manager.currentGame(), marker, "a lost connection alone never releases Player 1");
+        availableGame(manager, target, false);
         assert.strictEqual(message("home").length, 2);
         assert((await other.request("shadow-start", {token, resumeOnly: true})).ok);
         other.send("shadow-watch", {token});
@@ -157,8 +171,8 @@ async function sessions() {
         assert.strictEqual(launches.length, 3);
         assert((await first.request("shadow-quit", {token: "wrong"})).missing);
         assert((await other.request("shadow-quit", {token})).ok);
-        assert.deepStrictEqual(markers, [marker, available, marker, paused, null]);
-        assert.strictEqual(manager.currentGame(), null);
+        assert.deepStrictEqual(markers[markers.length - 1], []);
+        assert.deepStrictEqual(manager.games(), []);
         assert.deepStrictEqual(locks[locks.length - 1], {});
         assert(!(await fs.pathExists(child.home)));
         assert(!manager.conflict("ngc"));
@@ -169,18 +183,20 @@ async function sessions() {
         first.send("shadow-playing", {token});
         assert.strictEqual(times.length, 3);
         assert.strictEqual(launches.length, 3);
+        first.send("shadow-watch", {token, waitForVideo: true});
         first.send("disconnect");
         for (let i = 0; manager.conflict("snes") && i < 100; i++) await wait(10);
         assert(!manager.conflict("snes"));
-        assert.strictEqual(markers[markers.length - 1], null, "disconnect timeout removes the marker");
+        assert.deepStrictEqual(markers[markers.length - 1], [], "disconnect timeout removes the marker");
         assert((await first.request("shadow-rejoin", {token})).missing);
         assert.strictEqual(workers[1].messages.slice(-1)[0].type, "quit");
         const pending = start({game: "pending"});
-        await manager.shutdown();
+        assert((await other.request("shadow-quit", {quitId: manager.games()[0].quitId})).ok, "quit even before the worker starts");
         assert((await pending).error);
         boot = false;
         const cancelled = start();
         while (workers.length < 3) await wait(1);
+        assert((await other.request("shadow-quit", {quitId})).missing, "a stale quit cannot end another launch of the same game");
         await first.request("shadow-quit", {token});
         assert((await cancelled).error);
         assert(!manager.conflict("wii"));
@@ -193,6 +209,7 @@ async function sessions() {
         const restored = other.request("shadow-rejoin", {token});
         workers[3].emit("message", {type: "ready"});
         assert((await loading).ok && (await restored).ok);
+        assert(manager.games()[0].paused, "the refreshed menu can keep or replace a game that was still starting");
         await wait(80);
         assert(manager.running());
         assert.deepStrictEqual(workers[3].messages.map(message => message.type), ["launch"]);
@@ -202,7 +219,7 @@ async function sessions() {
         workers[3].emit("exit", null, "SIGKILL");
         await manager.shutdown();
         assert.deepStrictEqual(manager.locks(), {});
-        assert.strictEqual(markers[markers.length - 1], null, "worker exit removes the marker");
+        assert.deepStrictEqual(markers[markers.length - 1], [], "worker exit removes the marker");
         assert(other.events.some(([name, result]) => name === "shadow-ended" && result && /unexpectedly/.test(result.error)));
     } finally {
         await manager.shutdown();
@@ -220,7 +237,7 @@ async function multiplayer() {
     const manager = createShadowSession({
         tvSystem: () => "gba", busy: () => false, resolve: async item => {
             if (!item.profileNames) return item;
-            assert.deepStrictEqual(item.profileNames, ["First", "Second", null, null]);
+            assert.deepStrictEqual(item.profileNames, ["First", "Second", null, null].slice(0, manager.playerCounts[item.system] || 1));
             return {...item, controllerProfiles: portProfiles};
         },
         recordLaunch: async item => launches.push(item), recordTime: async item => times.push(item),
@@ -251,7 +268,8 @@ async function multiplayer() {
         assert(!manager.running());
         const start = await owner.request("shadow-start", {...target,
             profileNames: ["First", "Second", {A: "key(67)"}, null, "Fifth"], padProfile: {A: "key(67)"}});
-        assert.deepStrictEqual(start, {ok: true, padProfile: portProfiles[0]});
+        const {quitId} = manager.games()[0];
+        assert.deepStrictEqual(start, {ok: true, quitId, padProfile: portProfiles[0]});
         owner.send("shadow-watch", {token, waitForVideo: true});
         assert((await join(two, 2)).missing, "no guests before the first frame");
         owner.send("shadow-playing", {token});
@@ -264,16 +282,16 @@ async function multiplayer() {
         const second = await join(two, 2, {previousPlayer: 3, player: 3});
         const {sessionId} = second;
         assert(sessionId && sessionId !== token);
-        assert.deepStrictEqual(second, {ok: true, player: 1, sessionId, padProfile: portProfiles[1]});
+        assert.deepStrictEqual(second, {ok: true, player: 1, sessionId, quitId, padProfile: portProfiles[1]});
         assert.deepStrictEqual(await join(two, 2), second);
-        assert((await join(two, 3)).error, "one pad per device");
+        assert((await join(two, 3)).error, "one joined stream per device");
         assert((await join(three, 2)).error, "an active guest token cannot occupy multiple slots");
         assert.strictEqual((await join(three, 3)).player, 2);
         assert.strictEqual((await join(four, 4)).player, 3);
         assert((await join(five, 5)).error);
         assert.strictEqual(workers.length, 1);
         assert.strictEqual(launches.length, 1);
-        assert.deepStrictEqual(manager.currentGame(), {system: "wii", game: "Game", parents: ["Folder"]});
+        availableGame(manager, target, false, true);
 
         two.send("shadow-watch", {token});
         two.send("shadow-playing", {token: token + 2});
@@ -296,12 +314,12 @@ async function multiplayer() {
         two.send("shadow-signal", {player: 0, generation: 22, description: "answer"});
         assert.deepStrictEqual(sent("signal"), [{candidate: "owner"}, {...peer, description: "answer"}]);
         child.emit("message", {type: "signal", data: {...peer, description: "offer"}});
-        assert.deepStrictEqual(two.events, [["shadow-signal", {description: "offer"}]]);
+        assert.deepStrictEqual(two.events, [["shadow-signal", {description: "offer"}, quitId]]);
         assert(!owner.events.length && !three.events.length);
 
         const status = {shadow: true, available: true, generation: "this-game", active: false, label: "1×"};
         child.emit("message", {type: "speed", data: status});
-        assert.deepStrictEqual(owner.events.pop(), ["screencast-speed", status]);
+        assert.deepStrictEqual(owner.events.pop(), ["screencast-speed", status, quitId]);
         assert.strictEqual(two.events.length, 1);
         const speed = {path: "/screencast/speed", body: {generation: "this-game", key: "Escape"}};
         two.send("shadow-input", speed);
@@ -325,7 +343,7 @@ async function multiplayer() {
         assert.strictEqual(sent("input").length, 0);
         // Preserve the viewer's physical mapping flag while assigning the
         // correct port. Ignore non-boolean values and client-supplied profiles.
-        const mapped = packet(3);
+        const mapped = packet(0);
         Object.assign(mapped.body, {profileMapped: true, padProfile: {A: "key(42)"}});
         owner.send("shadow-input", mapped);
         const unmapped = packet(0);
@@ -358,7 +376,7 @@ async function multiplayer() {
         child.emit("message", {type: "peer-error", data: {...peer, error: "stale"}});
         assert(!five.events.length);
         child.emit("message", {type: "peer-error", data: {...replacement, error: "failed"}});
-        assert.deepStrictEqual(five.events, [["shadow-ended", {error: "failed"}]]);
+        assert.deepStrictEqual(five.events, [["shadow-ended", {error: "failed"}, quitId]]);
         assert(!owner.events.length && !times.length && !sent("home").length && !sent("quit").length);
 
         // An abandoned join and a missing first frame both free their pad.
@@ -374,23 +392,22 @@ async function multiplayer() {
         watch(two, 2);
         owner.send("shadow-home", {token});
         const available = availableGame(manager, target);
-        assert.deepStrictEqual(three.events, [["shadow-ended", {}]]);
-        assert.deepStrictEqual(two.events.slice(-1)[0], ["shadow-ended", {}]);
+        assert.deepStrictEqual(three.events, [["shadow-ended", {}, quitId]]);
+        assert.deepStrictEqual(two.events.slice(-1)[0], ["shadow-ended", {}, quitId]);
         assert.strictEqual(times.length, 1);
         assert((await join(four, 4)).missing);
         owner.send("shadow-watch", {token});
-        assert.deepStrictEqual(manager.currentGame(), {system: "wii", game: "Game", parents: ["Folder"]},
-            "legacy watch also reserves the game again");
+        availableGame(manager, target, false, true);
         assert((await join(four, 4)).ok);
         watch(four, 4);
         owner.send("disconnect");
-        assert.deepStrictEqual(four.events.slice(-1)[0], ["shadow-ended", {}]);
+        assert.deepStrictEqual(four.events.slice(-1)[0], ["shadow-ended", {}, quitId]);
         assert.deepStrictEqual(await owner.request("shadow-start", {token, resumeOnly: true, profileNames: ["Changed"]}), start);
         owner.send("shadow-watch", {token});
         assert((await join(five, 5)).ok);
         watch(five, 5);
         owner.send("shadow-home", {token});
-        assert.deepStrictEqual(five.events.slice(-1)[0], ["shadow-ended", {}]);
+        assert.deepStrictEqual(five.events.slice(-1)[0], ["shadow-ended", {}, quitId]);
         const released = availableGame(manager, target);
         const request = {...target, claim: true, resumeOnly: true, sessionId: released.sessionId,
             token: token + "-takeover", profileNames: ["Changed"]};
@@ -411,10 +428,12 @@ async function multiplayer() {
         watch(two, 2);
         const count = sent("input").length;
         owner.send("shadow-input", packet(0));
-        five.send("shadow-input", packet(3));
+        five.send("shadow-input", packet(0));
         two.send("shadow-input", packet(0));
         assert.deepStrictEqual(sent("input").slice(count), [packet(0), packet(1)]);
-        assert((await five.request("shadow-quit", {token: request.token})).ok);
+        assert((await two.request("shadow-quit", {quitId: manager.games()[0].quitId})).ok, "a guest can quit for everyone");
+        assert.strictEqual(five.events.slice(-1)[0][0], "shadow-ended");
+        assert.strictEqual(two.events.slice(-1)[0][0], "shadow-ended");
         assert((await owner.request("shadow-start", target)).ok);
         owner.send("shadow-watch", {token});
         assert((await join(three, 3, resume)).missing, "an old reconnect must not join a new playthrough");
@@ -441,8 +460,117 @@ async function multiplayer() {
             assert((await owner.request("shadow-quit", {token})).ok);
         }
         await singlePlayerHandoff(manager, workers);
+        await sharedControllers(manager, workers, portProfiles);
     } finally {
         await manager.shutdown();
+    }
+}
+
+async function sharedControllers(manager, workers, profiles) {
+    const host = connect(manager), guest = connect(manager), third = connect(manager);
+    const guestToken = token + "-guest", thirdToken = token + "-third";
+    const start = (numControllers, system = "wii") => host.request("shadow-start", {
+        ...target, system, numControllers, profileNames: ["First", "Second", null, null]
+    });
+    const join = (client, key, numControllers, extra) => client.request("shadow-start", {
+        ...target, token: key, join: true, numControllers, ...extra
+    });
+    function watch(client, key) {
+        client.send("shadow-watch", {token: key});
+        client.send("shadow-playing", {token: key});
+    }
+    const expand = (client, key, numControllers) => client.request("shadow-controllers", {token: key, numControllers});
+    const pad = (client, controllerNum, code = 0x130) => client.send("shadow-input", {
+        path: "/screencast/gamepad", body: {controllerNum, event: {type: 1, code, value: 1}}
+    });
+    for (const invalid of [null, -1, 5, 1.5, "2"]) {
+        assert((await start(invalid)).error);
+        assert(!manager.running());
+    }
+    const launched = await start(2);
+    assert.deepStrictEqual(launched.players, [0, 1]);
+    assert.deepStrictEqual(launched.padProfiles, profiles);
+    const messages = workers[workers.length - 1].messages;
+    const sent = type => messages.filter(m => m.type === type).map(m => m.data);
+    const ports = () => sent("input").map(data => data.body.controllerNum);
+    watch(host, token);
+    const remote = await join(guest, guestToken, 1);
+    assert.deepStrictEqual(remote.players, [2]);
+    assert.strictEqual(remote.player, 2);
+    assert.deepStrictEqual(remote.padProfiles, [null]);
+    watch(guest, guestToken);
+    assert.deepStrictEqual(sent("watch")[0].players, [0, 1]);
+    pad(host, 0);
+    pad(host, 1);
+    pad(guest, 0);
+    for (const invalid of [null, -1, 1.5, "0", 2, 4]) {
+        pad(host, invalid);
+        pad(guest, invalid);
+    }
+    pad(guest, 1);
+    assert.deepStrictEqual(ports(), [0, 1, 2], "local slots cannot target unallocated players");
+    assert((await expand(guest, token, 4)).missing, "a guest cannot expand the host's controllers");
+    assert((await expand(guest, guestToken, 5)).error);
+    const grew = await expand(guest, guestToken, 4);
+    assert.deepStrictEqual(grew.players, [2, 3]);
+    assert.deepStrictEqual(await expand(guest, guestToken, 4), grew, "retries are idempotent");
+    assert.deepStrictEqual((await expand(host, token, 4)).players, [0, 1], "no other viewer can be displaced");
+    assert((await join(third, thirdToken, 1)).error);
+    pad(guest, 1);
+    pad(guest, 1, 0x13c);
+    assert.deepStrictEqual(ports(), [0, 1, 2, 3]);
+    assert.deepStrictEqual(sent("controllers"), [{player: 2, generation: sent("watch")[1].generation, players: [2, 3]}]);
+    guest.send("shadow-home", {token: guestToken});
+    assert((await expand(guest, guestToken, 2)).missing);
+    assert.deepStrictEqual((await join(third, thirdToken, 4)).players, [2, 3], "leave releases all local slots together");
+    watch(third, thirdToken);
+    assert.deepStrictEqual(sent("watch")[2].players, [2, 3]);
+    assert.strictEqual(sent("watch").length, 3, "two gamepads share a single video stream");
+    host.send("shadow-home", {token});
+
+    // Auto at zero reserves a keyboard/touch player. Start with P1, P2 and
+    // P3 on three screens. An extra gamepad on the second screen gets P4.
+    const release = manager.games()[0];
+    const newToken = token + "-new";
+    const resumed = await host.request("shadow-start", {...target, token: newToken, sessionId: release.sessionId,
+        claim: true, resumeOnly: true, numControllers: 0});
+    assert.deepStrictEqual(resumed.players, [0]);
+    watch(host, newToken);
+    const second = await join(guest, guestToken, 0);
+    assert.deepStrictEqual(second.players, [1]);
+    watch(guest, guestToken);
+    assert.deepStrictEqual((await join(third, thirdToken, 1)).players, [2]);
+    watch(third, thirdToken);
+    const extras = await expand(guest, guestToken, 2);
+    assert.deepStrictEqual(extras.players, [1, 3]);
+    assert.deepStrictEqual(extras.padProfiles, [profiles[1], null]);
+    third.send("disconnect");
+    guest.send("disconnect");
+    const rejoined = connect(manager);
+    const restored = await join(rejoined, guestToken, 2, {resumeOnly: true, sessionId: second.sessionId, previousPlayers: extras.players});
+    assert.deepStrictEqual(restored.players, [1, 3], "reconnect restores the same two ports across a gap");
+    watch(rejoined, guestToken);
+    assert.deepStrictEqual((await expand(host, newToken, 4)).players, [0, 2], "the owner can fill the remaining gap");
+    assert.deepStrictEqual(sent("controllers").slice(-1), [{players: [0, 2]}]);
+    pad(host, 1);
+    pad(rejoined, 1);
+    pad(guest, 0);
+    pad(guest, 1);
+    pad(rejoined, 0);
+    assert.deepStrictEqual(ports().slice(4), [2, 3, 1]);
+    rejoined.send("disconnect");
+    const displaced = await join(guest, guestToken, 2, {resumeOnly: true, sessionId: second.sessionId, previousPlayers: [2, 1]});
+    assert.deepStrictEqual(displaced.players, [3, 1], "a displaced first pad cannot take the second pad's prior port");
+    guest.send("disconnect");
+    const clean = await join(third, thirdToken, 4, {resumeOnly: true, sessionId: second.sessionId, previousPlayers: [0, 0, -1, 2]});
+    assert.deepStrictEqual(clean.players, [1, 3], "reconnect hints cannot steal, invent or duplicate ports");
+    assert((await host.request("shadow-quit", {token: newToken})).ok);
+
+    for (const [system, expected] of [["wii", [0, 1, 2, 3]], ["ps1", [0, 1]], ["nds", [0]]]) {
+        const result = await start(4, system);
+        assert.deepStrictEqual(result.players, expected);
+        assert.deepStrictEqual(result.padProfiles, expected.map(index => profiles[index] || null));
+        assert((await host.request("shadow-quit", {token})).ok);
     }
 }
 
@@ -456,7 +584,7 @@ async function singlePlayerHandoff(manager, workers) {
     assert((await owner.request("shadow-start", {...game, token})).ok);
     owner.send("shadow-watch", {token, waitForVideo: true});
     owner.send("shadow-home", {token, interrupted: true});
-    assert.deepStrictEqual(manager.currentGame(), game, "a failed video handshake is not an explicit handoff");
+    availableGame(manager, game, false);
     assert((await owner.request("shadow-start", {token, resumeOnly: true})).ok);
     owner.send("shadow-watch", {token});
     owner.send("shadow-home", {token});
@@ -466,14 +594,14 @@ async function singlePlayerHandoff(manager, workers) {
         {token: available.sessionId}, {resumeOnly: false}, {join: true}]) {
         assert((await phone.request("shadow-start", {...claim, ...change})).error);
     }
-    assert.deepStrictEqual(manager.currentGame(), available, "invalid claims leave the game available");
+    assert.deepStrictEqual(manager.games()[0], available, "invalid claims leave the game available");
     // Both requests arrive before the first viewer has received its reply.
     const [winner, second] = await Promise.all([
         phone.request("shadow-start", claim),
         pi.request("shadow-start", {...claim, token: token + "-pi"})
     ]);
     assert(winner.ok && second.error);
-    assert.deepStrictEqual(manager.currentGame(), game, "reserve the port before waiting for a video frame");
+    availableGame(manager, game, false);
     phone.send("shadow-home", {token: claim.token});
     const next = availableGame(manager, game);
     assert.notStrictEqual(next.sessionId, available.sessionId, "closing a claimed viewer before watch can release it again");
@@ -481,16 +609,20 @@ async function singlePlayerHandoff(manager, workers) {
     assert((await pi.request("shadow-start", finalClaim)).ok);
     pi.send("shadow-watch", {token: finalClaim.token});
     pi.send("disconnect");
-    assert.deepStrictEqual(manager.currentGame(), game);
+    availableGame(manager, game, false);
     assert((await phone.request("shadow-start", {...claim, sessionId: next.sessionId})).error,
-        "a disconnect must leave the new owner a private reconnection window");
+        "a stale claim cannot take over after a disconnect");
     const reconnect = connect(manager);
     assert((await reconnect.request("shadow-start", {token: finalClaim.token, resumeOnly: true})).ok);
     reconnect.send("shadow-watch", {token: finalClaim.token});
     assert.strictEqual(workers.length, count + 1);
     assert.deepStrictEqual(workers[count].messages.map(message => message.type),
         ["launch", "watch", "home", "watch", "play", "home", "watch", "play", "home", "watch", "play"]);
-    assert((await reconnect.request("shadow-quit", {token: finalClaim.token})).ok);
+    reconnect.send("disconnect");
+    const refreshed = connect(manager);
+    assert((await refreshed.request("shadow-quit", {quitId: manager.games()[0].quitId})).ok,
+        "a refreshed page without the owner token can quit during the reconnect window");
+    assert.deepStrictEqual(manager.games(), []);
     assert((await phone.request("shadow-start", claim)).error);
     assert(!manager.running());
 }
@@ -536,7 +668,7 @@ async function playerOwnership() {
     const restricted = {playerDevice: "restricted", playerId: "child"};
     try {
         assert.match((await owner.request("shadow-start", {...target, ...stale})).error, /Stale device/);
-        assert.deepStrictEqual(await owner.request("shadow-start", {...target, playerDevice: alice.playerDevice}), {ok: true});
+        assert((await owner.request("shadow-start", {...target, playerDevice: alice.playerDevice})).ok);
         assert.deepStrictEqual(specs, [targetWithoutToken()], "the worker receives no player or device identifiers");
         owner.send("shadow-watch", {token});
         assert.match((await guest.request("shadow-start", {...second, ...stale, join: true})).error, /Stale device/);
@@ -550,7 +682,12 @@ async function playerOwnership() {
         assert.match((await other.request("shadow-start", {token, ...restricted, system: "gba", resumeOnly: true})).error, /Blocked/);
         const claim = {...second, sessionId: offer.sessionId, claim: true, resumeOnly: true};
         assert.match((await guest.request("shadow-start", {...claim, ...restricted})).error, /Blocked/);
-        assert.deepStrictEqual(manager.currentGame(), offer);
+        assert.deepStrictEqual(manager.games()[0], offer);
+        const cancelled = other.request("shadow-start", {...claim, delay: true});
+        other.send("shadow-home", {token: claim.token});
+        finishAuthorization();
+        assert((await cancelled).missing, "a cancelled takeover must not acquire the game after authorization");
+        assert.deepStrictEqual(manager.games()[0], offer);
         const racing = other.request("shadow-start", {...claim, ...alice, delay: true, token: token + "-late"});
         assert((await guest.request("shadow-start", claim)).ok);
         finishAuthorization();
@@ -596,7 +733,7 @@ async function switchGames() {
             return item;
         },
         recordLaunch: async item => launches.push(item), recordTime: async () => {},
-        onGameChanged: item => markers.push(item),
+        onGamesChanged: games => markers.push(games),
         worker() {
             const child = Object.assign(new EventEmitter(), {connected: true, messages: []});
             child.send = ({type}) => {
@@ -625,7 +762,7 @@ async function switchGames() {
         assert((await first.request("shadow-start", target)).ok);
         first.send("shadow-watch", {token});
         assert((await replace(first)).error, "only a paused game can be replaced");
-        const playing = manager.currentGame();
+        const playing = manager.games()[0];
         first.send("shadow-home", {token});
         const original = availableGame(manager, target);
         assert((await first.request("shadow-quit", {token: next.token, next})).error);
@@ -644,9 +781,9 @@ async function switchGames() {
             first.send("disconnect");
             assert((await other.request("shadow-rejoin", {token})).ok);
         });
-        assert.deepStrictEqual(manager.currentGame(), original);
+        assert.deepStrictEqual(manager.games()[0], original);
         assert.deepStrictEqual(workers[0].messages, ["launch", "watch", "play", "home"]);
-        assert.deepStrictEqual(markers, [playing, original]);
+        assert.deepStrictEqual(markers.slice(-2), [[playing], [original]]);
         assert.deepStrictEqual(launches, [targetWithoutToken()]);
 
         // Switching from Wii to GameCube is safe once the old Dolphin exits.
@@ -658,21 +795,168 @@ async function switchGames() {
         assert.strictEqual(workers.length, 1);
         assert.strictEqual(workers[0].messages.slice(-1)[0], "quit");
         assert(manager.conflict("ngc"));
-        assert.deepStrictEqual(manager.currentGame(), original);
+        assert.deepStrictEqual(manager.games()[0], {...original, ready: false});
         workers[0].emit("exit", 0);
         holdExit = false;
         assert((await stopped).ok);
         assert(!manager.running());
         assert((await other.request("shadow-start", next)).ok);
-        const replacement = {system: next.system, game: next.game, parents: next.parents};
-        assert.deepStrictEqual(markers, [playing, original, null, replacement]);
+        const replacement = availableGame(manager, next, false);
+        assert.deepStrictEqual(markers.slice(-3), [[], [{...replacement, ready: false}], [replacement]]);
         assert.deepStrictEqual(workers[1].messages, ["launch"]);
         assert((await first.request("shadow-quit", {token})).missing);
-        assert.deepStrictEqual(manager.currentGame(), replacement);
+        assert.deepStrictEqual(manager.games()[0], replacement);
         assert((await other.request("shadow-quit", {token: next.token})).ok);
     } finally {
         if (holdExit && workers[0].messages.includes("quit")) workers[0].emit("exit", 0);
         holdExit = false;
+        await manager.shutdown();
+    }
+}
+
+async function concurrentGames() {
+    const workers = [], updates = [], locks = [], records = [];
+    let finishCheck;
+    function worker(home) {
+        const child = Object.assign(new EventEmitter(), {connected: true, home, messages: []});
+        child.send = message => {
+            child.messages.push(message);
+            if (message.type === "launch") setImmediate(() => child.emit("message", {type: "ready"}));
+            if (message.type === "quit") setImmediate(() => child.emit("exit", 0));
+        };
+        child.sent = type => child.messages.filter(m => m.type === type).map(m => m.data);
+        workers.push(child);
+        return child;
+    }
+    const manager = createShadowSession({
+        tvSystem: () => "snes", busy: () => false, worker, browserWorker: worker, grace: 30,
+        async resolve(item) {
+            if (item.game === "Replacement") await new Promise(resolve => { finishCheck = resolve; });
+            return item;
+        },
+        recordLaunch: async () => {}, recordTime: async item => records.push(item.game),
+        onGamesChanged: games => updates.push(games), onLocksChanged: names => locks.push(names)
+    });
+    const a = connect(manager), b = connect(manager), c = connect(manager), guest = connect(manager);
+    let serial = 0;
+    const game = (system, game, folder = "Folder") => ({system, game, parents: [folder], token: token + ++serial});
+    const wii = game("wii", "Party"), gba = game("gba", "Solo");
+    const web = game("browser", "Show"), movie = game("media", "Movie");
+    const start = (client, item) => client.request("shadow-start", item);
+    const watch = (client, item) => client.send("shadow-watch", {token: item.token});
+    const home = (client, item) => client.send("shadow-home", {token: item.token});
+    const marker = id => manager.games().find(item => item.quitId === id);
+    const takeover = (item, status) => ({...item, token: token + ++serial, claim: true, resumeOnly: true, sessionId: status.sessionId});
+    const quitAll = quitIds => guest.request("shadow-quit-all", {quitIds});
+    const pointer = {path: "/screencast/pointer", body: {xPercent: .6, yPercent: .5}};
+    try {
+        const starts = [start(a, wii), start(b, gba)];
+        assert.deepStrictEqual(manager.games().map(game => game.ready), [false, false]);
+        assert.deepStrictEqual(Object.keys(manager.locks()).sort(), ["gba", "ngc", "wii"]);
+        assert.match((await start(c, game("ngc", "Other"))).error, /Dolphin/);
+        assert((await start(c, game("snes", "TV"))).error);
+        const [{quitId: party}, {quitId: solo}] = await Promise.all(starts);
+        assert(party && solo && party !== solo);
+        const first = workers.find(child => child.sent("launch")[0].system === "wii");
+        const second = workers.find(child => child.sent("launch")[0].system === "gba");
+        assert.notStrictEqual(first.home, second.home);
+        watch(a, wii);
+        watch(b, gba);
+        assert(manager.games().every(item => item.ready && item.playing && !item.paused));
+        assert((await start(a, web)).error, "only one simultaneous stream per device");
+        assert((await start(a, takeover(gba, marker(solo)))).error);
+        a.send("shadow-input", pointer);
+        b.send("shadow-signal", {candidate: "b"});
+        assert.deepStrictEqual(first.sent("input"), [pointer]);
+        assert.deepStrictEqual(second.sent("input"), []);
+        assert.deepStrictEqual(first.sent("signal"), []);
+        assert.deepStrictEqual(second.sent("signal"), [{candidate: "b"}]);
+
+        const join = {...wii, join: true, token: token + "-guest", sessionId: marker(party).sessionId};
+        assert((await start(guest, {...join, sessionId: "stale"})).missing);
+        assert.strictEqual((await start(guest, join)).quitId, party);
+        watch(guest, join);
+        const take = takeover(wii, marker(party));
+        assert.strictEqual((await start(c, take)).quitId, party);
+        assert.notStrictEqual(marker(party).sessionId, take.sessionId);
+        assert(!marker(party).playing && marker(solo).playing);
+        assert.deepStrictEqual(a.events.pop(), ["shadow-ended", {}, party]);
+        assert.deepStrictEqual(guest.events.pop(), ["shadow-ended", {}, party]);
+        assert.strictEqual(first.sent("home").length, 1);
+        assert.strictEqual(second.sent("home").length, 0);
+        assert((await a.request("shadow-quit", {token: wii.token})).missing);
+        watch(c, take);
+        assert((await start(guest, join)).missing, "a late initial join cannot attach after handoff");
+        assert((await start(a, web)).ok);
+        watch(a, web);
+        const browser = workers[2];
+        // Late packets from the old stream must never reach another worker.
+        for (const stale of [wii.token, undefined]) {
+            a.send("shadow-input", {...pointer, token: stale});
+            a.send("shadow-signal", {candidate: "old", token: stale});
+        }
+        a.send("shadow-input", pointer);
+        a.send("shadow-signal", {candidate: "new"});
+        assert.deepStrictEqual(browser.sent("input"), [pointer]);
+        assert.deepStrictEqual(browser.sent("signal"), [{candidate: "new"}]);
+        assert.strictEqual(first.sent("input").length, 1);
+        assert((await start(guest, game("browser", web.game))).error, "reject an identical full path");
+        const web2 = game("browser", web.game, "Other");
+        assert((await start(guest, web2)).ok);
+        watch(guest, web2);
+        home(a, web);
+        assert((await start(a, movie)).ok);
+        watch(a, movie);
+        home(a, movie);
+        assert((await start(a, game("media", movie.game))).error);
+        const movie2 = game("media", "Another Movie");
+        assert((await start(a, movie2)).ok);
+        watch(a, movie2);
+        assert.strictEqual(manager.games().length, 6);
+        assert.strictEqual(manager.games().filter(game => game.playing).length, 4);
+        assert(manager.protects("browser", "Other") && manager.protects("media", movie.game, movie.parents));
+        assert(manager.protects("gba", "Folder") && !manager.protects("media", "Other"));
+        assert.deepStrictEqual(locks[locks.length - 1], manager.locks());
+        const before = manager.games().map(game => game.quitId);
+        home(a, movie2);
+        a.send("disconnect");
+        await wait(65);
+        assert.deepStrictEqual(manager.games().map(game => game.quitId), before, "explicit Home survives disconnect");
+        assert.deepStrictEqual(records, ["Party", "Show", "Movie", "Another Movie"]);
+
+        // A fresh browser can preflight a replacement. Even if a takeover
+        // returns to Home during that await, the earlier offer is now stale.
+        home(c, take);
+        const paused = marker(party);
+        const other = connect(manager);
+        const replace = next => other.request("shadow-quit", {quitId: party, sessionId: paused.sessionId, next});
+        assert((await replace(game("gba", "Conflicting"))).error);
+        assert((await replace(web)).error);
+        const switching = replace(game("ngc", "Replacement"));
+        assert(finishCheck);
+        const fresh = takeover(wii, paused);
+        assert((await start(other, fresh)).ok);
+        watch(other, fresh);
+        home(other, fresh);
+        finishCheck();
+        assert((await switching).error);
+        assert((await replace(game("ngc", "Stale"))).error);
+        assert(marker(party).paused && !first.sent("quit").length);
+        assert((await c.request("shadow-quit", {quitId: party, next: game("ngc", "New")})).ok);
+        assert(!manager.conflict("ngc") && manager.conflict("gba"));
+        assert(!manager.protects("wii", "Folder") && manager.protects("gba", "Folder"));
+        assert((await quitAll(before)).missing);
+        const ids = manager.games().map(game => game.quitId);
+        assert((await quitAll(ids.slice(1))).missing);
+        assert((await quitAll([ids[0], ...ids.slice(0, -1)])).missing);
+        assert((await quitAll(["stale", ...ids.slice(1)])).missing);
+        assert.strictEqual(workers.filter(child => child.sent("quit").length).length, 1);
+        assert((await quitAll(ids.reverse())).ok);
+        assert(!manager.running());
+        assert.deepStrictEqual(updates[updates.length - 1], []);
+        assert.deepStrictEqual(locks[locks.length - 1], {});
+        assert(workers.every(child => child.sent("quit").length === 1));
+    } finally {
         await manager.shutdown();
     }
 }
@@ -863,7 +1147,7 @@ async function resolveCatalog() {
     }
 }
 
-sessions().then(multiplayer).then(playerOwnership).then(switchGames).then(shadowGraphics).then(dolphinStartup).then(resolveCatalog)
+sessions().then(multiplayer).then(playerOwnership).then(switchGames).then(concurrentGames).then(shadowGraphics).then(dolphinStartup).then(resolveCatalog)
     .then(() => console.log("Shadow session checks passed")).catch(error => {
     console.error(error);
     process.exitCode = 1;

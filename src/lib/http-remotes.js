@@ -1,6 +1,7 @@
 "use strict";
 
 const http = require("http");
+const https = require("https");
 
 const rokuKeys = {
     up: "Up", down: "Down", left: "Left", right: "Right", select: "Select",
@@ -31,13 +32,17 @@ const braviaAccess = "Check IP control and the pre-shared key on the BRAVIA TV."
 
 // Only the router supplies a validated local IPv4 address. Keep the paths and ports
 // fixed here, never follow redirects, and bound slow or unexpected responses.
-function request(ip, port, path, body, headers = {}) {
+function request(ip, port, path, body, headers = {}, timeout = 2500) {
     return new Promise((resolve, reject) => {
         const method = body === undefined ? "GET" : "POST";
         if( method === "POST" ) headers["Content-Length"] = Buffer.byteLength(body);
-        const req = http.request({host: ip, port, method, path, headers, agent: false}, res => {
+        // Samsung's local HTTPS service presents a self-signed certificate.
+        const options = {host: ip, port, method, path, headers, agent: false};
+        const secure = port === 8002 || port === 1516;
+        if( secure ) options.rejectUnauthorized = false;
+        const req = (secure ? https : http).request(options, res => {
             if( res.statusCode < 200 || res.statusCode >= 300 ) {
-                reject(new Error(port === 8060 ? rokuAccess : braviaAccess));
+                reject(new Error(port === 8060 ? rokuAccess : port === 80 ? braviaAccess : "TV information unavailable."));
                 res.destroy();
                 return;
             }
@@ -59,7 +64,7 @@ function request(ip, port, path, body, headers = {}) {
             error.offline = true;
             reject(error);
         }
-        const timer = setTimeout(() => { unavailable(); req.destroy(); }, 2500);
+        const timer = setTimeout(() => { unavailable(); req.destroy(); }, timeout);
         req.on("close", () => clearTimeout(timer));
         req.on("error", unavailable);
         req.end(body);
@@ -149,4 +154,4 @@ async function braviaCommand(remote, action, wake) {
     return {};
 }
 
-module.exports = {rokuCommand, braviaCommand};
+module.exports = {rokuCommand, braviaCommand, request};
