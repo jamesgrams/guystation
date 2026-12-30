@@ -142,7 +142,7 @@ final class AppSettings {
         dialog.dismiss();
         if (changed) {
             RemoteWidget.reset(host);
-            RecentWidget.update(host, new org.json.JSONArray());
+            RecentWidget.reset(host);
         }
         if (forget.isChecked() || !user.isEmpty())
             android.webkit.WebViewDatabase.getInstance(host).clearHttpAuthUsernamePassword();

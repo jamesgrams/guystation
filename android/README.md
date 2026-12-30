@@ -1,6 +1,6 @@
 # GuyStation for Android
 
-Version 1.1.1 runs on Android 8 or later. Keep Android System WebView up to date. The app keeps its own sign-in and browser preferences, separate from Chrome and the installed PWA.
+Version 1.2 runs on Android 8 or later. Keep Android System WebView up to date. The app keeps its own sign-in and browser preferences, separate from Chrome and the installed PWA.
 
 The Android package is `net.guystation`. If you installed the earlier 1.0 build, Android treats this version as a separate app. Connect again and recreate any widgets before removing the old app.
 
@@ -16,18 +16,27 @@ To change the address or remove a saved password, open **Cocoa → More → Powe
 
 ## Home screen shortcuts and widgets
 
-Long-press a game cover in Bookshelf view or a game row in Classic view. You can also select a game and tap the pin beside **Game** in Cocoa. Approve the shortcut if your launcher supports pinning. Shortcuts and Recent games use the current player’s library and follow this device’s **Remote Mode**, **Shadow Mode** and **Require Quit** settings. If you move or rename a game, pin it again.
+Long-press a game cover in Bookshelf view or a game row in Classic view. You can also select a game and tap the pin beside **Game** in Cocoa. Approve the shortcut if your launcher supports pinning. Shortcuts use the current player’s library and follow this device’s **Remote Mode**, **Shadow Mode** and **Require Quit** settings. If you move or rename a game, pin it again.
 
 Long-press an empty area of the Android home screen and choose **Widgets**.
 
-* **Recent Games** shows four covers at a time. Page through the current player’s last 20 items and tap a cover to launch it. The widget refreshes when the app loads or updates the library. Tap its heading to reopen GuyStation if you’ve played elsewhere.
+* **Recent Games** shows the current player’s last 20 items, newest first.
+* **Favorites** shows all the current player’s favorites alphabetically, including games they haven’t played yet.
 * **GuyStation Remote** lets you choose **GuyStation Media** or a saved TV. Add a widget for each remote. Tap its name to open the full remote or the settings icon to change the assignment. Pair TVs under **Cocoa → More → Remotes**. Your phone sends commands to GuyStation, which controls the TV.
+
+Both game widgets show four covers per page. Tap a cover to launch it or the heading to open GuyStation. The widgets refresh when the app loads or updates the library.
+
+Choose a launch mode when you add a game widget, or tap its gear to change it later. Each copy has its own setting. Existing widgets default to **Use App Settings**.
+
+* **Use App Settings** follows this device’s Remote Mode and Shadow Mode. Remote Mode opens eligible websites and media on the phone first. Other supported games use Shadow Mode if enabled. For games that launch on the TV, Remote Mode opens Screencast automatically. Local links such as Stream keep their usual behavior.
+* **Regular** launches on the TV.
+* **Shadow** opens a Shadow game. If the game doesn’t support Shadow Launch, the app tells you and leaves the TV alone.
 
 ## Use your phone as a controller
 
 Open **Screencast** and choose **Controller Only** beside **Toggle Options** in the preview. If the touch controls are already open, tap **X** to reach the preview first. This keeps your touch layout and pauses sound and video on this device only. The TV and other viewers keep playing. Tap **X** to return to the preview. This also works in mobile browsers.
 
-Under **Screencast → Toggle Options**, turn on **Touch haptics** for feedback on the on-screen controls in Screencast, Controller Only and Shadow Launch. You should feel a tap when you enable it. Android’s touch feedback setting must also be on.
+Open **Power Options → Settings → Browser**, enable **Touch Haptics** and tap **Update**. You can also change it directly in the Screencast or Shadow Launch preview. From the touch controls, tap **X** to see the preview. You should feel two pulses when you enable it and one tap for each button press. If you see the test message but feel nothing, check **Sound & vibration** in Android settings. Turn on touch feedback and raise its strength, then switch **Touch Haptics** off and back on in the app to test again.
 
 ## Lock screen media controls
 

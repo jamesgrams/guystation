@@ -6,6 +6,73 @@ const path = require("path");
 const express = require("express");
 const puppeteer = require("puppeteer");
 
+async function checkFavorites(page, systems, entries, folder, same) {
+    const unplayed = Array.from({length: 23}, (_, i) => "Toy " + String(i + 1).padStart(2, "0"));
+    await page.evaluate(({unplayed, folder, same}) => {
+        messagesFromApp.length = 0;
+        systemsDict = {...systemsDict};
+        systemsDict.snes.games[same].favorite = true;
+        systemsDict.snes.games[folder].games[same].favorite = true;
+        systemsDict.steam.games["177"].favorite = true;
+        for (const name of unplayed.reverse()) {
+            systemsDict.snes.games[name] = {game: name, favorite: true, currentSave: "default"};
+        }
+        draw(generateStartSystem());
+    }, {unplayed, folder, same});
+    const batches = async () => {
+        await page.waitForFunction(() => messagesFromApp.some(m => m.type === "favorites" && m.last));
+        return page.evaluate(() => messagesFromApp.filter(m => m.type === "favorites"));
+    };
+    const items = [];
+    for (const batch of await batches()) {
+        assert.strictEqual(batch.offset, items.length);
+        assert(batch.items.length > 0 && batch.items.length <= 12);
+        items.push(...batch.items);
+        assert.strictEqual(batch.last, items.length === unplayed.length + 3);
+    }
+    assert.deepStrictEqual(items.map(item => item.title), [same, same, "Steam Game", ...unplayed]);
+    assert.deepStrictEqual(items.slice(0, 2).map(item => item.key).sort(), [entries[0].key, entries[3].key].sort());
+    assert.deepStrictEqual(items[2].key, entries[1].key, "Steam keeps its AppID while sorting by displayed name");
+    assert.deepStrictEqual(items.slice(3).map(item => item.key), unplayed.map(name => ["snes", name, []]));
+    // Clearing the last favorite must invalidate the widget even when Recent stays the same.
+    await page.evaluate(original => {
+        messagesFromApp.length = 0;
+        systemsDict = original;
+        draw(generateStartSystem());
+    }, systems);
+    assert.deepStrictEqual((await batches()).map(({offset, items, last}) => [offset, items, last]), [[0, [], true]]);
+    assert.strictEqual(await page.evaluate(() => messagesFromApp.some(m => m.type === "recent")), false);
+}
+
+async function checkWidgetModes(page, entries) {
+    const post = async (key, mode) => {
+        await page.evaluate(message => {
+            launches.length = 0;
+            window.shortcutToast = "";
+            links.postMessage(JSON.stringify(message));
+        }, {key, mode});
+        await page.waitForFunction(() => launches.length || shortcutToast);
+        return page.evaluate(() => launches);
+    };
+    const [nested, steam, site] = entries.map(entry => entry.key);
+    // Both mode preferences are enabled. An explicit TV widget overrides both.
+    assert.deepStrictEqual(await post(site, "regular"), [["tv", ...site]]);
+    assert.deepStrictEqual(await post(steam, "app"), [["shadow", "steam", "177"]]);
+    assert.deepStrictEqual(await post(site, "app"), [["local", "browser", "Site"]]);
+    const clip = ["media", "Clip", []];
+    assert.deepStrictEqual(await post(clip, "app"), [["local", "media", "Clip"]]);
+    await page.evaluate(() => { localStorage.guystationShadowMode = "false"; });
+    assert.deepStrictEqual(await post(site, "shadow"), [["shadow", "browser", "Site"]]);
+    assert.deepStrictEqual(await post(nested, "app"), [["tv", ...nested, null, true]]);
+    const stream = ["browser", "Stream", []];
+    assert.deepStrictEqual(await post(stream, "app"), [["tv", ...stream]]);
+    assert.deepStrictEqual(await post(stream, "shadow"), [], "Local links cannot start a Shadow");
+    await page.evaluate(() => shadowSystems.delete("snes"));
+    assert.deepStrictEqual(await post(nested, "shadow"), [], "Unsupported Shadow widgets must never fall through to the TV");
+    assert.deepStrictEqual(await page.evaluate(() => [localStorage.guystationShadowMode, localStorage.guystationRemoteMode]),
+        ["false", "true"], "Widget overrides must not change the app settings");
+}
+
 // Real web menu and Android asset, with no Android signing key or real launches.
 async function run() {
     const app = express();
@@ -17,7 +84,9 @@ async function run() {
     const same = "Cat & Dog";
     const folder = "My games";
     const systems = {
-        browser: {games: {Site:game("Site",5,{siteUrl:"https://site.invalid/"})}},
+        browser: {games: {Site:game("Site",5,{siteUrl:"https://site.invalid/"}),
+            Stream:game("Stream",0,{siteUrl:"/stream"})}},
+        media: {games: {Clip:game("Clip",0,{rom:"clip.mp4"})}},
         steam: {games: {"177":game("177", 12, {title:"Steam Game"})}},
         snes: {games: {[same]:game(same, 1), [folder]:{game:folder,isFolder:true,games:{
             [same]:game(same, 22, {cover:{url:"/assets/logo.png", width:100, height:120}})
@@ -63,6 +132,8 @@ async function run() {
             window.launchGame = (...args) => { launches.push(["tv",...args]); return Promise.resolve(true); };
             window.openShadowLaunch = row => launches.push(["shadow",gameSourceSystem(row),decodeURIComponent(row.dataset.game)]);
             window.recordSharedRecentItem = (system, name) => launches.push(["local",system,name]);
+            window.displayRemoteMedia = (system, name) => launches.push(["local",system,name]);
+            window.createToast = message => { window.shortcutToast = message; };
             eval(source + "('test-token')");
             window.postMessage("test-token", location.origin, [channel.port2]);
         }, sender);
@@ -74,6 +145,7 @@ async function run() {
         await page.evaluate(() => document.querySelector("#pin-game").click());
         await page.waitForFunction(() => messagesFromApp.some(m => m.type === "pin"));
         assert.deepStrictEqual(await page.evaluate(() => messagesFromApp.find(m => m.type === "pin").item.key),entries[0].key);
+        await checkFavorites(page, systems, entries, folder, same);
         const launch = async (index, n) => {
             await page.evaluate(key => links.postMessage(JSON.stringify(key)), entries[index].key);
             await page.waitForFunction(n => launches.length >= n, {}, n);
@@ -88,19 +160,19 @@ async function run() {
         await launch(1, 2);
         await launch(2, 3);
         assert.deepStrictEqual(await page.evaluate(() => launches.slice(1)), [["shadow","steam","177"],["local","browser","Site"]]);
+        await checkWidgetModes(page, entries);
         await page.evaluate(key => {
             window.shortcutToast = "";
-            window.createToast = message => { window.shortcutToast = message; };
             systemsDict = {browser:systemsDict.browser};
             draw({system:"browser",games:{},openFolders:{}});
             links.postMessage(JSON.stringify(key));
         },entries[0].key);
         await page.waitForFunction(() => shortcutToast.includes("unavailable") &&
             messagesFromApp.some(m => m.type === "recent" && m.items.length === 1));
-        assert.strictEqual(await page.evaluate(() => launches.length), 3);
-        assert.strictEqual(external, 1);
+        assert.strictEqual(await page.evaluate(() => launches.length), 0);
+        assert.strictEqual(external, 2, "Only the pin and the App widget should open the external site locally");
         assert.deepStrictEqual(errors, []);
-        console.log("Android game links passed Recent, pinning, nested paths, TV / Shadow / Remote routing and player restrictions.");
+        console.log("Android game links passed Recent, Favorites, pinning, widget launch modes and player restrictions.");
     } finally {
         if (browser) await browser.close();
         io.close();

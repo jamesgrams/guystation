@@ -1469,6 +1469,19 @@ body {
     font-size: clamp(16px, 5vw, 24px);
 }
 
+#remote-screencast-form:not([data-shadow]) > .touch-haptics-option {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+    margin-top: 8px;
+    font-size: clamp(18px, 5.5vw, 24px);
+    cursor: pointer;
+}
+#remote-screencast-form .touch-haptics-option span { width: auto; }
+.touch-haptics-option input { flex-shrink: 0; }
+#shadow-tools:has(.touch-haptics-option) label { font-size: clamp(17px, 5.5vw, 23px); }
+
 #shadow-status, .shadow-notice { text-align: center; overflow-wrap: anywhere; }
 #shadow-launch-form {
     width: min(480px, 100vw);

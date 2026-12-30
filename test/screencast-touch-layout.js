@@ -63,8 +63,7 @@ async function openOptions(page) {
 async function checkAndroidHaptics(page) {
     // The user has enabled feedback and saved a layout with A at (80, 705).
     await loadViewer(page, false, false, true);
-    await openOptions(page);
-    assert(await page.$eval(haptics, el => el.checked && !el.disabled));
+    assert(await page.$eval(haptics, el => el.checked && !el.disabled && el.offsetWidth > 0));
     await page.click("#screencast-controller-only");
     await page.touchscreen.tap(80, 705);
     await page.waitForFunction(() => pulses.length === 1);
@@ -86,6 +85,17 @@ async function checkAndroidHaptics(page) {
     await page.touchscreen.tap(80, 705);
     await page.waitForFunction(() => pulses.length >= 2);
     assert.deepStrictEqual(await page.evaluate(() => pulses), ["touch-haptic", "touch-haptic"]);
+
+    // The separate two-pulse test is opt-in for builds that understand it.
+    await page.click("#exit-button");
+    await page.evaluate(() => { GuyStationMirror.testHaptics = true; pulses.length = 0; });
+    await page.$eval(haptics, el => { el.click(); el.click(); });
+    await page.waitForFunction(() => pulses.length >= 1);
+    assert.deepStrictEqual(await page.evaluate(() => pulses), ["test-haptics"]);
+    await page.click("#screencast-controller-only");
+    await page.touchscreen.tap(80, 705);
+    await page.waitForFunction(() => pulses.length >= 2);
+    assert.deepStrictEqual(await page.evaluate(() => pulses), ["test-haptics", "touch-haptic"]);
 }
 
 async function checkControllerOnly(page) {
@@ -379,7 +389,8 @@ async function run() {
         await loadViewer(page);
         await checkControllerOnly(page);
         await checkSpeedAction(page, 6);
-        assert(await page.$eval(haptics, el => !el.checked && !!el.closest(".hidden")));
+        assert(await page.$eval(haptics, el => !el.checked && el.offsetWidth > 0 &&
+            el.closest("label").textContent === "Touch Haptics" && el.getBoundingClientRect().bottom <= innerHeight));
         await openOptions(page);
         assert(await page.$eval(haptics, el => !el.disabled && !el.closest(".hidden")));
 

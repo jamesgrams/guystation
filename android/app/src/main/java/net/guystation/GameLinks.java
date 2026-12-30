@@ -1,6 +1,9 @@
 package net.guystation;
 
 import android.app.Activity;
+import android.appwidget.AppWidgetManager;
+import android.appwidget.AppWidgetProviderInfo;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -26,7 +29,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 
-/** Pinned games and Recent both open the existing menu in the current player profile. */
+/** Pinned games and game widgets open the existing menu in the current player profile. */
 final class GameLinks {
     private static final String ACTION = "net.guystation.OPEN_GAME";
     private final Activity activity;
@@ -36,6 +39,7 @@ final class GameLinks {
     private int generation;
     private String pending;
     private String pendingOrigin;
+    private JSONArray favoriteBatch;
 
     GameLinks(Activity activity, WebView web) {
         this.activity = activity;
@@ -63,8 +67,24 @@ final class GameLinks {
         if (id == null || !id.matches("[a-f0-9-]{36}")) return;
         pendingOrigin = Station.ORIGIN;
         pending = prefs.getString("pin/" + pendingOrigin + "/" + id, null);
-        if (pending == null && prefs.getString("origin", "").equals(pendingOrigin)) {
-            pending = prefs.getString("recent/" + id, null);
+        if (pending == null) {
+            int widgetId = intent.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, AppWidgetManager.INVALID_APPWIDGET_ID);
+            // Pre-1.2 Recent widgets omitted the widget ID. Keep those taps working until redrawn.
+            boolean favorites = false;
+            if (widgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
+                AppWidgetProviderInfo info = AppWidgetManager.getInstance(activity).getAppWidgetInfo(widgetId);
+                if (info == null) return;
+                favorites = new ComponentName(activity, FavoritesWidget.class).equals(info.provider);
+                if (!favorites && !new ComponentName(activity, RecentWidget.class).equals(info.provider)) return;
+            }
+            SharedPreferences library = RecentWidget.library(activity, favorites);
+            if (library.getString("origin", "").equals(pendingOrigin)) {
+                String key = library.getString("recent/" + id, null);
+                if (key != null) try {
+                    pending = new JSONObject().put("key", new JSONArray(key))
+                            .put("mode", RecentWidget.mode(activity, widgetId)).toString();
+                } catch (JSONException ignored) { /* An invalid cached item cannot launch. */ }
+            }
         }
         if (pending == null) toast("This shortcut is no longer available.");
     }
@@ -77,10 +97,11 @@ final class GameLinks {
 
     void disconnect() {
         generation++;
+        favoriteBatch = null;
         if (port != null) port.close();
         port = null;
         if (Station.ORIGIN != null && !Station.ORIGIN.equals(prefs.getString("origin", Station.ORIGIN))) {
-            RecentWidget.update(activity.getApplicationContext(), new JSONArray());
+            RecentWidget.reset(activity);
         }
     }
 
@@ -117,13 +138,24 @@ final class GameLinks {
             if ("pin".equals(message.optString("type")) && web.hasWindowFocus() && web.isShown()) {
                 JSONObject item = message.getJSONObject("item");
                 if (valid(item)) pin(item);
-            } else if ("recent".equals(message.optString("type"))) {
+            } else if ("recent".equals(message.optString("type")) || "favorites".equals(message.optString("type"))) {
+                boolean favorites = "favorites".equals(message.getString("type"));
                 JSONArray items = message.getJSONArray("items");
-                if (items.length() > 20) return;
+                if (items.length() > (favorites ? 12 : 20)) return;
                 for (int i = 0; i < items.length(); i++) {
                     if (!valid(items.getJSONObject(i))) return;
                 }
-                RecentWidget.update(activity.getApplicationContext(), items);
+                // Only replace a Favorites shelf after the last thumbnail batch arrives.
+                if (favorites) {
+                    int offset = message.getInt("offset");
+                    if (offset == 0) favoriteBatch = new JSONArray();
+                    if (favoriteBatch == null || favoriteBatch.length() != offset) return;
+                    for (int i = 0; i < items.length(); i++) favoriteBatch.put(items.getJSONObject(i));
+                    if (!message.getBoolean("last")) return;
+                    items = favoriteBatch;
+                    favoriteBatch = null;
+                }
+                RecentWidget.update(activity.getApplicationContext(), items, favorites);
             }
         } catch (JSONException ignored) { /* Discard malformed page messages. */ }
     }

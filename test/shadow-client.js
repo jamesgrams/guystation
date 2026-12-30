@@ -877,6 +877,7 @@ async function checkClient() {
             ["shadow-playing", {token: stored.token}]
         ]);
         assert(await page.$(".modal.fit-screen #remote-screencast-form[data-shadow]"));
+        assert.strictEqual(await page.$("#screencast-haptics-checkbox"), null);
         assert(await page.$eval(".modal #screencast-size-change", el => el.offsetWidth > 0));
         // A pointer click on the video tools must not capture subsequent keyboard input.
         await page.click(".modal #screencast-size-change");
@@ -1021,6 +1022,10 @@ async function checkClient() {
         assert.deepStrictEqual(speed, [["shadow-input", {path: "/screencast/speed", body: {generation: "shadow-run"}}]]);
         assert(await page.$eval(".modal .speed-action", el => !el.offsetWidth));
         await page.click(".black-background #exit-button");
+        assert(await page.$eval("#shadow-tools #screencast-haptics-checkbox", input =>
+            input.offsetWidth > 0 && input.closest("label").textContent === "Touch Haptics"));
+        await page.click('#shadow-tools label[for="screencast-haptics-checkbox"]');
+        assert.strictEqual(await page.evaluate(() => localStorage.guystationTouchHaptics), "true");
         const beforeSpeedAction = (await events()).length;
         await page.click(".modal .speed-action");
         assert.deepStrictEqual((await events()).slice(beforeSpeedAction).filter(([name]) => name === "shadow-input"),

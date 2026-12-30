@@ -985,6 +985,11 @@ function load() {
             syncSettingsCheckbox("speed-overlay", speedOverlayEnabled());
             refreshSpeedOverlay();
         }
+        if( event.key === "guystationTouchHaptics" || event.key === null ) {
+            var enabled = touchHapticsEnabled();
+            syncSettingsCheckbox("touch-haptics", enabled);
+            syncSettingsCheckbox("screencast-haptics-checkbox", enabled);
+        }
         if( event.key === "guystationScreensaverMinutes" || event.key === null ) {
             var delay = document.querySelector(".modal #screensaver-minutes");
             if( delay ) {
@@ -6456,6 +6461,7 @@ function openShadowLaunch(row, automatic) {
                     if( !audio.muted ) audio.play().catch(errorHandler);
                 };
                 tools.appendChild(mute);
+                if( isTouch() ) tools.appendChild(createTouchHapticsOption("screencast-haptics-checkbox", true));
                 form.insertBefore(tools, controls);
             }
             var video = wrapper.querySelector("video");
@@ -6738,19 +6744,6 @@ function displayScreencast( view, callback, onConnectFailure ) {
     });
 
     var optionsElements = [muteBox, remoteMode, shadowMode, scaleMenu, rtmpInput, startRtmpButton, stopRtmpButton, twitchNameInput, twitchGameInput, setTwitchInfoButton];
-    var hapticsBox;
-    if( isTouch() ) {
-        var canVibrate = nativeTouchHaptics() || typeof navigator.vibrate === "function";
-        hapticsBox = createInput(canVibrate && window.localStorage.guystationTouchHaptics === "true", "screencast-haptics-checkbox",
-            canVibrate ? "Touch haptics" : "Touch haptics (unavailable in this browser)", "checkbox");
-        var hapticsInput = hapticsBox.querySelector("input");
-        hapticsInput.disabled = !canVibrate;
-        hapticsInput.onchange = function() {
-            window.localStorage.guystationTouchHaptics = hapticsInput.checked;
-            if( hapticsInput.checked && nativeTouchHaptics() ) vibrateTouchControl();
-        };
-        optionsElements.push(hapticsBox);
-    }
     optionsElements.forEach( function(el) {
         el.classList.add("hidden");
     });
@@ -6776,6 +6769,7 @@ function displayScreencast( view, callback, onConnectFailure ) {
         controllerOnly.id = "screencast-controller-only";
         actions.append(controllerOnly, toggleOptions);
         form.appendChild(actions);
+        form.appendChild(createTouchHapticsOption("screencast-haptics-checkbox", true));
     }
     else form.appendChild(toggleOptions);
     var buttonBreak = document.createElement("div");
@@ -6787,7 +6781,6 @@ function displayScreencast( view, callback, onConnectFailure ) {
     form.appendChild(muteBox);
     form.appendChild(remoteMode);
     form.appendChild(shadowMode);
-    if( hapticsBox ) form.appendChild(hapticsBox);
     form.appendChild(rtmpInput);
     form.appendChild( startRtmpButton );
     form.appendChild( stopRtmpButton );
@@ -7287,11 +7280,35 @@ function nativeTouchHaptics() {
     return port && port.touchHaptics === true && typeof port.postMessage === "function";
 }
 
-function vibrateTouchControl() {
-    if( window.localStorage.guystationTouchHaptics !== "true" ) return;
+function touchHapticsEnabled() {
+    return window.localStorage.guystationTouchHaptics === "true";
+}
+
+function createTouchHapticsOption(id, saveImmediately) {
+    var supported = nativeTouchHaptics() || typeof navigator.vibrate === "function";
+    var label = createInput(supported && touchHapticsEnabled(), id,
+        supported ? "Touch Haptics" : "Touch Haptics (unavailable in this browser)", "checkbox");
+    label.classList.add("touch-haptics-option");
+    var input = label.querySelector("input");
+    input.disabled = !supported;
+    input.onchange = function() {
+        if( saveImmediately ) {
+            window.localStorage.guystationTouchHaptics = input.checked;
+            input.defaultChecked = input.checked;
+        }
+        if( input.checked && nativeTouchHaptics() ) vibrateTouchControl(true);
+    };
+    return label;
+}
+
+function vibrateTouchControl(preview = false) {
+    if( !preview && !touchHapticsEnabled() ) return;
     // WebView may expose navigator.vibrate without producing any feedback.
     try {
-        if( nativeTouchHaptics() ) window.GuyStationMirror.postMessage("touch-haptic");
+        if( nativeTouchHaptics() ) {
+            var port = window.GuyStationMirror;
+            port.postMessage(preview && port.testHaptics === true ? "test-haptics" : "touch-haptic");
+        }
         else if( typeof navigator.vibrate === "function" ) navigator.vibrate(15);
     } catch(err) { /* Feedback is optional and must never interrupt input. */ }
 }
@@ -8288,6 +8305,12 @@ function displaySettings() {
     var classicView = createInput(!isBookshelfView(), "classic-view", "Classic View", "checkbox");
     var classicInput = classicView.querySelector("input");
     form.appendChild(classicView);
+    var hapticsInput;
+    if( !isServer && isTouch() ) {
+        var haptics = createTouchHapticsOption("touch-haptics", false);
+        hapticsInput = haptics.querySelector("input");
+        form.appendChild(haptics);
+    }
     var manualQuit = createInput(requireManualQuitBeforeSwitching(), "require-manual-quit", "Require Quit", "checkbox");
     var manualQuitInput = manualQuit.querySelector("input");
     form.appendChild(manualQuit);
@@ -8398,6 +8421,8 @@ function displaySettings() {
             var updateShadow = shadowInput && shadow !== shadowInput.defaultChecked;
             var speedOverlay = speedOverlayInput && speedOverlayInput.checked;
             var updateOverlay = speedOverlayInput && speedOverlay !== speedOverlayInput.defaultChecked;
+            var touchHaptics = hapticsInput && hapticsInput.checked;
+            var updateHaptics = hapticsInput && !hapticsInput.disabled && touchHaptics !== hapticsInput.defaultChecked;
             var minutes = delay.value;
             var updateDelay = minutes !== delay.dataset.savedValue;
             var tvChanges = {};
@@ -8422,6 +8447,10 @@ function displaySettings() {
                 if( updateOverlay ) {
                     window.localStorage.guystationShadowSpeedButton = speedOverlay;
                     speedOverlayInput.defaultChecked = speedOverlay;
+                }
+                if( updateHaptics ) {
+                    window.localStorage.guystationTouchHaptics = touchHaptics;
+                    hapticsInput.defaultChecked = touchHaptics;
                 }
                 if( updateDelay ) {
                     window.localStorage.guystationScreensaverMinutes = minutes;

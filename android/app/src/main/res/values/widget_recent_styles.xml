@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="widget_recent_description">Open the last 20 items in your GuyStation Recent shelf.</string>
+    <string name="widget_favorites_description">Launch games from your GuyStation Favorites shelf.</string>
     <style name="RecentCover">
         <item name="android:layout_width">match_parent</item>
         <item name="android:layout_height">0dp</item>
@@ -20,7 +21,7 @@
         <item name="android:textColor">#F2F2F2</item>
     </style>
     <style name="RecentArrow">
-        <item name="android:layout_width">40dp</item>
+        <item name="android:layout_width">34dp</item>
         <item name="android:layout_height">match_parent</item>
         <item name="android:scaleType">center</item>
     </style>

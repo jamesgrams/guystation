@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:configure="net.guystation.GameWidgetSetupActivity"
+    android:widgetFeatures="reconfigurable"
+    android:initialLayout="@layout/widget_recent"
+    android:previewLayout="@layout/widget_recent"
+    android:description="@string/widget_favorites_description"
+    android:minWidth="240dp" android:minHeight="142dp"
+    android:minResizeWidth="228dp" android:minResizeHeight="126dp"
+    android:targetCellWidth="4" android:targetCellHeight="2"
+    android:resizeMode="horizontal|vertical"
+    android:widgetCategory="home_screen"
+    android:updatePeriodMillis="0"/>

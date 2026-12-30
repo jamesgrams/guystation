@@ -23,12 +23,14 @@
         const ready = () => window.systemsDict && typeof getRecentGames === "function" && document.querySelector("#systems .system.selected");
 
         // Resolve against the current player's live catalog and select the exact
-        // source row. The regular menu owns Remote Mode, Shadow and Require Quit.
+        // source row. A widget override only affects this launch.
         let launchTimer;
-        function launch(key, retries = 200) {
+        function launch(key, mode, retries = 200) {
             clearTimeout(launchTimer);
-            if (!ready() || window.makingRequest || (window.socket && !window.socket.connected)) {
-                if (retries) launchTimer = setTimeout(() => launch(key, retries - 1), 100);
+            const needsShadow = mode === "shadow" || (mode === "app" && window.localStorage.guystationShadowMode === "true");
+            if (!ready() || window.makingRequest || (window.socket && !window.socket.connected) ||
+                (needsShadow && window.shadowSystems === null)) {
+                if (retries) launchTimer = setTimeout(() => launch(key, mode, retries - 1), 100);
                 else toast("Couldn’t open this shortcut. Check your connection and try again.");
                 return;
             }
@@ -47,17 +49,32 @@
             draw(start);
             const row = selected();
             if (!keyMatches(row, key)) return toast("Couldn’t find this game in your library.");
+            if (mode === "regular") return launchGame(system, game, parents);
+            const localLink = row.hasAttribute("data-local-link");
+            const canShadow = !localLink && window.shadowSystems && shadowSystems.has(system);
+            if (mode === "shadow") {
+                if (!canShadow) return toast("Shadow Launch isn’t available for this game.");
+                return openShadowLaunch(row, true);
+            }
             // A shortcut arrives via MessagePort without browser user activation.
             // External navigations go to Android's browser through MainActivity.
-            if (system === "browser" && remoteModeOpensItemLocally(row) && /^https?:\/\//i.test(entry.siteUrl)) {
+            const local = remoteModeOpensItemLocally(row);
+            if (system === "browser" && local && /^https?:\/\//i.test(entry.siteUrl)) {
                 recordSharedRecentItem(system, game, parents);
                 location.assign(entry.siteUrl);
                 return;
             }
+            // A home screen widget has no second tap to request the TV viewer.
+            if (mode === "app" && !local && !localLink && window.localStorage.guystationRemoteMode === "true" &&
+                !(canShadow && shadowModeEnabled())) return launchGame(system, game, parents, null, true);
             if (typeof menuLaunchTaps !== "undefined") menuLaunchTaps.delete("android");
             activateMenuItem("android", row, true, 1);
         }
-        port.onmessage = e => launch(JSON.parse(e.data));
+        port.onmessage = e => {
+            const request = JSON.parse(e.data);
+            if (Array.isArray(request)) launch(request, "shortcut");
+            else launch(request.key, request.mode);
+        };
 
         function image(src) {
             return new Promise(resolve => {
@@ -110,20 +127,37 @@
             try { art = await thumbnail(key, game); } catch (_) { /* Native fallback icon */ }
             return {key, title: menuGameTitle(game), art};
         }
-        let previous, previousLibrary, generation = 0;
-        async function sync() {
+        // Update each shelf independently. Only the latest catalog may finish
+        // sending thumbnails, even if the player switches during a download.
+        function publisher(type, batchSize) {
+            let previous, generation = 0;
+            return async entries => {
+                const next = JSON.stringify(entries.map(({system,game,parents}) =>
+                    [system,game.game,parents,menuGameTitle(game),game.cover && game.cover.url]));
+                if (next === previous) return;
+                previous = next;
+                const revision = ++generation;
+                for (let offset = 0; !offset || offset < entries.length; offset += batchSize) {
+                    const items = await Promise.all(entries.slice(offset, offset + batchSize).map(
+                        ({system,game,parents}) => describe([system,game.game,parents], game)));
+                    if (revision !== generation) return;
+                    if (type === "recent") send({type, items});
+                    else send({type, items, offset, last:offset + batchSize >= entries.length});
+                }
+            };
+        }
+        const publishRecent = publisher("recent", 20);
+        const publishFavorites = publisher("favorites", 12);
+        let previousLibrary;
+        function sync() {
             if (!ready() || window.systemsDict === previousLibrary) return;
             previousLibrary = window.systemsDict;
-            const recent = getRecentGames(systemsDict);
-            const next = JSON.stringify(recent.map(({system,game,parents}) =>
-                [system,game.game,parents,game.title,game.cover && game.cover.url]));
-            if (next === previous) return;
-            previous = next;
-            const revision = ++generation;
-            const items = await Promise.all(recent.map(({system,game,parents}) => describe([system,game.game,parents], game)));
-            if (revision === generation) send({type:"recent", items});
+            const favorites = [];
+            publishRecent(getRecentGames(systemsDict, favorites));
+            favorites.sort((a, b) => menuGameTitle(a.game).localeCompare(menuGameTitle(b.game)));
+            publishFavorites(favorites);
         }
-        // Changes to the current player and Recent both replace the catalog.
+        // Changes to the player, Recent or Favorites replace the catalog.
         // Avoid polling the server or watching thousands of individual covers.
         const observer = new MutationObserver(sync);
         observer.observe(document.body, {childList:true});

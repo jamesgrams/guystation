@@ -2085,10 +2085,29 @@ async function run() {
 
         await page.setViewport({width: 390, height: 844, isMobile: true, hasTouch: true});
         await page.waitForSelector(".player-wrapper");
+        // The phone can configure and preview haptics before joining any game.
+        const writesBeforeHaptics = stationUpdates.length;
+        await page.evaluate(() => {
+            window.hapticRequests = [];
+            window.GuyStationMirror = {touchHaptics: true, testHaptics: true,
+                postMessage: message => hapticRequests.push(message)};
+        });
         await settings();
+        assert.deepStrictEqual(await page.$$eval("#settings-form h3, #settings-form label[for=touch-haptics]",
+            nodes => nodes.map(node => node.textContent.trim())), ["Browser", "Touch Haptics", "System"]);
+        await page.tap("#touch-haptics");
+        assert.deepStrictEqual(await page.evaluate(() => hapticRequests), ["test-haptics"]);
+        await dismissSettings();
+        assert.strictEqual(await page.evaluate(() => localStorage.getItem("guystationTouchHaptics")), null);
+        await settings();
+        assert.strictEqual(await page.$eval("#touch-haptics", el => el.checked), false);
+        await page.tap("#touch-haptics");
         await page.tap("#classic-view");
         await page.tap("#update-settings-button");
         await page.waitForSelector("#systems.bookshelf");
+        assert.strictEqual(await page.evaluate(() => localStorage.guystationTouchHaptics), "true");
+        assert.strictEqual(stationUpdates.length, writesBeforeHaptics);
+        await page.evaluate(() => { delete window.GuyStationMirror; });
         await dismissSettings();
         await page.waitForFunction(() => {
             const cocoa = document.querySelector(".player-wrapper");
@@ -2194,6 +2213,7 @@ async function run() {
         await checkOpenCocoa();
         await settings();
         assert.strictEqual(await page.$eval("#classic-view", el => el.checked), false);
+        assert.strictEqual(await page.$eval("#touch-haptics", el => el.checked), true);
         await dismissSettings();
         await page.tap(scope("browser") + " .bookshelf-heading img");
         await checkPointerFocus("browser");

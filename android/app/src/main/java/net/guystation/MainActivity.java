@@ -7,10 +7,16 @@ import android.content.ClipData;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.media.AudioAttributes;
 import android.net.Uri;
 import android.net.http.SslError;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.VibrationAttributes;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.os.VibratorManager;
+import android.provider.Settings;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
@@ -65,6 +71,8 @@ public final class MainActivity extends Activity {
     private final GalleryShare gallery = new GalleryShare();
     private MediaMonitor media;
     private AppUpdates updates;
+    private Vibrator vibrator;
+    private VibrationEffect buttonPress;
     private boolean configuring;
     private boolean ready, authenticating;
     private String remoteId, pendingLink, loadingLink;
@@ -150,7 +158,7 @@ public final class MainActivity extends Activity {
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setSupportMultipleWindows(false);
-        settings.setUserAgentString(settings.getUserAgentString() + " GuyStationAndroid/1.1.1");
+        settings.setUserAgentString(settings.getUserAgentString() + " GuyStationAndroid/1.2");
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, false);
         ServiceWorkerController.getInstance().setServiceWorkerClient(new SenderClient(getApplicationContext()));
@@ -280,7 +288,7 @@ public final class MainActivity extends Activity {
                 + "function receive(e){if(e.data!==" + JSONObject.quote(token) + "||e.ports.length!==1)return;"
                 + "removeEventListener('message',receive);window.GuyStationMirror=e.ports[0];"
                 + "window.GuyStationMirror.playbackAudio=" + (Build.VERSION.SDK_INT >= 29) + ";"
-                + "window.GuyStationMirror.touchHaptics=true;"
+                + "window.GuyStationMirror.touchHaptics=true;window.GuyStationMirror.testHaptics=true;"
                 + "const port=e.ports[0];new MutationObserver(()=>{const f=document.getElementById('power-options-form');"
                 + "if(!f||f.querySelector('#android-app-settings'))return;"
                 + "const b=createButton('Android App',()=>port.postMessage('settings'));"
@@ -293,10 +301,8 @@ public final class MainActivity extends Activity {
                 @Override public void onMessage(WebMessagePort port, WebMessage message) {
                     if (generation != navigation || !ready || channel[0] != castPort || !Station.trusted(web.getUrl())) return;
                     if ("settings".equals(message.getData())) { if (web.hasWindowFocus()) settings(); }
-                    else if ("touch-haptic".equals(message.getData())) {
-                        if (web.hasWindowFocus() && web.isShown())
-                            root.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-                    }
+                    else if ("touch-haptic".equals(message.getData())) controllerHaptics(false);
+                    else if ("test-haptics".equals(message.getData())) controllerHaptics(true);
                     else if ("gallery-start".equals(message.getData())) web.setKeepScreenOn(true);
                     else if ("gallery-stop".equals(message.getData())) web.setKeepScreenOn(false);
                     else mirror.onMessage(message.getData());
@@ -305,6 +311,48 @@ public final class MainActivity extends Activity {
             web.postWebMessage(new WebMessage(token, new WebMessagePort[]{channel[1]}),
                     Uri.parse(Station.ORIGIN));
         });
+    }
+
+    // Only the foreground station can request these two fixed effects.
+    private void controllerHaptics(boolean preview) {
+        if (!web.hasWindowFocus() || !web.isShown()) return;
+        try {
+            if (buttonPress == null) {
+                vibrator = Build.VERSION.SDK_INT >= 31
+                        ? getSystemService(VibratorManager.class).getDefaultVibrator()
+                        : getSystemService(Vibrator.class);
+                if (vibrator == null || !vibrator.hasVibrator()) {
+                    if (preview) toast("Android reports no vibration motor on this device.");
+                    return;
+                }
+                boolean heavyClick = Build.VERSION.SDK_INT >= 30 &&
+                        vibrator.areAllEffectsSupported(VibrationEffect.EFFECT_HEAVY_CLICK)
+                                == Vibrator.VIBRATION_EFFECT_SUPPORT_YES;
+                buttonPress = heavyClick ? VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK)
+                        : VibrationEffect.createOneShot(24, 210);
+            }
+            // Android 13+ applies the device's touch settings through USAGE_TOUCH.
+            if (preview || Build.VERSION.SDK_INT < 33) {
+                boolean disabled = Settings.System.getInt(getContentResolver(),
+                        Settings.System.HAPTIC_FEEDBACK_ENABLED, 1) == 0;
+                if (preview) toast(disabled ? "Touch feedback is off in Android. Check Sound & vibration."
+                        : "Testing two pulses. No buzz? Check Sound & vibration.");
+                if (disabled && Build.VERSION.SDK_INT < 33) return;
+            }
+            VibrationEffect effect = preview
+                    ? VibrationEffect.createWaveform(new long[]{0, 40, 100, 40}, -1) : buttonPress;
+            if (Build.VERSION.SDK_INT >= 33) {
+                vibrator.vibrate(effect, VibrationAttributes.createForUsage(VibrationAttributes.USAGE_TOUCH));
+            } else {
+                vibrator.vibrate(effect, new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
+            }
+        } catch (RuntimeException unavailable) {
+            // A device may deny direct vibration while still providing view feedback.
+            root.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            if (preview) toast("Android couldn’t play the two-pulse test. Check vibration settings.");
+        }
     }
 
     private void disconnectBridge() {
