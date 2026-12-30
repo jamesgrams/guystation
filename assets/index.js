@@ -6740,13 +6740,14 @@ function displayScreencast( view, callback, onConnectFailure ) {
     var optionsElements = [muteBox, remoteMode, shadowMode, scaleMenu, rtmpInput, startRtmpButton, stopRtmpButton, twitchNameInput, twitchGameInput, setTwitchInfoButton];
     var hapticsBox;
     if( isTouch() ) {
-        var canVibrate = typeof navigator.vibrate === "function";
+        var canVibrate = nativeTouchHaptics() || typeof navigator.vibrate === "function";
         hapticsBox = createInput(canVibrate && window.localStorage.guystationTouchHaptics === "true", "screencast-haptics-checkbox",
             canVibrate ? "Touch haptics" : "Touch haptics (unavailable in this browser)", "checkbox");
         var hapticsInput = hapticsBox.querySelector("input");
         hapticsInput.disabled = !canVibrate;
         hapticsInput.onchange = function() {
             window.localStorage.guystationTouchHaptics = hapticsInput.checked;
+            if( hapticsInput.checked && nativeTouchHaptics() ) vibrateTouchControl();
         };
         optionsElements.push(hapticsBox);
     }
@@ -7281,10 +7282,18 @@ function determineAnalog(keyDisplay) {
     }
 }
 
+function nativeTouchHaptics() {
+    var port = window.GuyStationMirror;
+    return port && port.touchHaptics === true && typeof port.postMessage === "function";
+}
+
 function vibrateTouchControl() {
-    if( typeof navigator.vibrate === "function" && window.localStorage.guystationTouchHaptics === "true" ) {
-        try { navigator.vibrate(15); } catch(err) { /* The browser can disallow vibration. */ }
-    }
+    if( window.localStorage.guystationTouchHaptics !== "true" ) return;
+    // WebView may expose navigator.vibrate without producing any feedback.
+    try {
+        if( nativeTouchHaptics() ) window.GuyStationMirror.postMessage("touch-haptic");
+        else if( typeof navigator.vibrate === "function" ) navigator.vibrate(15);
+    } catch(err) { /* Feedback is optional and must never interrupt input. */ }
 }
 
 function watchScreencastSpeed() {
@@ -8047,6 +8056,19 @@ function confirmQuitAllShadows() {
     if( !ids.length ) return;
     var key = shadowQuitKey();
     var what = ids.length === 1 ? menuGameTitle(shadowGameEntry(shadowGames[0])) : "all " + ids.length + " Shadow games";
+    var list;
+    if( ids.length > 1 ) {
+        list = document.createElement("ul");
+        list.className = "shadow-quit-list";
+        for( var game of shadowGames ) {
+            var item = document.createElement("li");
+            item.textContent = menuGameTitle(shadowGameEntry(game));
+            var path = document.createElement("small");
+            path.textContent = [shelfNames[game.system] || game.system, ...game.parents].join(" › ");
+            item.appendChild(path);
+            list.appendChild(item);
+        }
+    }
     displayConfirm("Quit " + what + " for everyone?", function() {
         closeModal();
         if( !socket || !socket.connected ) return alertError("Waiting for a connection to GuyStation");
@@ -8063,7 +8085,7 @@ function confirmQuitAllShadows() {
             if( shadowSession && ids.includes(shadowSession.quitId) ) rememberShadowSession(null);
             createToast("All Shadow games ended");
         });
-    }, closeModal);
+    }, closeModal, list);
 }
 
 function updatePowerShadowQuit(form) {
@@ -8860,12 +8882,14 @@ function displayDeleteGame() {
  * @param {string} message - The message to display in the confirm box.
  * @param {Function} yesCallback - The function to execute if yes is selected.
  * @param {Function} noCallback - The function to execute if no is selected.
+ * @param {HTMLElement} [details] - Additional information to show before the buttons.
  */
-function displayConfirm( message, yesCallback, noCallback ) {
+function displayConfirm( message, yesCallback, noCallback, details ) {
     var form = document.createElement("div");
     form.setAttribute("id", "are-you-sure");
     form.appendChild( createFormTitle("Are You Sure?") );
     form.appendChild( createWarning(message) );
+    if( details ) form.appendChild(details);
     form.appendChild( createButton( "No", function(event) { if(!event.detail || event.detail == 1) noCallback(event); } ) );
     form.appendChild( createButton( "Yes", function(event) { if(!event.detail || event.detail == 1) yesCallback(event); } ) );
     launchModal(form);

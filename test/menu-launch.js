@@ -540,7 +540,8 @@ function checkShadowMenuHome() {
     client.document.hasFocus = () => true;
     client.navigator.getGamepads = () => pads;
     client.window.localStorage.guystationShadowMode = "true";
-    client.shadowGames = [{quitId: "first"}, {quitId: "other"}];
+    client.shadowGames = [{quitId: "first", system: "nes", game: "One", parents: []},
+        {quitId: "other", system: "snes", game: "Two", parents: []}];
     client.rememberShadowVisit("first");
     client.goToPlayingGame = shadow => actions.push(shadow ? "select " + client.lastShadowGame().quitId : "TV");
     let confirm;

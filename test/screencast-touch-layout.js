@@ -13,13 +13,19 @@ function overlayVisible(page) {
     return page.$$eval(speedOverlay, buttons => buttons.some(button => button.offsetWidth > 0));
 }
 
-async function loadViewer(page, supportsHaptics = true, preferred = false) {
+async function loadViewer(page, supportsHaptics = true, preferred = false, nativeHaptics = false) {
     await page.goto("http://guystation.invalid/");
     await page.addStyleTag({path: require.resolve("../assets/index.css")});
     await page.addScriptTag({path: require.resolve("../assets/index.js")});
-    await page.evaluate(({supported, preferred}) => {
+    await page.evaluate(({supported, preferred, nativeHaptics}) => {
         window.pulses = [];
         window.sent = [];
+        if (nativeHaptics) {
+            const channel = new MessageChannel();
+            window.GuyStationMirror = channel.port1;
+            GuyStationMirror.touchHaptics = true;
+            channel.port2.onmessage = event => pulses.push(event.data);
+        }
         Object.defineProperty(navigator, "vibrate", {
             value: supported ? duration => { pulses.push(duration); return true; } : undefined
         });
@@ -46,12 +52,40 @@ async function loadViewer(page, supportsHaptics = true, preferred = false) {
         };
         if (preferred) displayPreferredScreencast();
         else displayScreencast();
-    }, {supported: supportsHaptics, preferred});
+    }, {supported: supportsHaptics, preferred, nativeHaptics});
     await page.waitForFunction(() => document.querySelector("#remote-screencast-form video").videoWidth === 640);
 }
 
 async function openOptions(page) {
     await page.evaluate(() => Array.from(document.querySelectorAll("button")).find(b => b.textContent === "Toggle Options").click());
+}
+
+async function checkAndroidHaptics(page) {
+    // The user has enabled feedback and saved a layout with A at (80, 705).
+    await loadViewer(page, false, false, true);
+    await openOptions(page);
+    assert(await page.$eval(haptics, el => el.checked && !el.disabled));
+    await page.click("#screencast-controller-only");
+    await page.touchscreen.tap(80, 705);
+    await page.waitForFunction(() => pulses.length === 1);
+    assert.deepStrictEqual(await page.evaluate(() => pulses), ["touch-haptic"]);
+    await page.click("#exit-button");
+    await page.$eval(haptics, el => el.click());
+    await page.click(fullscreen);
+    await page.touchscreen.tap(80, 705);
+    await page.click("#exit-button");
+    assert.deepStrictEqual(await page.evaluate(() => pulses), ["touch-haptic"], "Disabling haptics silences taps");
+
+    // Some WebViews also expose the web API. Only send the native pulse.
+    await loadViewer(page, true, false, true);
+    await openOptions(page);
+    assert(await page.$eval(haptics, el => !el.checked));
+    await page.$eval(haptics, el => el.click());
+    await page.waitForFunction(() => pulses.length === 1);
+    await page.click(fullscreen);
+    await page.touchscreen.tap(80, 705);
+    await page.waitForFunction(() => pulses.length >= 2);
+    assert.deepStrictEqual(await page.evaluate(() => pulses), ["touch-haptic", "touch-haptic"]);
 }
 
 async function checkControllerOnly(page) {
@@ -458,6 +492,7 @@ async function run() {
         assert.deepStrictEqual(await rect(page), landscapeDraft);
         await rotate(page, portrait);
         await page.evaluate(() => { localStorage.guystationShadowSpeedButton = "true"; });
+        await checkAndroidHaptics(page);
         await loadViewer(page, false);
         await openOptions(page);
         assert(await page.$eval(haptics, el => el.disabled));

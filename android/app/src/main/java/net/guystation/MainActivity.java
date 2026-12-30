@@ -13,6 +13,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.text.InputType;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -149,7 +150,7 @@ public final class MainActivity extends Activity {
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setSupportMultipleWindows(false);
-        settings.setUserAgentString(settings.getUserAgentString() + " GuyStationAndroid/1.1");
+        settings.setUserAgentString(settings.getUserAgentString() + " GuyStationAndroid/1.1.1");
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, false);
         ServiceWorkerController.getInstance().setServiceWorkerClient(new SenderClient(getApplicationContext()));
@@ -279,6 +280,7 @@ public final class MainActivity extends Activity {
                 + "function receive(e){if(e.data!==" + JSONObject.quote(token) + "||e.ports.length!==1)return;"
                 + "removeEventListener('message',receive);window.GuyStationMirror=e.ports[0];"
                 + "window.GuyStationMirror.playbackAudio=" + (Build.VERSION.SDK_INT >= 29) + ";"
+                + "window.GuyStationMirror.touchHaptics=true;"
                 + "const port=e.ports[0];new MutationObserver(()=>{const f=document.getElementById('power-options-form');"
                 + "if(!f||f.querySelector('#android-app-settings'))return;"
                 + "const b=createButton('Android App',()=>port.postMessage('settings'));"
@@ -291,6 +293,10 @@ public final class MainActivity extends Activity {
                 @Override public void onMessage(WebMessagePort port, WebMessage message) {
                     if (generation != navigation || !ready || channel[0] != castPort || !Station.trusted(web.getUrl())) return;
                     if ("settings".equals(message.getData())) { if (web.hasWindowFocus()) settings(); }
+                    else if ("touch-haptic".equals(message.getData())) {
+                        if (web.hasWindowFocus() && web.isShown())
+                            root.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                    }
                     else if ("gallery-start".equals(message.getData())) web.setKeepScreenOn(true);
                     else if ("gallery-stop".equals(message.getData())) web.setKeepScreenOn(false);
                     else mirror.onMessage(message.getData());

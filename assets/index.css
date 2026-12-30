@@ -558,6 +558,22 @@ body:not(.bookshelf-mode) #time {
     margin-top: 12px;
 }
 
+#are-you-sure:has(.shadow-quit-list) {
+    width: min(540px, 100vw);
+    box-sizing: border-box;
+}
+.shadow-quit-list {
+    margin: 8px 5px 18px;
+    padding: 0;
+    list-style: none;
+    text-align: left;
+    font-size: .85em;
+    overflow-wrap: anywhere;
+}
+.shadow-quit-list li { border-top: 1px solid #444; padding: 8px 0; }
+.shadow-quit-list small { display: block; color: #bbb; font-size: .78em; }
+#are-you-sure .shadow-quit-list ~ button { width: calc(50% - 10px); }
+
 #favorite-game[aria-pressed="false"] .fa-star {
     -webkit-text-stroke: 1.8px currentColor;
     -webkit-text-fill-color: transparent;

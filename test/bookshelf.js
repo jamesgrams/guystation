@@ -84,6 +84,9 @@ async function checkShadowShortcuts(browser) {
         await page.keyboard.press("Escape");
         await page.waitForSelector(".modal #are-you-sure");
         assert.match(await page.$eval("#are-you-sure", form => form.innerText), /Quit all 3 Shadow games for everyone/);
+        assert.deepStrictEqual(await page.$$eval(".modal .shadow-quit-list li", items =>
+            items.map(item => [item.firstChild.textContent, item.querySelector("small").textContent])),
+            [["Film", "Media"], ["Leaf", "NES › Folder › Archive"], ["Bookmark", "Browser"]]);
         assert.deepStrictEqual(await page.evaluate(() => shortcutEvents), [], "Double Escape must wait for confirmation");
         assert.strictEqual(await page.$eval("#search", input => input.value), "");
         assert.strictEqual(await page.$$eval(".system.selected .game.children-showing", items => items.length), 2);

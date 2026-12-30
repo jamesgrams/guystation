@@ -499,12 +499,17 @@ async function checkSharedQuit(page, events) {
     assert(!await page.$(".modal #quit-shadow-game"));
     await snapshot(["first"]);
     await page.evaluate(() => click(".modal #quit-shadow-game"));
+    assert.match(await page.$eval(".modal #are-you-sure", form => form.innerText), /Quit Title first for everyone/);
     await snapshot(["second", "third"]);
     await page.evaluate(() => click(".modal #are-you-sure button:last-child"));
     assert.strictEqual((await events()).length, first, "do not quit a replacement game after confirmation");
     await page.evaluate(() => {
         displayPowerOptions();
         click(".modal #quit-shadow-game");
+    });
+    assert.deepStrictEqual(await page.$$eval(".modal .shadow-quit-list li", items =>
+        items.map(item => item.firstChild.textContent)), ["Title second", "Title third"]);
+    await page.evaluate(() => {
         click(".modal #are-you-sure button:last-child");
         isServer = false;
         displayPowerOptions();

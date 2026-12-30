@@ -1,6 +1,6 @@
 # GuyStation for Android
 
-Version 1.1 runs on Android 8 or later. Keep Android System WebView up to date. The app keeps its own sign-in and browser preferences, separate from Chrome and the installed PWA.
+Version 1.1.1 runs on Android 8 or later. Keep Android System WebView up to date. The app keeps its own sign-in and browser preferences, separate from Chrome and the installed PWA.
 
 The Android package is `net.guystation`. If you installed the earlier 1.0 build, Android treats this version as a separate app. Connect again and recreate any widgets before removing the old app.
 
@@ -26,6 +26,8 @@ Long-press an empty area of the Android home screen and choose **Widgets**.
 ## Use your phone as a controller
 
 Open **Screencast** and choose **Controller Only** beside **Toggle Options** in the preview. If the touch controls are already open, tap **X** to reach the preview first. This keeps your touch layout and pauses sound and video on this device only. The TV and other viewers keep playing. Tap **X** to return to the preview. This also works in mobile browsers.
+
+Under **Screencast → Toggle Options**, turn on **Touch haptics** for feedback on the on-screen controls in Screencast, Controller Only and Shadow Launch. You should feel a tap when you enable it. Android’s touch feedback setting must also be on.
 
 ## Lock screen media controls
 
