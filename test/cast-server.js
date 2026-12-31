@@ -41,7 +41,7 @@ function run() {
     const [{id: target}] = a.list();
     b.register("Desk");
     assert.deepStrictEqual(a.list(), [{id: target, name: "Desk", busy: false}]);
-    assert.deepStrictEqual(a.read("changed"), [undefined, undefined, undefined]);
+    assert.deepStrictEqual(a.read("changed"), [false, false, false]);
     const [{id: sender}] = b.list();
     assert.notStrictEqual(target, "second");
     assert.notStrictEqual(sender, "first");

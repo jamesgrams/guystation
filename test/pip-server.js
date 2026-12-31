@@ -62,8 +62,11 @@ async function run() {
     const pending = await a.invite(target);
     assert.deepStrictEqual(b.read("pip-invite"), [{...pending, name: "A", kind: "video", title: "Clip",
         muteMode: "browser", self: false}]);
+    assert(!(await tv.request("mirror-list")).find(item => item.id === target).busy);
+    const cast = await tv.request("mirror-invite", {id: target});
+    assert(cast.session && cast.session !== pending.session);
+    b.send("mirror-accept", cast);
     assert((await tv.request("mirror-list")).find(item => item.id === target).busy);
-    assert((await tv.request("mirror-invite", {id: target})).error);
     assert((await tv.invite(target)).error);
     a.send("pip-accept", pending);
     tv.send("pip-accept", pending);
@@ -83,6 +86,10 @@ async function run() {
     assert.deepStrictEqual(b.read("pip-control"), [{...pending, action: "pause"}, {...pending, action: "game"}]);
     b.send("pip-stop", pending);
     assert.deepStrictEqual(a.read("pip-ended"), [{...pending, reason: "ended"}]);
+    assert.deepStrictEqual(tv.read("mirror-ended"), []);
+    assert((await tv.request("mirror-list")).find(item => item.id === target).busy);
+    tv.send("mirror-stop", cast);
+    assert.deepStrictEqual(b.read("mirror-ended"), [{...cast, reason: "ended"}]);
     assert.strictEqual(workers.length, 0);
 
     const own = await a.invite(sender, link);
@@ -151,8 +158,11 @@ async function run() {
     assert.deepStrictEqual(b.read("pip-accepted").slice(3), [{...next, kind: "browser"}]);
     worker.emit("exit");
     assert((await b.list()).find(item => item.self).busy);
+    const simultaneous = await tv.request("mirror-invite", {id: target});
+    assert(simultaneous.session);
     b.send("disconnect");
     assert.deepStrictEqual(workers[2].commands.pop(), {type: "quit"});
+    assert.deepStrictEqual(tv.read("mirror-ended").pop(), {...simultaneous, reason: "disconnected"});
     assert((await tv.invite(target)).error);
     const lookup = tv.invite(sender, {...clip, game: "pending"});
     a.send("disconnect");

@@ -192,7 +192,28 @@ async function check(page, server) {
     });
     assert.strictEqual(await page.$("#functions.open"), null);
     assert.deepStrictEqual(await selected(), start, "Another player's held direction must not cross Back");
-    await press("X", "R");
+    await press("X", "Left");
+    await focused("power-options");
+    await press("Right");
+    await focused("launch-game");
+    if (!server) {
+        await press("Up");
+        assert(await page.$("#more-functions .function-row:last-child .pad-focus"), "Up should wrap to the bottom row");
+        await press("Down");
+        assert(await page.$("#game-functions .function-title + .function-row .pad-focus"), "Down should wrap to the top row");
+        await press("B", "X");
+        await page.setViewport({width: 720, height: 420});
+        await press("Left");
+        await focused("power-options");
+        await page.$eval("#screencast", el => el.classList.add("inactive"));
+        await press("Left");
+        await focused("picture-in-picture");
+        await press("Right", "Right");
+        await focused("launch-game");
+        await page.$eval("#screencast", el => el.classList.remove("inactive"));
+        await page.setViewport({width: 1024, height: 800});
+    }
+    await press("R");
     await focused("quick-resume");
     await press("Right");
     await focused("add-save");

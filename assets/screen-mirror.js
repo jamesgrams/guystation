@@ -41,7 +41,11 @@ window.screenMirror = (() => {
         });
     }
     const reasons = {
-        busy: "That device is busy. Leave its GuyStation menu open and try again.",
+        busy: "That device already has a cast. Stop it before starting another.",
+        form: "Finish or close the open form on the receiving screen first.",
+        hidden: "Switch back to GuyStation on the receiving screen before casting.",
+        starting: "The receiving screen is changing players. Try casting again in a moment.",
+        unsupported: "That browser can’t receive a live cast.",
         declined: "Cast declined.",
         timeout: "The other device didn’t answer.",
         failed: "Couldn’t connect the screens. Try using the same network.",
@@ -462,7 +466,7 @@ window.screenMirror = (() => {
                 !canMirror ? "This browser can receive a cast. To share a screen, use a supported desktop browser on HTTPS or localhost." :
                 !select.options.length || (select.disabled && select.options.length === 1) ?
                 "Open GuyStation on another device. It will appear here automatically." :
-                select.disabled ? "All other screens are busy." :
+                select.disabled ? "All other screens are already casting." :
                 selectedFile || (gallery && gallery.token) ? "Only this file will be shared. Keep GuyStation open while casting." :
                 android && audio.checked ? "Screen sharing can include media and games from other apps. Android asks for microphone permission, but the microphone stays off. Some apps block sound." :
                 android ? "Choose what to share in Android. Screen only, without sound." :
@@ -492,11 +496,11 @@ window.screenMirror = (() => {
                 const matched = available.some(device => device.id === before);
                 const single = !before && available.length === 1;
                 if (!matched && !single) {
-                    const text = !devices.length ? "No other devices" : !available.length ? "All screens busy" : "Choose a screen";
+                    const text = !devices.length ? "No other devices" : !available.length ? "All screens casting" : "Choose a screen";
                     element(select, "option", text).value = "";
                 }
                 for (const device of devices) {
-                    const option = element(select, "option", device.name + (device.busy ? " (busy)" : ""));
+                    const option = element(select, "option", device.name + (device.busy ? " (casting)" : ""));
                     option.value = device.id;
                     option.disabled = device.busy;
                 }
@@ -507,7 +511,8 @@ window.screenMirror = (() => {
         }
         update();
         const close = showPanel(form, clear);
-        picker = {form, close, refresh, gallery: onDisconnect};
+        picker = {form, close, refresh, gallery: onDisconnect,
+            hasDraft: () => input.value !== registeredName || selectedFile || (gallery && gallery.token)};
         refresh();
     }
 
@@ -525,29 +530,73 @@ window.screenMirror = (() => {
     }
 
     function invite({session}) {
-        // Both people may have opened Cast to check their device names.
-        // Never replace an unrelated dialog or a video being watched.
-        const modal = document.querySelector(".modal");
-        if (call || makingRequest || gameInputActive || shadowViewer || pendingScreencastOpen ||
-            screencastViewerId || (isServer && fullscreenPip) || document.querySelector(".black-background") ||
-            (modal && !modal.querySelector("#messaging-form") && (!picker || picker.form.parentElement !== modal)) ||
-            typeof RTCPeerConnection === "undefined") {
-            connection.emit("mirror-stop", {session, reason: "busy"});
-            return;
-        }
+        const decline = reason => connection.emit("mirror-stop", {session, reason});
+        if (call) return decline("busy");
+        if (typeof RTCPeerConnection === "undefined") return decline("unsupported");
+        if (makingRequest || pendingScreencastOpen) return decline("starting");
+        if (!isServer && localBrowserPlayer && document.hidden) return decline("hidden");
+        if ((picker && picker.hasDraft()) || document.getElementById("pad-keyboard")) return decline("form");
         if (picker) picker.close();
+        const modal = document.querySelector(".modal");
+        const player = modal && modal.querySelector("#remote-media-form, #remote-screencast-form, #browser-controls-form");
+        const chat = modal && modal.querySelector("#messaging-form");
+        const menu = modal && !player && !chat;
+        const editing = () => (menu && !isReadOnlyMenu(modal)) ||
+            document.querySelector(".black-background #edit-button .fa-check, #pad-keyboard");
+        if (editing()) return decline("form");
+        if ((shadowViewer && !shadowViewer.ready) ||
+            (!modal && (screencastViewerId || shadowViewer || document.querySelector(".black-background")))) return decline("starting");
+        const tv = isServer && (gameInputActive || fullscreenPip || (tvGame && !tvGame.paused));
+        const viewer = shadowViewer, tvId = tvGame && tvGame.tvSessionId;
         const current = call = {session};
         const form = current.form = document.createElement("div");
         form.id = "mirror-viewer";
-        current.closePanel = showPanel(form, () => stop(current));
-        form.closest(".modal").classList.add("mirror-expanded");
         const video = current.video = element(form, "video");
         video.playsInline = video.autoplay = true;
+        function display() {
+            current.closePanel = showPanel(form, () => stop(current));
+            form.closest(".modal").classList.add("mirror-expanded");
+            if (window.devicePip && window.devicePip.refreshAudio) window.devicePip.refreshAudio();
+        }
+        if (player || tv || menu) {
+            // A rejected share or a failed connection must leave the original
+            // game untouched. Wait for actual video before using normal Home.
+            const unchanged = () => call === current && modal === document.querySelector(".modal") &&
+                shadowViewer === viewer && (!tv || (tvGame && tvGame.tvSessionId) === tvId);
+            video.muted = true;
+            current.present = async () => {
+                if (!video.videoWidth || video.readyState < 2 || current.switching) return;
+                current.switching = true;
+                if (!unchanged() || makingRequest || pendingScreencastOpen) return stop(current, "starting");
+                if (editing()) return stop(current, "form");
+                // Dismissing a menu shouldn't also close a linked Browser tab.
+                // Leave Messages mounted so showPanel can restore its draft.
+                let home = true;
+                if (menu && !tv) closeModal(true);
+                else if (chat) home = await goHome();
+                else home = await goHomeOnThisDevice(unchanged);
+                if (call !== current) return;
+                const remaining = document.querySelector(".modal");
+                if (home !== true || (remaining && !(chat && remaining === modal)) || makingRequest) {
+                    return stop(current, home === "form" ? "form" : "starting");
+                }
+                current.present = null;
+                clearTimeout(current.timer);
+                video.muted = false;
+                display();
+                playVideo(current);
+            };
+            video.onloadeddata = video.onresize = () => {
+                if (current.present) current.present().catch(() => stop(current, "failed"));
+            };
+        } else display();
         const status = current.status = element(form, "p", "Connecting…");
         const controls = element(form, "div", null, "mirror-actions");
         const audio = current.audio = button(controls, "Mute", () => {
-            video.muted = !video.muted;
+            const pip = window.devicePip;
+            video.muted = !video.muted || !!(pip && pip.ownsMute && pip.ownsMute(video));
             audio.textContent = video.muted ? "Unmute" : "Mute";
+            if (pip && pip.refreshAudio) pip.refreshAudio(video);
             video.play().catch(() => {});
         });
         audio.hidden = true;
@@ -556,7 +605,9 @@ window.screenMirror = (() => {
             clearTimeout(current.fade);
             current.fade = setTimeout(() => form.classList.add("idle"), 3000);
         };
-        form.onpointermove = form.onpointerdown = showControls;
+        form.onpointermove = form.onpointerdown = event => {
+            if (!event.target.closest("#device-pip")) showControls();
+        };
         video.onplaying = () => { status.hidden = true; showControls(); };
         if (form.requestFullscreen && !document.fullscreenElement) {
             const expand = button(controls, "Fullscreen", () => {
@@ -571,6 +622,16 @@ window.screenMirror = (() => {
         button(controls, "Stop", () => stop(current)).className = "pad-cancel";
         current.timer = setTimeout(() => stop(current, "failed"), 25000);
         connection.emit("mirror-accept", {session});
+    }
+
+    function playVideo(current) {
+        const video = current.video;
+        video.play().catch(() => {
+            if (call !== current || !video.paused) return;
+            video.muted = true;
+            current.audio.textContent = "Unmute";
+            video.play().catch(() => { current.status.textContent = "Tap to play"; });
+        });
     }
 
     async function connect(current) {
@@ -591,7 +652,7 @@ window.screenMirror = (() => {
         peer.onconnectionstatechange = () => {
             if (call !== current) return;
             if (peer.connectionState === "connected") {
-                clearTimeout(current.timer);
+                if (!current.present) clearTimeout(current.timer);
                 if (current.startGallery) current.startGallery();
             }
             if (peer.connectionState === "failed" || peer.connectionState === "closed") stop(current, "failed");
@@ -616,12 +677,7 @@ window.screenMirror = (() => {
                 video.srcObject.addTrack(track);
                 if (track.kind === "audio") current.audio.hidden = false;
                 track.onended = () => { if (track.kind === "video") stop(current); };
-                video.play().catch(() => {
-                    if (call !== current || !video.paused) return;
-                    video.muted = true;
-                    current.audio.textContent = "Unmute";
-                    video.play().catch(() => { current.status.textContent = "Tap to play"; });
-                });
+                playVideo(current);
             };
             current.status.onclick = () => video.play().catch(() => {});
         }
@@ -669,6 +725,7 @@ window.screenMirror = (() => {
         if (current.stream) current.stream.getTracks().forEach(track => track.stop());
         if (current.video) {
             current.form.onfullscreenchange = current.form.onpointermove = current.form.onpointerdown = null;
+            current.video.onloadeddata = current.video.onresize = current.video.onplaying = null;
             if (document.fullscreenElement === current.form) document.exitFullscreen().catch(() => {});
             current.video.srcObject = null;
         }
@@ -677,5 +734,11 @@ window.screenMirror = (() => {
         if (reason && (!notify || reason === "failed" || reason === "timeout")) createToast(reasons[reason]);
     }
 
-    return {attach, open, openGallery, updateButtons, androidEvent, identify, active: () => !!call};
+    function closeViewer() {
+        if (!call || call.sender || !call.closePanel) return false;
+        stop(call);
+        return true;
+    }
+
+    return {attach, open, openGallery, updateButtons, androidEvent, identify, closeViewer, active: () => !!call};
 })();

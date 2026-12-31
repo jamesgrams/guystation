@@ -4,7 +4,10 @@ window.devicePip = (() => {
     "use strict";
     let connection, current, picker;
     const messages = {
-        busy: "That screen is busy. Leave its GuyStation menu open and try again.",
+        busy: "Refresh GuyStation on the receiving screen to enable PiP over a game.",
+        occupied: "Stop the existing Picture in Picture session first.",
+        unavailable: "That video source is unavailable to the player on the receiving screen.",
+        unsupported: "That browser does not support streaming a Browser video.",
         declined: "Picture in Picture declined.",
         timeout: "Picture in Picture timed out.",
         disconnected: "The other device disconnected.",
@@ -86,7 +89,7 @@ window.devicePip = (() => {
             for (const device of devices) {
                 if (device.tv) continue;
                 const busy = device.busy && !(current && current.sender && current.target === device.id);
-                const option = new Option((device.self ? "This Device" : device.name) + (busy ? " (busy)" : ""), device.id);
+                const option = new Option((device.self ? "This Device" : device.name) + (busy ? " (PiP in use)" : ""), device.id);
                 if (device.self) option.dataset.self = "true";
                 option.disabled = busy;
                 select.add(option);
@@ -142,16 +145,12 @@ window.devicePip = (() => {
     }
 
     function invite({session, kind, self, muteMode}) {
-        const modal = document.querySelector(".modal");
-        const chat = modal && modal.querySelector("#messaging-form");
-        const unavailable = !systemsDict || !systemsDict[kind === "video" ? "media" : "browser"] ||
-            (kind === "browser" && typeof RTCPeerConnection === "undefined");
-        if (isServer || unavailable || (self ? !current || current.session !== session : current ||
-            makingRequest || gameInputActive || shadowViewer || pendingScreencastOpen || screencastViewerId ||
-            document.querySelector(".black-background") || (modal && (!chat || chat.hidden)))) {
-            connection.emit("pip-stop", {session, reason: "busy"});
-            return;
-        }
+        // The picture is a separate overlay. Receiving one never needs to
+        // close the current viewer, change controllers or dismiss a dialog.
+        const reject = reason => connection.emit("pip-stop", {session, reason});
+        if (isServer || !systemsDict || !systemsDict[kind === "video" ? "media" : "browser"]) return reject("unavailable");
+        if (kind === "browser" && typeof RTCPeerConnection === "undefined") return reject("unsupported");
+        if (self ? !current || current.session !== session : current) return reject("occupied");
         if (self) current.receiver = true;
         else current = {receiver: true, session, muteMode};
         connection.emit("pip-accept", {session});
@@ -213,6 +212,7 @@ window.devicePip = (() => {
         const fail = () => end(call, "failed");
         const action = (icon, title, click) => {
             const button = createButton('<i class="fas fa-' + icon + '"></i>', click);
+            button.classList.add("no-top");
             button.title = title;
             button.setAttribute("aria-label", title);
             tools.appendChild(button);
@@ -252,13 +252,13 @@ window.devicePip = (() => {
             update(mute, video.muted ? "volume-mute" : "volume-up", video.muted ? "Unmute Video" : "Mute Video");
             if (video.muted) restore();
             else {
-                for (const el of document.querySelectorAll(".screencast-wrapper audio, #remote-media-form video")) {
-                    if (!el.muted) { muted.add(el); el.muted = true; }
+                for (const el of document.querySelectorAll(".screencast-wrapper audio, #remote-media-form video, #mirror-viewer video")) {
+                    if (el !== video && !el.muted) { muted.add(el); el.muted = true; }
                 }
             }
         }
         function restore() {
-            for (const el of muted) if (el.isConnected) el.muted = false;
+            for (const el of muted) if (el.isConnected && !el.closest(".controller-only")) el.muted = false;
             muted.clear();
         }
         function apply(action) {
@@ -279,22 +279,36 @@ window.devicePip = (() => {
         panel.append(video, status, tools);
         panel.onclick = e => e.stopPropagation();
         panel.onpointermove = panel.onpointerdown = showTools;
-        document.body.appendChild(panel);
         enableDrag(panel);
         function showAboveGame() {
-            if (!panel.showPopover) return;
-            panel.popover = "manual";
-            if (panel.matches(":popover-open")) panel.hidePopover();
-            panel.showPopover();
+            // Fullscreen makes elements outside the viewer inert, even a
+            // visible popover. Keep the controls inside its input surface.
+            const full = document.fullscreenElement || document.webkitFullscreenElement;
+            const host = full && !full.matches("html,video,audio,iframe,canvas,img") ? full : document.body;
+            if (panel.showPopover && panel.matches(":popover-open")) panel.hidePopover();
+            if (panel.parentNode !== host) {
+                if (host.moveBefore && panel.isConnected) host.moveBefore(panel, null);
+                else {
+                    host.appendChild(panel);
+                    // Reparenting can pause a playing video in older browsers.
+                    if (!paused && video.readyState >= 2) video.play().catch(() => {});
+                }
+            }
+            if (panel.showPopover) {
+                panel.popover = "manual";
+                panel.showPopover();
+            }
         }
         showAboveGame();
         document.addEventListener("fullscreenchange", showAboveGame);
+        document.addEventListener("webkitfullscreenchange", showAboveGame);
         document.addEventListener("play", audio, true);
         audio();
-        call.player = {control: apply, close() {
+        call.player = {control: apply, muted, audio, close() {
             clearTimeout(waiting);
             clearTimeout(timer);
             document.removeEventListener("fullscreenchange", showAboveGame);
+            document.removeEventListener("webkitfullscreenchange", showAboveGame);
             document.removeEventListener("play", audio, true);
             if (unwatch) unwatch();
             video.onended = video.onerror = video.onloadeddata = null;
@@ -339,5 +353,16 @@ window.devicePip = (() => {
         panel.onlostpointercapture = () => { drag = null; };
     }
 
-    return {attach, bind, send, receiving: () => !!(current && current.receiver)};
+    // Controller-only mode and the Shadow mute checkbox have their own
+    // preferences. Never save a temporary PiP mute as the user's choice.
+    function ownsMute(el) {
+        return !!(current && current.player && current.player.muted.has(el));
+    }
+    function refreshAudio(changed) {
+        if (!current || !current.player) return;
+        if (changed) current.player.muted.delete(changed);
+        current.player.audio();
+    }
+
+    return {attach, bind, send, ownsMute, refreshAudio, receiving: () => !!(current && current.receiver)};
 })();

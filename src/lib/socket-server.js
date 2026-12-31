@@ -78,7 +78,7 @@ function registerMirroring(io, {resolvePip, pipWorker, isLocalGame}) {
         // Home can dismiss a viewer even when there is no game to stop.
         // Only share whether one is open, never a viewer ID.
         const viewing = Array.from(devices.values()).some(peer => peer.home &&
-            (peer.socket.screencastViewerId || (peer.call && !peer.call.pip &&
+            (peer.socket.screencastViewerId || (peer.call &&
                 peer.call.accepted && peer.call.receiver === peer)));
         for (const peer of devices.values()) peer.socket.emit("mirror-changed", viewing);
     }
@@ -93,10 +93,11 @@ function registerMirroring(io, {resolvePip, pipWorker, isLocalGame}) {
         return call.sender === call.receiver ? [call.sender] : [call.sender, call.receiver];
     }
     function end(call, reason, error) {
-        if (call.sender.call !== call) return;
+        const slot = call.pip ? "picture" : "call";
+        if (call.sender[slot] !== call) return;
         clearTimeout(call.timer);
         for (const peer of peers(call)) {
-            peer.call = null;
+            peer[slot] = null;
             if (!call.pending && devices.has(peer.id)) {
                 peer.socket.emit(call.pip ? "pip-ended" : "mirror-ended", {session: call.session, reason});
             }
@@ -120,7 +121,7 @@ function registerMirroring(io, {resolvePip, pipWorker, isLocalGame}) {
             worker.on("error", failed);
             worker.once("exit", failed);
             worker.on("message", ({type, data}) => {
-                if (call.sender.call !== call) return;
+                if (call.sender.picture !== call) return;
                 if (type === "ready" && !call.ready) {
                     call.ready = true;
                     sendWorker(call, "watch");
@@ -144,8 +145,8 @@ function registerMirroring(io, {resolvePip, pipWorker, isLocalGame}) {
         let self;
         socket.notifyViewerChange = changed;
         function matching(message, pip = false) {
-            const call = self && self.call;
-            return call && !!call.pip === pip && message && message.session === call.session ? call : null;
+            const call = self && (pip ? self.picture : self.call);
+            return call && message && message.session === call.session ? call : null;
         }
         socket.on("mirror-register", data => {
             if (!data || typeof data.name !== "string" || data.name.length > 48 || unsafeText.test(data.name)) return;
@@ -210,7 +211,7 @@ function registerMirroring(io, {resolvePip, pipWorker, isLocalGame}) {
                 peer.goingHome = false;
                 changed();
                 if (error) return ack("unconfirmed");
-                ack(["home", "busy", "unavailable"].includes(result) ? result : "failed");
+                ack(["home", "busy", "form", "unavailable"].includes(result) ? result : "failed");
             });
         }
         socket.on("home-on", (id, ack) => routeHome(id, null, ack));
@@ -244,7 +245,7 @@ function registerMirroring(io, {resolvePip, pipWorker, isLocalGame}) {
             if (typeof ack !== "function") return;
             const receiver = data && devices.get(data.id);
             if (!self || !receiver || self === receiver) return ack({error: "That screen is unavailable."});
-            if (self.call || receiver.call) return ack({error: "That screen is busy."});
+            if (self.call || receiver.call) return ack({error: "End the existing Cast session before starting another."});
             if (data.source !== undefined) return ack({error: "Only live mirroring is supported."});
             const call = {session: key(), sender: self, receiver};
             self.call = receiver.call = call;
@@ -281,10 +282,10 @@ function registerMirroring(io, {resolvePip, pipWorker, isLocalGame}) {
         });
         socket.on("mirror-stop", data => {
             const call = matching(data);
-            if (call) end(call, ["busy", "declined", "failed"].includes(data.reason) ? data.reason : "ended");
+            if (call) end(call, ["busy", "declined", "failed", "form", "hidden", "starting", "unsupported"].includes(data.reason) ? data.reason : "ended");
         });
-        // Share the Cast registry and busy state. Old Cast clients never
-        // register this capability and cannot be targeted by a PiP request.
+        // A floating picture can play over a live Cast. Keep its session,
+        // signaling, and disconnect cleanup independent of the main viewer.
         socket.on("pip-register", data => {
             if (!self || !data || typeof data.tv !== "boolean" || self.tv !== undefined) return;
             self.tv = data.tv;
@@ -293,7 +294,7 @@ function registerMirroring(io, {resolvePip, pipWorker, isLocalGame}) {
         socket.on("pip-list", ack => {
             if (typeof ack !== "function") return;
             ack(!self || self.tv === undefined ? [] : Array.from(devices.values()).filter(peer => peer.tv !== undefined)
-                .map(peer => ({id: peer.id, name: peer.name, busy: !!peer.call, self: peer === self, tv: peer.tv})));
+                .map(peer => ({id: peer.id, name: peer.name, busy: !!peer.picture, self: peer === self, tv: peer.tv})));
         });
         socket.on("pip-invite", async (data, ack) => {
             if (typeof ack !== "function") return;
@@ -301,7 +302,7 @@ function registerMirroring(io, {resolvePip, pipWorker, isLocalGame}) {
             if (!self || self.tv === undefined || !receiver || receiver.tv !== false || !resolvePip) {
                 return ack({error: "That screen is unavailable."});
             }
-            if (self.call || receiver.call) return ack({error: "That screen is busy."});
+            if (self.picture || receiver.picture) return ack({error: "Stop the existing Picture in Picture session first."});
             const {source, muteMode = "game"} = data;
             if (!pipSource(source) || !["game", "browser"].includes(muteMode)) {
                 return ack({error: "Choose a video or website for Picture in Picture."});
@@ -309,14 +310,14 @@ function registerMirroring(io, {resolvePip, pipWorker, isLocalGame}) {
             // Reserve both participants while checking the current player's
             // library. A disconnect or timeout invalidates this lookup too.
             const call = {session: key(), pip: true, sender: self, receiver, pending: ack};
-            self.call = receiver.call = call;
+            self.picture = receiver.picture = call;
             call.timer = setTimeout(() => end(call, "timeout"), 45000);
             try {
                 call.source = await resolvePip(source);
             } catch (error) {
                 return end(call, "failed", error && error.userMessage || "That video is unavailable.");
             }
-            if (self.call !== call) return;
+            if (self.picture !== call) return;
             const {kind, title} = call.source || {};
             if (kind !== "video" && !(kind === "browser" && pipWorker)) {
                 return end(call, "failed", "That video is unavailable.");
@@ -365,12 +366,13 @@ function registerMirroring(io, {resolvePip, pipWorker, isLocalGame}) {
         });
         socket.on("pip-stop", data => {
             const call = matching(data, true);
-            if (call) end(call, ["busy", "declined", "failed"].includes(data.reason) ? data.reason : "ended");
+            if (call) end(call, ["busy", "declined", "failed", "unsupported", "unavailable", "occupied"].includes(data.reason) ? data.reason : "ended");
         });
         socket.on("disconnect", () => {
             if (!self) return;
             devices.delete(self.id);
             if (self.local) publishLocalGames();
+            if (self.picture) end(self.picture, "disconnected");
             if (self.call) end(self.call, "disconnected");
             else changed();
         });

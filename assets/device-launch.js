@@ -119,7 +119,7 @@ window.deviceLaunch = (() => {
             .emit("local-quit", {deviceId, localId}, (error, status) => resolve(error ? "unconfirmed" : status)));
         if (result === "home") return true;
         alertError(!valid || result === "unavailable" ? "That game is no longer running on that screen." :
-            result === "busy" ? "That screen is busy. Try again in a moment." : "Couldn’t confirm quit. Check that screen.");
+            messages[result] || "Couldn’t confirm quit. Check that screen.");
         return false;
     }
 
@@ -127,20 +127,18 @@ window.deviceLaunch = (() => {
         try {
             // Recheck at delivery, in case the viewer changed in transit.
             const player = currentLocal();
-            if (localId) {
-                if (!player || player.item.localId !== localId) return "unavailable";
-                if (player.item.system === "browser" && document.querySelector(".modal, .black-background")) return "busy";
-            }
-            const result = await goHomeOnThisDevice(localId ? () => currentLocal() === player : undefined);
+            if (localId && (!player || player.item.localId !== localId)) return "unavailable";
+            const result = localId && player.item.system === "browser" ? await returnFromLocalBrowser() :
+                await goHomeOnThisDevice(localId ? () => currentLocal() === player : undefined);
             if (localId && result === true && player === local) setLocalGame(null);
-            return result === true ? "home" : result === "busy" ? "busy" : "failed";
+            return result === true ? "home" : result === "busy" || result === "form" ? result : "failed";
         } catch (_) { return "failed"; }
     }
 
     function sendHome(id, name) {
         function done(status) {
             if (status === "home") return createToast("Returned " + name + " to the menu.");
-            if (status === "busy") return alertError("That screen is busy. Try again in a moment.");
+            if (status === "busy" || status === "form") return alertError(messages[status]);
             if (status === "unavailable") return alertError("That screen is no longer connected.");
             alertError("Couldn’t confirm Home on " + name + ". Check that screen.");
         }
@@ -174,25 +172,26 @@ window.deviceLaunch = (() => {
             player === currentLocal() && viewer === shadowViewer;
         return async mode => {
             if (!unchanged() || makingRequest || pendingScreencastOpen) return "busy";
-            if (modal && !player && modal.querySelector("#power-options-form, #shadow-games-form, #quick-resume-form, " +
-                "#remote-media-form-screenshots, #launch-on-form, #shadow-launch-form #manage-shadows")) {
-                // Browsing a list or choosing a game has no unsaved fields.
+            if (document.getElementById("pad-keyboard")) return "form";
+            const readOnly = isReadOnlyMenu(modal);
+            if (readOnly && !player) {
                 closeModal(true);
                 return;
             }
-            if (viewer && !viewer.ready) return "busy";
-            if (mode === "shadow" && viewer) {
+            if (viewer && !viewer.ready && !readOnly) return "busy";
+            if (mode === "shadow" && viewer && !readOnly) {
                 const game = shadowGameFor(row);
                 if (game && game.quitId === viewer.quitId) return "started";
                 if (!game && !viewer.guest && requireManualQuitBeforeSwitching()) return "requireQuit";
             }
-            if (modal) {
+            const chat = modal && modal.querySelector("#messaging-form[hidden]");
+            if (modal && !readOnly) {
                 // The server owns its player and can switch tracks in place.
                 if (isServer && modal.querySelector("#remote-media-form[data-is-server-launched]")) return;
                 // Keep the existing feed, fullscreen state and controller slots.
                 if (mode === "tv" && !viewer && modal.querySelector("#remote-screencast-form")) return;
                 if (!modal.querySelector("#remote-media-form, #remote-screencast-form, #mirror-viewer, #browser-controls-form") ||
-                    modal.querySelector("#messaging-form") || document.querySelector(".black-background #edit-button .fa-check")) return "form";
+                    (chat && !canDismissMenuPanel(chat)) || document.querySelector(".black-background #edit-button .fa-check")) return "form";
             } else if (!player) {
                 if (viewer || screencastViewerId || document.querySelector(".black-background")) return "busy";
                 return;
@@ -200,7 +199,9 @@ window.deviceLaunch = (() => {
             // Only the linked Browser tab or this screen's viewer is released.
             // A normal TV launch handles the running TV game itself.
             const result = await goHomeOnThisDevice(unchanged);
-            if (result !== true) return result === "busy" ? "busy" : "failed";
+            if (result !== true) return result === "busy" || result === "form" ? result : "failed";
+            // Closing a mirror restores the Messages panel it was opened over.
+            if (chat && chat.closest(".modal") === modal && isReadOnlyMenu(modal)) closeModal(true);
             if (player && player === local) setLocalGame(null);
             if (mode === "shadow" && viewer && !viewer.guest && !await waitForPause(viewer.quitId)) return "busy";
             if (makingRequest || document.querySelector(".modal") || currentLocal() || shadowViewer || pendingScreencastOpen || screencastViewerId) return "busy";
@@ -284,13 +285,12 @@ window.deviceLaunch = (() => {
             const first = !select.options.length;
             if (home) {
                 // A screen already casting can still return to its menu.
-                devices = [{id: "self", name: "This Device"}, ...devices.filter(d => d.home)
-                    .map(({id, name}) => ({id, name}))];
+                devices = [{id: "self", name: "This Device"}, ...devices.filter(d => d.home)];
             }
             const available = devices.filter(d => !d.busy);
             select.replaceChildren(new Option(devices.length ? "Choose a screen" : "No other screens", ""));
             for (const device of devices) {
-                const option = new Option(device.name + (device.busy ? " (busy)" : ""), device.id);
+                const option = new Option(device.name + (device.busy ? " (switching)" : ""), device.id);
                 if (device.tv) option.dataset.tv = "true";
                 option.disabled = device.busy;
                 select.add(option);

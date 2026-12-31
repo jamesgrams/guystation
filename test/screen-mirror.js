@@ -292,14 +292,36 @@ async function run() {
         await receiver.click(".modal #mirror-viewer .pad-cancel");
         await sender.waitForFunction(() => !screenMirror.active() && display.getTracks().every(t => t.readyState === "ended"));
         await sender.evaluate(() => cleanup());
-        await receiver.evaluate(() => { gameInputActive = true; });
+        // Leave unfinished work alone, and tell the sender how to proceed.
+        await receiver.evaluate(() => {
+            const form = document.createElement("div");
+            form.id = "settings-form";
+            form.appendChild(document.createElement("input")).value = "unfinished";
+            launchModal(form);
+        });
         await choose(sender);
         await sender.waitForFunction(() => requests === 2 && !screenMirror.active());
-        assert(!await receiver.$(".modal"));
-        await receiver.evaluate(() => { gameInputActive = false; });
+        assert(await sender.evaluate(() => document.body.textContent.includes("close the open form")));
+        assert.strictEqual(await receiver.$eval(".modal #settings-form input", field => field.value), "unfinished");
         await sender.evaluate(() => cleanup());
+        await receiver.evaluate(() => {
+            closeModal(true);
+            gameInputActive = true;
+            window.homeCalls = 0;
+            window.savedHome = goHome;
+            goHome = async () => { ++homeCalls; gameInputActive = false; return true; };
+        });
+        // A canceled call with no incoming frames must not pause the TV.
+        const canceled = await sender.evaluate(() => new Promise(resolve =>
+            socket.emit("mirror-list", devices => socket.emit("mirror-invite", {id: devices[0].id}, reply => resolve(reply.session)))));
+        await receiver.waitForFunction(() => screenMirror.active());
+        assert(!await receiver.$(".modal"));
+        await sender.evaluate(session => socket.emit("mirror-stop", {session}), canceled);
+        await receiver.waitForFunction(() => !screenMirror.active());
+        assert.strictEqual(await receiver.evaluate(() => homeCalls), 0);
         await choose(sender);
         await watch(receiver);
+        assert.strictEqual(await receiver.evaluate(() => homeCalls), 1);
         await pixel(receiver, 0);
         await sender.evaluate(() => { paint = "#17d42f"; });
         await pixel(receiver, 1);
@@ -307,6 +329,55 @@ async function run() {
         await sender.click("#mirror-stop");
         await receiver.waitForFunction(() => !screenMirror.active() && !document.querySelector(".modal"));
         await sender.evaluate(() => cleanup());
+        // Detach a Shadow viewer, leaving the underlying game alone.
+        await receiver.evaluate(() => {
+            const form = document.createElement("div");
+            form.id = "remote-screencast-form";
+            shadowViewer = {ready: true};
+            window.detaches = 0;
+            launchModal(form, () => { ++detaches; shadowViewer = null; });
+            window.devicePip = {refreshAudio() {
+                const video = document.querySelector(".modal #mirror-viewer video");
+                if (video) video.muted = true;
+            }};
+        });
+        await choose(sender);
+        await watch(receiver);
+        assert.deepStrictEqual(await receiver.evaluate(() => [detaches, homeCalls,
+            document.querySelector(".modal #mirror-viewer video").muted]), [1, 1, true]);
+        await sender.click("#mirror-stop");
+        await receiver.waitForFunction(() => !screenMirror.active() && !document.querySelector(".modal"));
+        await sender.evaluate(() => cleanup());
+        await receiver.evaluate(() => {
+            goHome = savedHome;
+            delete window.devicePip;
+            const form = document.createElement("div");
+            form.id = "messaging-form";
+            form.appendChild(document.createElement("textarea")).value = "draft";
+            launchModal(form);
+        });
+        await choose(sender);
+        await watch(receiver);
+        assert(await receiver.evaluate(() => goHomeOnThisDevice()));
+        assert.strictEqual(await receiver.$eval(".modal #messaging-form:not([hidden]) textarea", field => field.value), "draft");
+        await receiver.evaluate(() => closeModal(true));
+        await sender.waitForFunction(() => !screenMirror.active());
+        await sender.evaluate(() => cleanup());
+        // A linked site in a foreground tab should never be closed just to
+        // expose a cast, or play unobserved behind the site.
+        await receiver.evaluate(() => {
+            isServer = false;
+            localBrowserPlayer = {popup: {close() { throw new Error("Closed the linked Browser tab"); }}};
+            Object.defineProperty(document, "hidden", {value: true, configurable: true});
+        });
+        await choose(sender);
+        await sender.waitForFunction(() => !screenMirror.active() && document.body.textContent.includes("Switch back to GuyStation"));
+        await sender.evaluate(() => cleanup());
+        await receiver.evaluate(() => {
+            delete document.hidden;
+            localBrowserPlayer = null;
+            isServer = true;
+        });
         // Casting belongs to Messages only, even in a browser with capture support.
         assert(await sender.evaluate(() => {
             const wrapper = document.createElement("div");

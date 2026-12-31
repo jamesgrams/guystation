@@ -2296,6 +2296,8 @@ body {
 #device-pip button {
     width: min(19%, 50px);
     height: 42px;
+    margin: 0;
+    padding: 0;
     background: transparent;
     color: white;
     font-size: 18px;

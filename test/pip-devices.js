@@ -184,6 +184,13 @@ async function run() {
         tab = await browser.newPage();
         const sender = await device("Phone", true);
         const receiver = await device("Den", false);
+        const startMediaPip = async () => {
+            await open(sender);
+            await choose(sender, "Den");
+            await button(sender, "Use Media");
+            await button(sender, "Apply");
+            await playing(receiver, 96);
+        };
         await open(sender);
         assert.strictEqual(await destination(sender), "tv");
         const id = await choose(sender, "Den");
@@ -245,22 +252,42 @@ async function run() {
         await receiver.$eval("#test-game", el => el.remove());
         await dismiss(sender);
 
-        // Never replace an unrelated dialog on the receiving device.
+        // PiP can arrive during another operation. It must leave the current
+        // form and its unsubmitted values intact.
         await receiver.evaluate(() => {
             const panel = document.createElement("div");
             panel.id = "unrelated-form";
+            panel.appendChild(document.createElement("textarea")).value = "keep this draft";
             launchModal(panel);
+            makingRequest = true;
+        });
+        await startMediaPip();
+        assert.strictEqual(await receiver.$eval(".modal #unrelated-form textarea", field => field.value), "keep this draft");
+        await button(sender, "Stop");
+        await receiver.waitForSelector("#device-pip", {hidden: true});
+        assert(await receiver.evaluate(() => makingRequest && document.querySelector(".modal textarea").value === "keep this draft"));
+        await receiver.evaluate(() => { makingRequest = false; });
+        await dismiss(receiver);
+        await dismiss(sender);
+
+        // Opening a Browser picture over a game must not leave the game,
+        // replace its stream or change its saved audio preference.
+        await receiver.evaluate(() => {
+            const form = document.createElement("div");
+            form.id = "remote-screencast-form";
+            const wrapper = form.appendChild(document.createElement("div"));
+            wrapper.className = "screencast-wrapper";
+            wrapper.appendChild(document.createElement("video"));
+            window.gameAudio = wrapper.appendChild(document.createElement("audio"));
+            screencastViewerId = socket.id;
+            launchModal(form, () => { screencastViewerId = null; });
         });
         await open(sender, "browser");
         await choose(sender, "Den");
         await button(sender, "Use Browser");
-        await sender.waitForFunction(() => events.some(e => e.type === "pip-ended" && e.data.reason === "busy"));
-        assert(await receiver.$(".modal #unrelated-form"));
-        assert.deepStrictEqual(commands, []);
-        await dismiss(receiver);
-
-        await button(sender, "Use Browser");
         await playing(receiver, 160);
+        assert(await receiver.evaluate(() => gameAudio.isConnected && gameAudio.muted && screencastViewerId === socket.id));
+        assert(await floating(receiver));
         const launch = commands.find(command => command.type === "launch").data;
         assert.deepStrictEqual(launch.script, channel.script);
         assert.strictEqual(launch.siteUrl, channel.siteUrl);
@@ -271,8 +298,36 @@ async function run() {
         await sender.click("#play-pip");
         await button(sender, "Stop");
         await receiver.waitForSelector("#device-pip", {hidden: true});
+        assert(await receiver.evaluate(() => gameAudio.isConnected && !gameAudio.muted && screencastViewerId === socket.id));
+        await dismiss(receiver);
         assert.deepStrictEqual(commands.filter(c => c.type === "pip-control").map(c => c.data), ["pause", "play"]);
         assert(commands.some(c => c.type === "quit"));
+
+        // PiP and live Cast have separate owners and independent lifetimes.
+        // Stand in for the Cast video, leaving the real directory and signaling in place.
+        await receiver.evaluate(() => {
+            socket.off("mirror-invite");
+            socket.on("mirror-invite", ({session}) => socket.emit("mirror-accept", {session}));
+        });
+        const mirror = await sender.evaluate(id => new Promise(resolve => {
+            socket.emit("mirror-invite", {id}, resolve);
+        }), id);
+        assert(mirror.session);
+        await dismiss(sender);
+        await startMediaPip();
+        const casting = () => sender.evaluate(id => new Promise(resolve => socket.emit("mirror-list",
+            peers => resolve(peers.find(peer => peer.id === id).busy))), id);
+        assert(await casting());
+        await button(sender, "Stop");
+        await receiver.waitForSelector("#device-pip", {hidden: true});
+        assert(await casting(), "Stopping the picture must not stop Cast");
+        await button(sender, "Apply");
+        await playing(receiver, 96);
+        await sender.evaluate(session => socket.emit("mirror-stop", {session}), mirror.session);
+        assert(!await casting());
+        await playing(receiver, 96);
+        await button(sender, "Stop");
+        await receiver.waitForSelector("#device-pip", {hidden: true});
 
         await choose(sender, "Den");
         await receiver.close();

@@ -328,7 +328,9 @@ async function run() {
         assert.strictEqual(await sender.$eval("#launch-on-default", el => el.disabled), false);
         await sender.evaluate(() => closeModal(true));
         await sender.waitForFunction(() => !disableMenuControls);
+        await receiver.evaluate(() => displayRunningGames());
         assert.strictEqual(await request({...site, mode: "default", siteUrl: "https://elsewhere.invalid", script: "ignored"}), "started");
+        assert.strictEqual(await receiver.$(".modal #shadow-games-form"), null);
         assert.deepStrictEqual(await receiver.evaluate(() => opened), Array(2).fill([web.siteUrl, web.script, {returnToGuyStation: true}]));
         assert.strictEqual(await receiver.evaluate(() => events.length), 4);
         await sender.waitForFunction(() => deviceLaunch.running().length === 1);
@@ -340,8 +342,16 @@ async function run() {
         assert.strictEqual(await forwardQuit(first), "unavailable");
         assert.strictEqual(await forwardQuit({deviceId: id}), "unavailable");
         assert.strictEqual(await receiver.evaluate(() => browserHomes), 1, "Close only the original tab when replacing it");
+        await receiver.evaluate(() => {
+            const form = document.createElement("div");
+            form.id = "settings-form";
+            form.innerHTML = '<input id="draft" value="keep">';
+            launchModal(form);
+        });
         assert.strictEqual(await quit(replacement), true);
         assert.strictEqual(await receiver.evaluate(() => browserHomes), 2);
+        assert.strictEqual(await receiver.$eval(".modal #draft", el => el.value), "keep", "Quit only the linked tab");
+        await receiver.evaluate(() => closeModal(true));
         await sender.waitForFunction(() => !deviceLaunch.running().length);
         // The page may have just lost the player before the server learns it.
         await receiver.evaluate(site => {
@@ -461,14 +471,33 @@ async function run() {
         assert.strictEqual(await homeOn(id), "home");
         assert.strictEqual(await receiver.$(".modal #remote-media-form"), null);
         assert.strictEqual(await receiver.evaluate(() => homes), 1, "Leave the viewer without closing any Browser tab");
-        await receiver.evaluate(() => launchModal(document.createElement("div")));
-        assert.strictEqual(await homeOn(id), "busy", "Do not discard unsaved forms");
+        await receiver.evaluate(() => displayPowerOptions());
+        assert.strictEqual(await homeOn(id), "home");
+        assert.strictEqual(await receiver.$(".modal #power-options-form"), null);
+        assert.strictEqual(await receiver.evaluate(() => homes), 1, "Closing a menu must not affect other tabs");
+        await receiver.evaluate(() => { pendingScreencastOpen = Promise.resolve(true); });
+        assert.strictEqual(await homeOn(id), "busy", "Protect an in-flight screencast");
+        assert.strictEqual(await request({}), "busy");
+        await receiver.evaluate(() => {
+            pendingScreencastOpen = null;
+            const form = document.createElement("div");
+            form.id = "messaging-form";
+            form.innerHTML = '<textarea>unsent</textarea>';
+            launchModal(form);
+        });
+        assert.strictEqual(await homeOn(id), "form", "Do not discard unsent messages");
         await receiver.evaluate(() => { localStorage.guystationRequireManualQuit = "false"; });
         assert.strictEqual(await request({}), "form");
         assert.strictEqual(await receiver.evaluate(() => events.length), 4);
+        assert.strictEqual(await receiver.$eval(".modal textarea", el => el.value), "unsent");
+        await receiver.$eval(".modal textarea", el => { el.value = ""; });
+        assert.strictEqual(await homeOn(id), "home", "Empty Messages is safe to close");
+        assert.strictEqual(await receiver.$(".modal"), null);
         await receiver.evaluate(() => {
             const form = document.createElement("div");
             form.id = "remote-screencast-form";
+            form.innerHTML = '<input id="twitch-stream-name-input" value="Saved">';
+            form.firstChild.value = "Draft";
             screencastViewerId = socket.id;
             window.stops = 0;
             launchModal(form, () => { stops++; screencastViewerId = null; });
@@ -479,6 +508,9 @@ async function run() {
         await buttons(true, false); // A viewer can go Home without a running TV game.
         assert.strictEqual(await request({}), "started", "Launch on an existing TV viewer");
         assert.strictEqual(await receiver.evaluate(() => stops), 0, "Retain the live screencast");
+        assert.strictEqual(await request({system: "media", game: "Other", parents: [], mode: "default"}), "form");
+        assert.strictEqual(await receiver.evaluate(() => stops), 0, "Keep the viewer while stream options are being edited");
+        await receiver.$eval(".modal #twitch-stream-name-input", el => { el.value = el.defaultValue; });
         assert.strictEqual(await request({system: "media", game: "Other", parents: [], mode: "default"}), "started");
         assert.strictEqual(await receiver.evaluate(() => stops), 1, "Release the viewer when switching to local media");
         delete viewer.screencastViewerId;
@@ -511,9 +543,31 @@ async function run() {
         assert(await receiver.$(".modal #shadow-replace"));
         assert.strictEqual(await receiver.evaluate(() => shadowGames[0].sessionId), "paused");
         assert.strictEqual(shadows.length, 1, "Never force a takeover or quit a conflicting game");
-        await receiver.evaluate(() => { closeModal(true); updateShadowGames([]); displayRunningGames(); });
+        assert.strictEqual(await homeOn(id), "home", "Leave a Shadow choice without starting or quitting a game");
+        assert.strictEqual(await receiver.$(".modal #shadow-launch-form"), null);
+        await receiver.evaluate(() => { updateShadowGames([]); displayRunningGames(); });
         assert.strictEqual(await request({}), "started", "A read-only menu should not block launches");
         assert.strictEqual(await receiver.$(".modal #shadow-games-form"), null);
+        await receiver.evaluate(() => {
+            const chat = document.createElement("div");
+            chat.id = "messaging-form";
+            chat.hidden = true;
+            chat.innerHTML = '<input value="unsent">';
+            launchModal(chat);
+            const mirror = document.createElement("div");
+            mirror.id = "mirror-viewer";
+            chat.parentElement.appendChild(mirror);
+            window.screenMirror.closeViewer = () => {
+                mirror.remove();
+                chat.hidden = false;
+                return true;
+            };
+        });
+        assert.strictEqual(await request({}), "form", "Keep a message draft behind a mirror");
+        assert(await receiver.$(".modal #mirror-viewer"));
+        await receiver.$eval(".modal #messaging-form input", el => { el.value = ""; });
+        assert.strictEqual(await request({}), "started", "Switch away from a mirror above empty Messages");
+        assert.strictEqual(await receiver.$(".modal"), null);
         await sender.waitForFunction(() => !disableMenuControls);
         await hold("#launch-game");
         await receiver.close();
@@ -542,7 +596,9 @@ async function run() {
                 done(JSON.stringify({systems: systemsDict, didPause: true}));
             };
         });
+        await tv.evaluate(() => displayRunningGames());
         assert.strictEqual(await homeOn(tvId), "home");
+        assert.strictEqual(await tv.$(".modal #shadow-games-form"), null);
         assert.deepStrictEqual(await tv.evaluate(() => events[3]), ["/home", "POST"]);
         await tv.evaluate(() => displayPowerOptions());
         assert.match(await tv.$eval("#power-options-form .device-identity", el => el.textContent),

@@ -24,6 +24,46 @@ async function checkDialog(page, status, controls) {
     assert.deepStrictEqual(actual, {title: "Shadow Launch", status, controls, padded: true, fits: true});
 }
 
+async function checkPipDuringShadow(page, mode) {
+    // Keep the live Shadow viewer and its document-level outside-click handler.
+    // Reuse the test video for PiP. Its signaling is covered in pip-devices.js.
+    const prior = await page.evaluate(() => {
+        const saved = systemsDict;
+        systemsDict = {browser: {games: {}}};
+        notify("pip-invite", {session: "second-video", kind: "browser", muteMode: "game"});
+        systemsDict = saved;
+        const pip = document.querySelector("#device-pip video");
+        if (!pip) throw Error("PiP should accept a video while a Shadow game is open");
+        pip.srcObject = document.querySelector(".screencast-wrapper video").srcObject;
+        return {token: shadowViewer.token, index: events.length};
+    });
+    const press = label => {
+        const selector = '#device-pip [aria-label="' + label + '"]';
+        return mode === "touch" ? page.tap(selector) : page.click(selector);
+    };
+    await page.waitForFunction(() => {
+        const video = document.querySelector("#device-pip video");
+        return video.videoWidth && !video.paused;
+    });
+    assert(await page.$eval(".screencast-wrapper audio", el => el.muted));
+    await press("Mute Video");
+    assert(await page.$eval("#device-pip video", el => el.muted));
+    if (mode === "fullscreen") {
+        assert(await page.$eval(".screencast-wrapper", el => document.fullscreenElement === el && !el.querySelector("audio").muted));
+        await page.evaluate(() => document.exitFullscreen());
+    }
+    await press("Fullscreen");
+    assert(await page.$eval("#device-pip.expanded video", video => !video.paused));
+    await press("Stop");
+    assert.strictEqual(await page.$("#device-pip"), null);
+    assert.strictEqual(await page.evaluate(() => shadowViewer && shadowViewer.ready && shadowViewer.token), prior.token,
+        "PiP controls must not send a click outside the game or release the Shadow player");
+    assert(await page.$eval(".screencast-wrapper video", video => !video.paused && video.srcObject.active));
+    assert(!await page.evaluate(index => events.slice(index).some(([name, data]) =>
+        name === "shadow-input" && data.path === "/screencast/pointer" && data.body.button), prior.index),
+        "PiP controls must not click through to the game");
+}
+
 async function checkDesktopSpeed(page, events) {
     const setOverlay = enabled => page.evaluate(show => {
         localStorage.guystationShadowSpeedButton = show;
@@ -70,12 +110,13 @@ async function checkDesktopSpeed(page, events) {
     await clickOverlay();
     await page.click("#screencast-stretch");
     assert(await page.$(".modal.fit-screen.screencast-stretched"));
+    await checkPipDuringShadow(page, "fit");
     await clickOverlay();
     await page.click("#screencast-size-change");
     await page.click('#shadow-tools [aria-label="Fullscreen"]');
     await page.waitForFunction(() => document.fullscreenElement === document.querySelector(".screencast-wrapper"));
     await clickOverlay();
-    await page.evaluate(() => document.exitFullscreen());
+    await checkPipDuringShadow(page, "fullscreen");
     assert(await visible(action));
     await setOverlay(false);
     await page.click("#screencast-size-change");
@@ -818,6 +859,7 @@ async function checkClient() {
         await page.goto("http://shadow.invalid/");
         await page.addStyleTag({path: path.join(assets, "index.css")});
         await page.addScriptTag({path: path.join(assets, "index.js")});
+        await page.addScriptTag({path: path.join(assets, "device-pip.js")});
         await page.evaluate(() => {
             window.events = [];
             window.pads = [];
@@ -858,6 +900,9 @@ async function checkClient() {
                 off(name, fn) { listeners.get(name).delete(fn); },
                 emit(name, data, ack) {
                     if (name === "menu-fullscreen" && data === null) return ack(false);
+                    if (name === "pip-register" || name === "pip-stop") return;
+                    if (name === "pip-accept") return notify("pip-accepted", {...data, kind: "browser"});
+                    if (name === "pip-control") return notify(name, data);
                     if (name === "shadow-input" || name === "shadow-signal") {
                         const {token, ...message} = data;
                         if (!token || token !== shadowViewer.token) throw new Error("Incorrect Shadow viewer token");
@@ -877,6 +922,7 @@ async function checkClient() {
                     if (ack && name !== "shadow-start") ack({ok: true});
                 }
             };
+            devicePip.attach(socket);
             watchScreencastSpeed();
             // Keep the WebRTC exchange on the test machine.
             const NativePeer = window.RTCPeerConnection;
@@ -1087,6 +1133,8 @@ async function checkClient() {
         });
         await ready();
         assert(await page.$eval(".black-background audio", audio => audio.muted));
+        await checkPipDuringShadow(page, "touch");
+        assert(await page.$eval(".black-background audio", audio => audio.muted), "Keep the saved Shadow mute choice");
         assert.strictEqual(await page.$("#shadow-show-speed, .modal .speed-overlay, .black-background .speed-overlay"), null,
             "Touch uses only its saved layout");
         assert.deepStrictEqual((await events()).filter(([name]) => name === "shadow-start").pop()[1],

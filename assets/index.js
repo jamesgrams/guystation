@@ -6283,7 +6283,7 @@ function openShadowLaunch(row, automatic, {deviceReply, managedGame} = {}) {
         deviceReply = null;
     }
     function outsideViewer(event) {
-        if( !active() || event.target.closest(".modal, .black-background") ) return;
+        if( !active() || event.target.closest(".modal, .black-background, #device-pip") ) return;
         // Closing the viewer over a visible shelf or Cocoa button must not also launch a game on the TV.
         event.preventDefault();
         event.stopImmediatePropagation();
@@ -6507,6 +6507,7 @@ function openShadowLaunch(row, automatic, {deviceReply, managedGame} = {}) {
                 audio.muted = checkbox.checked;
                 checkbox.onchange = function() {
                     audio.muted = checkbox.checked;
+                    if( window.devicePip ) window.devicePip.refreshAudio(audio);
                     window.localStorage.guystationShadowMute = checkbox.checked;
                     if( !audio.muted ) audio.play().catch(errorHandler);
                 };
@@ -6747,7 +6748,9 @@ function displayScreencast( view, callback, onConnectFailure ) {
     var rtmpInput = createInput( null, "screencast-rtmp-input", "RTMP URL", "text" );
     var rtmpInputElement = rtmpInput.querySelector("input");
     var startRtmp = function() {
-        makeRequest( "POST", "/rtmp/start", { url: rtmpInputElement.value }, function() {
+        var url = rtmpInputElement.value;
+        makeRequest( "POST", "/rtmp/start", { url }, function() {
+            rtmpInputElement.defaultValue = url;
             createToast("Stream started");
         }, function(responseText) {
             standardFailure(responseText, true);
@@ -6767,11 +6770,13 @@ function displayScreencast( view, callback, onConnectFailure ) {
 
     var twitchNameInput = createInput(null, "twitch-stream-name-input", "Twitch Name");
     var twitchGameInput = createInput(null, "twitch-stream-game-input", "Twitch Game");
+    var nameField = twitchNameInput.querySelector("input");
+    var gameField = twitchGameInput.querySelector("input");
     var setTwitchInfoButton = createButton("Set Info", function() {
-        makeRequest("POST", "/twitch/info", {
-            name: twitchNameInput.querySelector("input").value,
-            game: twitchGameInput.querySelector("input").value
-        }, function() {
+        var submitted = {name: nameField.value, game: gameField.value};
+        makeRequest("POST", "/twitch/info", submitted, function() {
+            nameField.defaultValue = submitted.name;
+            gameField.defaultValue = submitted.game;
             alertSuccess("Stream info updated");
         }, function() {
             alertError();
@@ -6789,12 +6794,8 @@ function displayScreencast( view, callback, onConnectFailure ) {
                 twitchNameInput.classList.remove("hidden-alt");
                 twitchGameInput.classList.remove("hidden-alt");
                 setTwitchInfoButton.classList.remove("hidden-alt");
-                if( json.name ) {
-                    twitchNameInput.querySelector("input").value = json.name;
-                }
-                if( json.game ) {
-                    twitchGameInput.querySelector("input").value = json.game;
-                }
+                if( json.name ) nameField.defaultValue = json.name;
+                if( json.game ) gameField.defaultValue = json.game;
             }
         }
         catch(err) {
@@ -7072,7 +7073,7 @@ function fullscreenVideo( element, controllerOnly = false ) {
         if( controllerOnly ) {
             blackBackground.classList.add("controller-only");
             audio = element.querySelector("audio");
-            wasMuted = audio.muted;
+            wasMuted = audio.muted && !(window.devicePip && window.devicePip.ownsMute(audio));
             audio.muted = true;
             sendControllerOnly(true);
             keepControlsAwake();
@@ -7146,6 +7147,7 @@ function fullscreenVideo( element, controllerOnly = false ) {
             if( controllerOnly ) {
                 if( wakeLock ) wakeLock.release();
                 audio.muted = wasMuted;
+                if( window.devicePip ) window.devicePip.refreshAudio(audio);
                 sendControllerOnly(false);
             }
             window.removeEventListener("resize", resizeTouchControls);
@@ -10718,17 +10720,63 @@ function openHeldMenuAction(button) {
     else if( button.id === "quit-game" ) displayRunningGames();
 }
 
+// These menus can be dismissed just like a local Back press. Keep editors,
+// drafts, transfers and in-progress Shadow launches on the receiving screen.
+function isReadOnlyMenu(modal) {
+    if( !modal || document.getElementById("pad-keyboard") ) return false;
+    if( modal.querySelector("#power-options-form, #shadow-games-form, #quick-resume-form, #save-history-form, " +
+        "#remote-media-form-screenshots, #launch-on-form, #shadow-launch-form #manage-shadows") ) return true;
+    return canDismissMenuPanel(modal.querySelector("#tv-remotes-form, #messaging-form:not([hidden]), #pip-form"));
+}
+
+function canDismissMenuPanel(panel) {
+    if( !panel || panel.querySelector(".tv-editor, .sending-file, #walkie-talkie[data-state=live], #walkie-talkie[data-state=waiting]") ) return false;
+    return !Array.from(panel.querySelectorAll("input:not([type=radio]):not([type=checkbox]), textarea")).some(field => field.value);
+}
+
+// A targeted Browser quit must close only the linked tab, even when the
+// originating menu has a dialog open behind the player.
+function returnFromLocalBrowser() {
+    if( makingRequest || pendingScreencastOpen ) return "busy";
+    if( typeof gsExtensionHome === "function" ) return gsExtensionHome();
+    if( localBrowserPlayer && localBrowserPlayer.popup && !localBrowserPlayer.popup.closed ) {
+        localBrowserPlayer.popup.close();
+        window.focus();
+        return true;
+    }
+    return !document.hidden;
+}
+
 // Home affects only the chosen screen. Closing a viewer releases its own
 // controllers. The TV's /home route is the only one that pauses the TV game.
 async function goHomeOnThisDevice(guard) {
     if( makingRequest || pendingScreencastOpen ) return "busy";
     if( window.guystationScreensaver ) window.guystationScreensaver.reset();
     var modal = document.querySelector(".modal");
+    if( isReadOnlyMenu(modal) ) {
+        closeModal(true);
+        closeMenu();
+        if( isServer && (gameInputActive || fullscreenPip || (tvGame && !tvGame.paused)) ) return goHome();
+        if( !isServer && localBrowserPlayer ) return returnFromLocalBrowser();
+        return true;
+    }
     if( modal ) {
         if( isServer && modal.querySelector("#remote-media-form[data-is-server-launched]") ) return goHome();
-        // Never dismiss an unsaved form, or cancel a Shadow launch in progress.
-        if( !modal.querySelector("#remote-media-form, #remote-screencast-form, #shadow-launch-form, #mirror-viewer, #browser-controls-form") ||
-            (shadowViewer && !shadowViewer.ready) ) return "busy";
+        if( shadowViewer && !shadowViewer.ready ) return "busy";
+        if( modal.querySelector("#mirror-viewer") && window.screenMirror && window.screenMirror.closeViewer ) {
+            return window.screenMirror.closeViewer();
+        }
+        if( !modal.querySelector("#remote-media-form, #remote-screencast-form, #mirror-viewer, #browser-controls-form") ) {
+            // Pause a foreground TV game without discarding the form behind it.
+            if( isServer && (gameInputActive || fullscreenPip) ) return goHome();
+            if( !isServer && localBrowserPlayer ) return returnFromLocalBrowser();
+            return "form";
+        }
+        var address = modal.querySelector("#address-bar");
+        var textFields = modal.querySelectorAll("#forward-input, #screencast-rtmp-input, #twitch-stream-name-input, #twitch-stream-game-input");
+        if( document.querySelector(".black-background #edit-button .fa-check, #pad-keyboard") ||
+            (address && !navigating && address.value !== currentAddress) ||
+            Array.from(textFields).some(field => field.value !== field.defaultValue) ) return "form";
         var video = modal.querySelector("#remote-media-form video");
         if( video ) {
             video.pause();
@@ -10741,13 +10789,7 @@ async function goHomeOnThisDevice(guard) {
     }
     closeMenu();
     if( isServer ) return goHome();
-    if( typeof gsExtensionHome === "function" ) return gsExtensionHome();
-    if( localBrowserPlayer && localBrowserPlayer.popup && !localBrowserPlayer.popup.closed ) {
-        localBrowserPlayer.popup.close();
-        window.focus();
-        return true;
-    }
-    return !document.hidden;
+    return returnFromLocalBrowser();
 }
 
 /**

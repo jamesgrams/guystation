@@ -62,21 +62,39 @@ window.padNavigation = (() => {
     function neighbor(items, direction) {
         const horizontal = direction === "Left" || direction === "Right";
         const sign = direction === "Left" || direction === "Up" ? -1 : 1;
+        const tray = panel.id === "functions";
+        // Cocoa can be a single strip or several rows, including two
+        // sections side by side. Follow the visible order across row ends.
+        if( tray && horizontal ) {
+            const rowOrder = items.map(el => ({el, box: el.getBoundingClientRect()}))
+                .sort((a, b) => a.box.top - b.box.top || a.box.left - b.box.left);
+            const index = rowOrder.findIndex(item => item.el === selected);
+            return rowOrder[(index + sign + rowOrder.length) % rowOrder.length].el;
+        }
         const rect = selected.getBoundingClientRect();
         let best, score = Infinity;
+        let wrap, wrapDistance = 0, wrapOffset;
         for( const el of items ) {
             if( el === selected ) continue;
             const box = el.getBoundingClientRect();
             const dx = (box.left + box.right - rect.left - rect.right) / 2;
             const dy = (box.top + box.bottom - rect.top - rect.bottom) / 2;
             const distance = sign * (horizontal ? dx : dy);
+            // At the top or bottom of the tray, use the closest column
+            // on the opposite row. Dialogs keep their existing boundaries.
+            if( tray && distance < -3 && (distance < wrapDistance ||
+                (distance === wrapDistance && Math.abs(dx) < wrapOffset)) ) {
+                wrap = el;
+                wrapDistance = distance;
+                wrapOffset = Math.abs(dx);
+            }
             if( distance < 4 ) continue;
             const sameRow = Math.min(rect.bottom, box.bottom) - Math.max(rect.top, box.top) > 3;
             if( horizontal !== sameRow ) continue;
             const cost = horizontal ? distance : distance + Math.abs(dx) * .45;
             if( cost < score ) { best = el; score = cost; }
         }
-        return best;
+        return best || wrap;
     }
 
     function section(step) {
