@@ -8,13 +8,13 @@ const {fork, execFile} = require("child_process");
 const run = require("util").promisify(execFile);
 const {shadowPlayerCounts, shadowKeys} = require("./shadow-controls");
 const {emulatorArguments} = require("./game-files");
-const {windowsDiscProfile} = require("./disc-windows");
+const {WINE_BOOT_TIMEOUT, ensureWinePrefix, windowsDiscProfile} = require("./disc-windows");
 const saveHistory = require("./save-history");
 
 const supported = new Set(["gba", "snes", "nes", "sg", "n64", "nds", "3ds", "ps1", "ps2", "psp", "ngc", "wii", "browser", "media", "steam", "pc", "dos"]);
 const shared = new Set(["browser", "media"]);
 const dolphin = new Set(["ngc", "wii"]);
-const accelerated = new Set(["ngc", "wii", "n64", "psp", "3ds", "pc"]);
+const accelerated = new Set(["ngc", "wii", "n64", "psp", "3ds", "pc", "nds", "ps2", "dos"]);
 const quitHint = "Open Shadow Launch to resume or quit the game.";
 const validPart = value => typeof value === "string" && value && value !== "." && value !== ".." && !/[\/\0]/.test(value);
 
@@ -424,9 +424,17 @@ function createShadowSession({tvSystem, busy, resolve, authorize, recordLaunch, 
                 let installer;
                 if (spec.wine) {
                     const {prefix} = spec.wine;
-                    await fs.ensureDir(prefix);
+                    await ensureWinePrefix(prefix);
                     if (prefix === "/" || await fs.realpath(prefix) !== prefix) throw new Error("Shadow Launch needs a local Wine prefix.");
+                    // Initializing a new Wine installation can take longer
+                    // than the entire normal Shadow startup allowance.
+                    const fresh = !await fs.pathExists(path.join(prefix, "system.reg"));
                     if (session.closing) return;
+                    if (fresh) {
+                        expire(session, startup + WINE_BOOT_TIMEOUT);
+                        // Disc games already wait for wineboot before starting.
+                        if (!spec.wine.entry || !spec.wine.entry.disc) spec.wine.bootTimeout = WINE_BOOT_TIMEOUT;
+                    }
                     if (monitorWineInstall) installer = await monitorWineInstall(session.item, spec.wine);
                     if (session.closing) return;
                 }

@@ -1,11 +1,22 @@
 "use strict";
 
 const path = require("path");
+const fs = require("fs");
 const {randomBytes} = require("crypto");
 const {spawn, execFile} = require("child_process");
 const {promisify} = require("util");
 const puppeteer = require("puppeteer");
 const run = promisify(execFile);
+
+async function hardwareRenderer(system, file, args, env) {
+    const result = await run(file, args, {env, timeout: 3000}).catch(() => null);
+    const renderer = result && result.stdout.match(/OpenGL renderer string: (.+)/);
+    if (!renderer || /llvmpipe|softpipe|software|swrast|swiftshader|lavapipe/i.test(renderer[1])) return false;
+    // This GSdx build requests a 3.3 core context even on older drivers.
+    if (system !== "ps2") return true;
+    const version = result.stdout.match(/OpenGL core profile version string: (\d+)\.(\d+)/);
+    return !!version && (Number(version[1]) > 3 || (Number(version[1]) === 3 && Number(version[2]) >= 3));
+}
 
 // Both Shadow Launch and a nested Wine desktop need a working GPU inside
 // the game display. Check the driver's actual renderer before wrapping it.
@@ -13,23 +24,44 @@ async function graphicsCommand(system, command, args, env, runtime = env.GUYSTAT
     if (!runtime) return command;
     const wine = system === "pc";
     const launcher = path.join(runtime, "opt/VirtualGL/bin/vglrun");
-    // Wine starts a 64-bit loader but the disc game uses 32-bit OpenGL.
-    const client = wine ? runtime + "-i386" : runtime;
+    // The PCSX2 fork and Windows disc games use 32-bit OpenGL even
+    // though their launchers and the VirtualGL dispatcher are 64-bit.
+    const client = wine || system === "ps2" ? runtime + "-i386" : runtime;
     const libs = [path.join(runtime, "usr/lib")];
-    if (wine) libs.push(path.join(client, "usr/lib"));
+    if (client !== runtime) libs.push(path.join(client, "usr/lib"));
     const options = ["-d", "egl0", "-c", "proxy", "-ld", libs.join(":")];
     const probe = system === "ngc" || system === "wii" ? "eglxinfo" : "glxinfo";
     const hardware = {...env};
     delete hardware.LIBGL_ALWAYS_SOFTWARE;
-    if (!wine) hardware.XDG_CACHE_HOME = path.join(env.HOME, "graphics-cache");
-    const result = await run(launcher, [...options, path.join(client, "opt/VirtualGL/bin", probe), "-B"],
-        {env: hardware, timeout: 3000}).catch(() => null);
-    const renderer = result && result.stdout.match(/OpenGL renderer string: (.+)/);
-    if (!renderer || /llvmpipe|softpipe|software|swrast/i.test(renderer[1])) return command;
+    if (!wine && env.GUYSTATION_VIRTUALGL) hardware.XDG_CACHE_HOME = path.join(env.HOME, "graphics-cache");
+    const probeArgs = [...options, path.join(client, "opt/VirtualGL/bin", probe), "-B"];
+    if (!await hardwareRenderer(system, launcher, probeArgs, hardware)) return command;
     delete env.LIBGL_ALWAYS_SOFTWARE;
-    if (!wine) env.XDG_CACHE_HOME = hardware.XDG_CACHE_HOME;
+    if (!wine && env.GUYSTATION_VIRTUALGL) env.XDG_CACHE_HOME = hardware.XDG_CACHE_HOME;
     args.unshift(...options, command);
     return launcher;
+}
+
+// A normal X desktop already provides OpenGL. A Shadow display can only
+// use the runtime and render devices explicitly exposed to its worker.
+async function emulatorGraphics(system, command, args, env, display) {
+    const runtime = path.resolve(__dirname, "../../node_modules/.guystation/virtualgl");
+    const wrapper = [];
+    const executable = display === "desktop" ? command : await graphicsCommand(system, command, wrapper, env,
+        display === "shadow" ? env.GUYSTATION_VIRTUALGL : runtime);
+    let hardwareGraphics = executable !== command;
+    if (system === "nds" && path.basename(command) === "desmume" && !args.some(arg => /^--3d-render(?:=|$)/.test(arg))) {
+        if (display === "desktop") {
+            const bundled = path.join(runtime, "opt/VirtualGL/bin/glxinfo");
+            const probe = fs.existsSync(bundled) ? bundled : "glxinfo";
+            hardwareGraphics = await hardwareRenderer(system, probe, ["-B"], env);
+        }
+        // Override just this launch. AUTOGL can still fall back if the
+        // driver cannot create DeSmuME's particular OpenGL context.
+        args.unshift("--3d-render", hardwareGraphics ? "AUTOGL" : "SW");
+    }
+    args.unshift(...wrapper);
+    return {command: executable, hardwareGraphics};
 }
 
 function timeout(task, ms, message) {
@@ -267,4 +299,4 @@ async function createShadowDesktop({onSignal, onExit, fullscreenBrowser = true})
     }
 }
 
-module.exports = {createShadowDesktop, captureShadow, timeout, graphicsCommand};
+module.exports = {createShadowDesktop, captureShadow, timeout, graphicsCommand, emulatorGraphics};

@@ -824,6 +824,8 @@ async function switchGames() {
 
 async function concurrentGames() {
     const workers = [], updates = [], locks = [], records = [];
+    const wine = await fs.mkdtemp(path.join(os.tmpdir(), "shadow-wine-"));
+    const prefix = path.join(wine, ".wine");
     let finishCheck;
     function worker(home) {
         const child = Object.assign(new EventEmitter(), {connected: true, home, messages: []});
@@ -840,6 +842,7 @@ async function concurrentGames() {
         tvSystem: () => "snes", busy: () => false, worker, browserWorker: worker, grace: 30,
         async resolve(item) {
             if (item.game === "Replacement") await new Promise(resolve => { finishCheck = resolve; });
+            if (item.system === "pc") return {...item, wine: {prefix}};
             return item;
         },
         recordLaunch: async () => {}, recordTime: async item => records.push(item.game),
@@ -964,8 +967,24 @@ async function concurrentGames() {
         assert.deepStrictEqual(updates[updates.length - 1], []);
         assert.deepStrictEqual(locks[locks.length - 1], {});
         assert(workers.every(child => child.sent("quit").length === 1));
+        const pc = await start(a, game("pc", "Installer"));
+        assert(pc.ok);
+        assert.strictEqual((await fs.stat(prefix)).mode & 0o777, 0o700);
+        assert.strictEqual(workers[workers.length - 1].sent("launch")[0].wine.bootTimeout, 120000);
+        assert((await quitAll([pc.quitId])).ok);
+        await fs.writeFile(path.join(prefix, "system.reg"), "#arch=win64");
+        const next = await start(a, game("pc", "Game"));
+        assert(next.ok);
+        assert.strictEqual(workers[workers.length - 1].sent("launch")[0].wine.bootTimeout, undefined);
+        assert((await quitAll([next.quitId])).ok);
+        await fs.unlink(path.join(prefix, "system.reg"));
+        await fs.rmdir(prefix);
+        await fs.writeFile(prefix, "keep");
+        assert.match((await start(a, game("pc", "Installer"))).error, /Wine folder/);
+        assert(!manager.running(), "A folder error should release the PC lock");
     } finally {
         await manager.shutdown();
+        await fs.remove(wine);
     }
 }
 
@@ -991,11 +1010,15 @@ async function shadowGraphics() {
     devices.add("/dev/nvidia0");
     assert.deepStrictEqual(options("steam").args, []);
     assert.deepStrictEqual(options("media").args, []);
+    for (const system of ["nds", "ps2", "dos"]) {
+        assert(options(system).env.GUYSTATION_VIRTUALGL, system + " needs access to the GPU probe");
+    }
     const {env, args} = options("ngc");
     assert.deepStrictEqual(args.slice(0, 6), ["--dev-bind", "/dev/nvidiactl", "/dev/nvidiactl",
         "--dev-bind", "/dev/nvidia0", "/dev/nvidia0"]);
     assert(!args.includes("/dev/dri/card0") && !args.includes("/dev/nvidia-modeset"));
-    const command = vm.runInContext("(" + desktop.match(/^async function graphicsCommand\([^]*?^\}/m)[0] + ")", context);
+    vm.runInContext(desktop.slice(desktop.indexOf("async function hardwareRenderer("), desktop.indexOf("function timeout(")), context);
+    const {graphicsCommand: command, emulatorGraphics} = context;
     const flags = ["-b", "game.iso"];
     for (const output of [null, "llvmpipe (LLVM)", "hardware"]) {
         context.run = async (file, probe, options) => {
@@ -1031,6 +1054,49 @@ async function shadowGraphics() {
     assert.deepStrictEqual(wineArgs.slice(-6), ["wine", ...original]);
     assert.strictEqual(pc.PULSE_SERVER, "unix:/run/player/pulse/native");
     assert.strictEqual(pc.XDG_CACHE_HOME, undefined);
+
+    for (const gpu of [true, false]) {
+        const requests = [];
+        context.run = async (file, flags, opts) => {
+            requests.push({file, flags});
+            assert.strictEqual(opts.env.LIBGL_ALWAYS_SOFTWARE, undefined);
+            return {stdout: "OpenGL renderer string: " + (gpu ? "hardware" : "llvmpipe (LLVM)") +
+                "\nOpenGL core profile version string: 3.3 Mesa"};
+        };
+        for (const system of ["nds", "ps2", "dos"]) {
+            const {env} = options(system);
+            const program = {nds: "/bin/desmume", ps2: "/bin/PCSX2", dos: "/bin/dosbox"}[system];
+            const args = ["game"];
+            const result = await emulatorGraphics(system, program, args, env, "shadow");
+            const check = requests.pop();
+            assert(check.flags.some(arg => arg.endsWith((system === "ps2" ? "virtualgl-i386" : "virtualgl") +
+                "/opt/VirtualGL/bin/glxinfo")));
+            assert.strictEqual(result.hardwareGraphics, gpu);
+            assert.strictEqual(result.command, gpu ? check.file : program);
+            assert.strictEqual(env.LIBGL_ALWAYS_SOFTWARE, gpu ? undefined : "1");
+            const expected = system === "nds" ? ["--3d-render", gpu ? "AUTOGL" : "SW", "game"] : ["game"];
+            if (gpu) expected.unshift(program);
+            assert.deepStrictEqual(args.slice(-expected.length), expected);
+            if (!gpu) assert.strictEqual(args.length, expected.length);
+        }
+        const ds = ["game"];
+        const direct = await emulatorGraphics("nds", "desmume", ds, {HOME: "/player"}, "desktop");
+        assert.strictEqual(direct.command, "desmume");
+        assert.deepStrictEqual(ds, ["--3d-render", gpu ? "AUTOGL" : "SW", "game"]);
+        assert.strictEqual(path.basename(requests.pop().file), "glxinfo");
+        const headless = {HOME: "/player", LIBGL_ALWAYS_SOFTWARE: "1"};
+        const dos = await emulatorGraphics("dos", "dosbox", ["-c", "game.exe"], headless, "headless");
+        assert.strictEqual(dos.hardwareGraphics, gpu);
+        assert.strictEqual(headless.XDG_CACHE_HOME, undefined);
+    }
+    context.run = async () => ({stdout: "OpenGL renderer string: hardware\nOpenGL core profile version string: 3.2"});
+    const oldGPU = await emulatorGraphics("ps2", "PCSX2", [], options("ps2").env, "shadow");
+    assert.strictEqual(oldGPU.hardwareGraphics, false, "GSdx requires OpenGL 3.3");
+    // A private display with no GPU devices must not try the host's display.
+    context.run = () => assert.fail("No GPU was granted to this worker");
+    const fallback = ["game"];
+    await emulatorGraphics("nds", "desmume", fallback, {LIBGL_ALWAYS_SOFTWARE: "1"}, "shadow");
+    assert.deepStrictEqual(fallback, ["--3d-render", "SW", "game"]);
 }
 
 async function dolphinStartup() {

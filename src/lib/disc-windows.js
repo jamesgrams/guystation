@@ -1,6 +1,6 @@
 "use strict";
 
-const fs = require("fs").promises;
+const {promises: fs, constants} = require("fs");
 const path = require("path");
 const os = require("os");
 const {spawn} = require("child_process");
@@ -9,6 +9,7 @@ const execFile = require("util").promisify(require("child_process").execFile);
 
 const SECTOR = 2048;
 const MIB = 1024 * 1024;
+const WINE_BOOT_TIMEOUT = 120000;
 const invalid = "This disc doesn't have a readable ISO 9660 or Joliet Windows filesystem.";
 const changed = "The disc changed. Scan the drive again.";
 const noSpace = "There isn't enough free space for this Windows disc.";
@@ -234,6 +235,23 @@ async function verifyWindowsDisc(directory, disc) {
     return root;
 }
 
+// Wine refuses to create a prefix in another user's home. The station can
+// launch as a different account from the desktop user, including under sudo.
+// Only create missing directories. Never take ownership of existing installs.
+async function ensureWinePrefix(prefix) {
+    try {
+        await fs.mkdir(prefix, {recursive: true, mode: 0o700});
+        if ((await fs.stat(prefix)).uid !== process.geteuid()) {
+            fail("The Wine folder belongs to another account. Use the account that owns it to run GuyStation.");
+        }
+        await fs.access(prefix, constants.R_OK | constants.W_OK | constants.X_OK);
+    } catch (err) {
+        if (err.userMessage) throw err;
+        if (err.code === "ENOSPC") fail("There isn't enough space for the Wine folder.");
+        fail("GuyStation couldn't create or write to the Wine folder. Check its permissions.");
+    }
+}
+
 // Never point the raw-device link (e.g. e::) at an ISO file. Wine can then
 // report the host filesystem's label instead of the CD volume's. A CD-ROM
 // drive plus the two .windows-* files gives it the original label and serial.
@@ -250,6 +268,7 @@ async function attachWindowsDisc({prefix, directory, disc, win95 = false, indexe
         catch (err) {
             if (err.code === "ENOENT") fail("Install Wine on GuyStation to use Windows game discs.");
             if (command === "wineserver") fail("Close other Wine programs and try launching the disc again.");
+            if (command === "wineboot") fail("Wine couldn't initialize the Windows installation for this disc. Check the Wine folder permissions.");
             fail("Wine couldn't configure the virtual CD drive. Check the Windows setup in GuyStation.");
         }
     };
@@ -258,12 +277,13 @@ async function attachWindowsDisc({prefix, directory, disc, win95 = false, indexe
     const mount = path.join(prefix, ".guystation-disc");
     const marker = path.relative(devices, mount);
     try {
+        await ensureWinePrefix(prefix);
         // Let Wine allocate its own real devices first, including an empty
         // drive that has a d:: entry but no d: link until media is inserted.
         try { await fs.access(registry); }
         catch (err) {
             if (err.code !== "ENOENT") throw err;
-            await wine("wineboot", ["-i"], 120000);
+            await wine("wineboot", ["-i"], WINE_BOOT_TIMEOUT);
         }
         if (win95) {
             // Only change the version in our own per-disc prefix. Repeat
@@ -411,7 +431,23 @@ async function peStrings(file) {
     if (pe < 64 || pe + 26 > data.length || data.readUInt32LE(pe) !== 0x4550 ||
         data.readUInt16LE(pe + 4) !== 0x14c || data.readUInt16LE(pe + 24) !== 0x10b) return;
     const strings = data.toString("latin1").toLowerCase();
-    return token => strings.includes("\0" + token.toLowerCase() + "\0");
+    const contains = token => strings.includes("\0" + token.toLowerCase() + "\0");
+    // A PE import has a two-byte hint before its name, not always a NUL.
+    const imports = token => strings.includes(token.toLowerCase() + "\0");
+    const legacyGui = pe + 94 <= data.length && data.readUInt16LE(pe + 20) >= 70 &&
+        data.readUInt16LE(pe + 92) === 2 && data.readUInt16LE(pe + 72) <= 4;
+    return {contains, imports, legacyGui};
+}
+
+// WinG and early GDI games often copy a fixed-size bitmap into a much
+// larger window. Keep modern renderers on their usual accelerated display.
+function legacyBitmapGame({imports, legacyGui}) {
+    const wing = ["wing32.dll", "WinGCreateDC", "WinGBitBlt"].every(imports);
+    const gdi = legacyGui && imports("gdi32.dll") && imports("winmm.dll") &&
+        ["SetDIBitsToDevice", "StretchDIBits", "CreateDIBSection"].some(imports) &&
+        ["SelectPalette", "RealizePalette", "SetDIBColorTable"].some(imports);
+    return (wing || gdi) && !["ddraw.dll", "d3dim.dll", "d3d8.dll", "d3d9.dll", "d3d10.dll", "d3d11.dll",
+        "d3d12.dll", "opengl32.dll", "vulkan-1.dll", "glide2x.dll", "glide3x.dll"].some(imports);
 }
 
 // Some CD launchers start Game.exe with a data directory as the sole
@@ -423,8 +459,9 @@ async function cdDataGame(directory) {
     const entries = await fs.readdir(root, {withFileTypes: true});
     const loader = entries.find(item => item.isFile() && /^autorun\.exe$/i.test(item.name));
     if (!loader) return;
-    const contains = await peStrings(path.join(root, loader.name));
-    if (!contains || !contains("game.exe")) return;
+    const pe = await peStrings(path.join(root, loader.name));
+    if (!pe || !pe.contains("game.exe")) return;
+    const {contains} = pe;
     const dirs = new Map(entries.filter(item => item.isDirectory()).map(item => [item.name.toLowerCase(), item.name]));
     for (const item of entries) {
         if (!item.isFile() || !/^[a-z0-9][a-z0-9 _.-]*\.dat$/i.test(item.name)) continue;
@@ -454,8 +491,12 @@ async function windowsDiscGame(directory, installed) {
         }
         if (!path.isAbsolute(installed) || !/\.exe$/i.test(installed)) return;
         const executable = path.basename(installed).toLowerCase();
-        const contains = await peStrings(installed);
-        if (!contains || !contains("d3d8.dll") || !contains("Direct3DCreate8")) return;
+        if (/^(?:setup|install|uninst|autorun|isinst|dxsetup|unwise)/.test(executable)) return;
+        const pe = await peStrings(installed);
+        if (!pe) return;
+        if (legacyBitmapGame(pe)) return {executable, scaledDepth: 24};
+        const {contains} = pe;
+        if (!directory || !contains("d3d8.dll") || !contains("Direct3DCreate8")) return;
         if (["/width", "/height", "/windowed"].every(contains)) {
             const profile = {executable, wineUseDesktopSize: true};
             // The tested DirectSound engine needs a little extra buffering.
@@ -472,14 +513,16 @@ async function windowsDiscGame(directory, installed) {
 
 // Use the resolved local filename for detection. On a Samba station the
 // configured path may belong to a different account or fall back to setup.
-async function prepareWindowsDisc({prefix, directory, entry, rom, host = process.env}) {
+async function prepareWindowsGame({prefix, directory, entry, rom, host = process.env}) {
     const profile = await windowsDiscProfile(prefix, entry.disc, rom);
     const env = await windowsDiscEnvironment(host, profile);
-    const drive = await attachWindowsDisc({...profile, directory, disc: entry.disc, host});
-    const installed = rom.name !== entry.installer && path.isAbsolute(rom.name);
-    const game = installed && !profile.indexed && await windowsDiscGame(directory, rom.location);
+    const drive = entry.disc && await attachWindowsDisc({...profile, directory, disc: entry.disc, host});
+    const installedDisc = entry.disc && path.isAbsolute(rom.name);
+    const game = rom.name !== entry.installer && !profile.indexed &&
+        await windowsDiscGame(installedDisc ? directory : null, rom.location);
+    const scaledDepth = profile.indexed ? 8 : game && !entry.wineUseDesktopSize ? game.scaledDepth : undefined;
     return {
-        env, indexed: !!profile.indexed, desktop: !!(profile.indexed || (game && game.desktop)),
+        env, indexed: !!profile.indexed, scaledDepth, desktop: !!(scaledDepth || (game && game.desktop)),
         dataPath: game && game.dataPath ? drive + game.dataPath : undefined,
         settings: {...game, ...entry}
     };
@@ -488,7 +531,8 @@ async function prepareWindowsDisc({prefix, directory, entry, rom, host = process
 // Some older games switch the physical output to 640x480 and can hang before
 // drawing its first frame. Give Wine a fullscreen, single-mode X display.
 // The host window keeps the launch tag for Home, resume and screencast input.
-async function startDiscDesktop(host, pulse = host, indexed = false) {
+async function startDiscDesktop(host, pulse = host, scaledDepth) {
+    const scaled = scaledDepth === 8 || scaledDepth === 24;
     const id = randomBytes(12).toString("hex");
     const title = "GuyStation-" + id;
     const auth = path.join(os.tmpdir(), title + ".Xauthority");
@@ -512,9 +556,9 @@ async function startDiscDesktop(host, pulse = host, indexed = false) {
     process.once("exit", stop);
     try {
         const display = await new Promise((resolve, reject) => {
-            const mode = indexed ? ["-screen", "0", "640x480x8", "-cc", "3"] :
+            const mode = scaled ? ["-screen", "0", scaledDepth === 8 ? "640x480x8" : "1024x768x24", "-cc", scaledDepth === 8 ? "3" : "4"] :
                 ["-fullscreen", "-no-host-grab", "-title", title];
-            server = spawn(indexed ? "Xvfb" : "Xephyr", ["-displayfd", "3", "-auth", auth, "-nolisten", "tcp",
+            server = spawn(scaled ? "Xvfb" : "Xephyr", ["-displayfd", "3", "-auth", auth, "-nolisten", "tcp",
                 "-noreset", ...mode], {env: host, stdio: ["ignore", "ignore", "ignore", "pipe"]});
             timer = setTimeout(() => reject(new Error("Wine display timed out")), 5000);
             server.once("error", reject);
@@ -531,13 +575,13 @@ async function startDiscDesktop(host, pulse = host, indexed = false) {
             env.PULSE_SERVER = "unix:" + path.join(pulse.PULSE_RUNTIME_PATH, "native");
         }
         const options = {env: host, timeout: 3000};
-        if (indexed) {
+        if (scaled) {
             await new Promise((resolve, reject) => {
                 presenter = spawn(path.join(defaultHelpers, "indexed-display"), [env.DISPLAY, auth, "GuyStation PC"],
                     {env: host, stdio: ["ignore", "pipe", "ignore"]});
-                timer = setTimeout(() => reject(new Error("Palette display timed out")), 5000);
+                timer = setTimeout(() => reject(new Error("Scaled display timed out")), 5000);
                 presenter.once("error", reject);
-                presenter.once("exit", () => { stop(); reject(new Error("Palette display closed")); });
+                presenter.once("exit", () => { stop(); reject(new Error("Scaled display closed")); });
                 presenter.stdout.once("data", () => resolve());
             });
             clearTimeout(timer);
@@ -577,5 +621,5 @@ async function installerEnvironment(rom, env, helpers = defaultHelpers) {
     return {...env, LD_PRELOAD: [helper, env.LD_PRELOAD].filter(Boolean).join(":")};
 }
 
-module.exports = {scanWindows, readWindows, verifyWindowsDisc, prepareWindowsDisc, attachWindowsDisc, windowsDiscProfile, windowsDiscEnvironment,
+module.exports = {WINE_BOOT_TIMEOUT, scanWindows, readWindows, ensureWinePrefix, verifyWindowsDisc, prepareWindowsGame, attachWindowsDisc, windowsDiscProfile, windowsDiscEnvironment,
     windowsDiscGame, startDiscDesktop, installerEnvironment};

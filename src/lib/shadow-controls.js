@@ -236,7 +236,7 @@ async function preparePcsxr({home, sourceHome, save}) {
     await fs.writeFile(path.join(profile, "pcsxr.cfg"), config.stringify(), {flag: "wx"});
 }
 
-async function preparePcsx2({home, sourceHome, metadata}) {
+async function preparePcsx2({home, sourceHome, metadata, hardwareGraphics}) {
     const source = path.join(sourceHome, "pcsx2/bin");
     const folder = path.join(home, "pcsx2/bin");
     const write = (name, text) => fs.writeFile(path.join(folder, name), text, {flag: "wx"});
@@ -261,7 +261,10 @@ async function preparePcsx2({home, sourceHome, metadata}) {
     inheritSettings(config.values, previous, {GSWindow: "AspectRatio FMVAspectRatioSwitch Zoom"});
     await write("inis/PCSX2_ui.ini", "AskOnBoot=disabled\nCdvdSource=ISO\n" + config.stringify());
     const graphics = readEzNativeIni("", true, " = ");
-    Object.assign(graphics.values, {Renderer: 13, extrathreads: 2}, await readShadowPreferences("ps2Graphics", source, "inis/GSdx.ini"));
+    // GSdx 12 is OpenGL hardware. Keep 13 (software) unless the 32-bit
+    // renderer probe succeeded on this private display.
+    Object.assign(graphics.values, await readShadowPreferences("ps2Graphics", source, "inis/GSdx.ini"),
+        {Renderer: hardwareGraphics ? 12 : 13, extrathreads: 2});
     await write("inis/GSdx.ini", graphics.stringify());
     const vm = readEzNativeIni("", false, "=");
     Object.assign(vm.values, await readShadowPreferences("ps2Vm", source, "inis/PCSX2_vm.ini"));

@@ -7,19 +7,19 @@ const path = require("path");
 const {pathToFileURL} = require("url");
 const {spawn, execFile} = require("child_process");
 const {promisify} = require("util");
-const {createShadowDesktop, graphicsCommand} = require("./shadow-desktop");
+const {createShadowDesktop, emulatorGraphics} = require("./shadow-desktop");
 const {prepareShadowControls, prepareShadowSpeed, createShadowControls, shadowPadKeys} = require("./shadow-controls");
 const {createSpeedControl} = require("./emulator-speed");
 const {translateEzKey} = require("./ez-bindings");
 const {readEzNativeIni} = require("./ez-config-files");
 const {inheritSettings} = require("./shadow-preferences");
-const {prepareWindowsDisc, startDiscDesktop, installerEnvironment} = require("./disc-windows");
+const {prepareWindowsGame, startDiscDesktop, installerEnvironment} = require("./disc-windows");
 const {signalWineGames, wineDisplayArgs} = require("./pc-installer");
 const run = promisify(execFile);
 const wait = promisify(setTimeout);
 
 let desktop, controls, speed, emulator, gameWindow, gamePage, paused, closing;
-let computerEnv, wineEnv, paletteDisplay;
+let computerEnv, wineEnv, scaledDisplay;
 const send = (type, data) => {
     if (process.connected) process.send({type, data}, () => {});
 };
@@ -48,7 +48,7 @@ async function close(error) {
     // Let the private wineserver flush registry changes before its namespace
     // disappears. Never signal the station's wineserver.
     if (wineEnv) await run("wineserver", ["-w"], {env: wineEnv, timeout: 2500}).catch(() => {});
-    if (paletteDisplay) await paletteDisplay.stop();
+    if (scaledDisplay) await scaledDisplay.stop();
     if (desktop) await desktop.close().catch(() => {});
     process.exit(0);
 }
@@ -179,20 +179,25 @@ async function computerOptions({system, wine, args}) {
             DOSBOX_SDL_AUTOLOCK: "false", DOSBOX_SDL_FULLRESOLUTION: "1280x720", SDL_MOUSE_RELATIVE: "0"};
     }
     const {entry, prefix, winePrefix, launchRom, directory} = wine;
-    const disc = entry.disc && await prepareWindowsDisc({prefix: winePrefix, directory, entry, rom: launchRom, host: computerEnv});
-    let env = disc ? disc.env : {...computerEnv, WINEPREFIX: prefix};
+    const game = await prepareWindowsGame({prefix: winePrefix, directory, entry, rom: launchRom, host: computerEnv});
+    let env = game.env;
     if (env.WINEPREFIX !== prefix) throw new Error("The Windows installation changed. Reopen Shadow Launch.");
-    const settings = disc ? disc.settings : entry;
-    if (disc && disc.dataPath) args.push(disc.dataPath);
+    const settings = game.settings;
+    if (game.dataPath) args.push(game.dataPath);
     args.push(...wineDisplayArgs(settings, launchRom, "1280x720"));
     if (settings.wineAudioLatencyMs) env.PULSE_LATENCY_MSEC = String(settings.wineAudioLatencyMs);
-    if (disc) env = await installerEnvironment(launchRom, env);
+    if (entry.disc) env = await installerEnvironment(launchRom, env);
     // Xvfb already provides the single video mode that older 3D games need.
-    // Only indexed games need the extra 256-color display and presenter.
-    if (disc && disc.indexed) {
-        paletteDisplay = await startDiscDesktop(env, env, true);
-        env = paletteDisplay.env;
-        delete env.GUYSTATION_VIRTUALGL;
+    // Fixed-size games need a second, smaller display and a scaled presenter.
+    if (game.scaledDepth) {
+        try {
+            scaledDisplay = await startDiscDesktop(env, env, game.scaledDepth);
+            env = scaledDisplay.env;
+            delete env.GUYSTATION_VIRTUALGL;
+        } catch (err) {
+            if (game.indexed) throw err;
+            console.warn("PC compatibility display unavailable:", err.message);
+        }
     }
     wineEnv = env;
     return env;
@@ -202,7 +207,6 @@ async function launchEmulator(spec) {
     const {metadata, system, args} = spec;
     const computer = system === "pc" || system === "dos";
     const env = computer ? await computerOptions(spec) : {...desktop.env};
-    await prepareShadowControls({...spec, home: env.HOME, env});
     if (system === "ps2") args.push("--nogui");
     if (system === "ps1") {
         const directory = await fs.mkdtemp(path.join(env.HOME, "ps1-"));
@@ -225,12 +229,13 @@ async function launchEmulator(spec) {
         env.LD_LIBRARY_PATH = path.resolve(__dirname, "../../node_modules/.guystation");
         env.LD_PRELOAD = "libguystation-fceux.so";
     }
+    const {command, hardwareGraphics} = await emulatorGraphics(system, metadata.command, args, env, "shadow");
+    await prepareShadowControls({...spec, home: env.HOME, env, hardwareGraphics});
     const plan = await prepareShadowSpeed(system, env.HOME).catch(err => console.warn("Speed Up unavailable:", err.message));
     if (plan) speed = createSpeedControl(plan, {
         shadow: true, env: desktop.env, holdKey: plan.modifier ? undefined : controls.holdKey, focused: () => !closing && !paused && running(),
         publish: state => send("speed", state)
     });
-    const command = await graphicsCommand(system, metadata.command, args, env);
     if (closing) return;
     emulator = spawn(command, args, {env, cwd: computer ? path.dirname(spec.rom) : undefined, stdio: "ignore"});
 }
@@ -245,11 +250,12 @@ async function waitForGame(spec) {
         if (steam && !gameWindow) return close(new Error("This Steam game could not start on the private display. Try the regular launcher."));
         close(code || signal ? new Error("The shadow game exited unexpectedly (" + (signal || "code " + code) + ").") : null);
     });
-    for (let i = 0; i < 100 && !closing; i++) {
+    const attempts = 100 + (spec.wine && spec.wine.bootTimeout || 0) / 150;
+    for (let i = 0; i < attempts && !closing; i++) {
         await wait(150);
         if (spec.system === "dos" || spec.system === "pc") {
-            if (paletteDisplay) {
-                // The palette presenter exists before Wine has even booted.
+            if (scaledDisplay) {
+                // The presenter exists before Wine has even booted.
                 // Wait for a real window on the nested display before pausing.
                 const guest = await run("wmctrl", ["-l"], {env: wineEnv, timeout: 2000}).catch(() => null);
                 if (!guest || !guest.stdout.trim()) continue;

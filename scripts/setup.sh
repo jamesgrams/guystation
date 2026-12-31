@@ -260,8 +260,6 @@ rm ./libfaudio0_19.07-0~bionic_i386.deb
 sudo apt install -y --install-recommends winehq-stable
 sudo apt install -y --no-install-recommends fluidsynth timgm6mb-soundfont
 sudo apt install -y --no-install-recommends libsdl2-dev libxtst-dev libxfixes-dev gcc-mingw-w64-i686 patch xz-utils
-# Keep existing games, saves and Wine settings when re-running setup.
-sudo mkdir -p "$HOME/.wine"
 
 # Return to the home directory
 cd ~

@@ -13,7 +13,7 @@ const fsExtra = require('fs-extra');
 const { findLaunchRom, selectSaveLink, readMetadataFile, updateMetadataFile, emulatorArguments,
     restoreCitraMetadata, ensureVbamSaveOverrides } = require("./lib/game-files");
 const { createShadowSession, shadowComputer } = require("./lib/shadow-session");
-const {graphicsCommand} = require("./lib/shadow-desktop");
+const {graphicsCommand, emulatorGraphics} = require("./lib/shadow-desktop");
 const {createSpeedControl, configureSpeed, citraSpeedAvailable} = require("./lib/emulator-speed");
 const saveHistory = require("./lib/save-history");
 const quickResume = require("./lib/quick-resume");
@@ -22,7 +22,7 @@ const {createMediaPreviews} = require("./lib/media-previews");
 const {preparePcInstaller, signalWineGames, wineDisplayArgs} = require("./lib/pc-installer");
 const {startWineMidi} = require("./lib/pc-audio");
 const {createDiscImporter, rollbackDisc, interrupted: interruptedDisc, message: discMessage} = require("./lib/disc-import");
-const {prepareWindowsDisc, startDiscDesktop, installerEnvironment} = require("./lib/disc-windows");
+const {ensureWinePrefix, prepareWindowsGame, startDiscDesktop, installerEnvironment} = require("./lib/disc-windows");
 const {createPipVideo} = require("./lib/pip-video");
 const {createSwitch2Stream} = require("./lib/switch2-stream");
 const {createTvRemoteRouter, controlBrowserMedia, navigationKeys, remoteGameKeyArgs, remotePointerWindow} = require("./lib/tv-remotes");
@@ -4070,6 +4070,11 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
     // Restart unless restart is false, we have a current emulator, and we are playing the game we selected
     let activateTries = STARTUP_ACTIVATE_TRIES;
     if( !isBeingPlayed(system, game, parents) || restart || !currentEmulator ) {
+        // Disc games prepare their own selected prefix when mounting the CD.
+        if( system === SYSTEM_PC && !(gameDictEntry && gameDictEntry.disc) ) {
+            try { await ensureWinePrefix(WINE_PREFIX); }
+            catch(err) { return err.userMessage; }
+        }
         let ps1LaunchDir, ps1Discs;
         if( system === SYSTEM_PS1 && !noGame ) {
             try {
@@ -4093,12 +4098,12 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
         }
         properEmulatorResolution = null;
 
-        let discLaunch;
-        if( gameDictEntry && gameDictEntry.disc && system === SYSTEM_PC ) {
+        let pcLaunch;
+        if( system === SYSTEM_PC && !noGame ) {
             try {
-                discLaunch = await prepareWindowsDisc({prefix: WINE_PREFIX, directory: generateGameDir(system, game, parents),
+                pcLaunch = await prepareWindowsGame({prefix: WINE_PREFIX, directory: generateGameDir(system, game, parents),
                     entry: gameDictEntry, rom: launchRom});
-            } catch(err) { return err.userMessage || "Could not attach the saved CD in Wine. Check the game files and Wine settings."; }
+            } catch(err) { return err.userMessage || "Could not prepare this game in Wine. Check the game files and Wine settings."; }
         }
 
         let command = catalog[system].command;
@@ -4152,7 +4157,7 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
             generateScreenshotsDir(system, game, CURRENT_SAVE_DIR, parents, view));
 
         let env = process.env;
-        if( system === SYSTEM_PC ) env = discLaunch ? discLaunch.env : {...env, WINEPREFIX: WINE_PREFIX};
+        if( system === SYSTEM_PC ) env = pcLaunch ? pcLaunch.env : {...env, WINEPREFIX: WINE_PREFIX};
         if( system === SYSTEM_DOS || (system === SYSTEM_PC && !noGame) ) {
             env = { ...env, GUYSTATION_GAME_WINDOW: process.pid + "-" + Date.now() };
         }
@@ -4238,27 +4243,33 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
                 }
             }
             const options = {detached: true, stdio: 'ignore', env};
+            if( !noGame && (system === SYSTEM_NDS || (headlessSession && [SYSTEM_DOS, SYSTEM_PS2].includes(system))) ) {
+                // A successful VirtualGL probe clears the software override for this game only.
+                options.env = {...env};
+                const graphics = await emulatorGraphics(system, command, arguments, options.env, headlessSession ? "headless" : "desktop");
+                command = graphics.command;
+            }
             if( system === SYSTEM_PC ) {
-                if( discLaunch && discLaunch.dataPath ) arguments.push(discLaunch.dataPath);
-                const settings = discLaunch ? discLaunch.settings : gameDictEntry;
+                if( pcLaunch && pcLaunch.dataPath ) arguments.push(pcLaunch.dataPath);
+                const settings = pcLaunch ? pcLaunch.settings : gameDictEntry;
                 if( launchRom ) arguments.push(...wineDisplayArgs(settings, launchRom, properResolution));
                 if( settings && settings.wineAudioLatencyMs && !env.PULSE_LATENCY_MSEC ) {
                     options.env = {...env, PULSE_LATENCY_MSEC: String(settings.wineAudioLatencyMs)};
                 }
                 if( gameDictEntry && gameDictEntry.disc ) options.env = await installerEnvironment(launchRom, options.env);
-                if( discLaunch && discLaunch.desktop ) {
+                if( pcLaunch && pcLaunch.desktop ) {
                     // Older installations may not yet have Xephyr. Wine can
                     // still run directly on displays that accept the mode.
-                    discDesktop = await startDiscDesktop(options.env, pulseMuteOptions().env, discLaunch.indexed).catch(err =>
+                    discDesktop = await startDiscDesktop(options.env, pulseMuteOptions().env, pcLaunch.scaledDepth).catch(err =>
                         console.warn("PC compatibility display unavailable:", err.message));
-                    if( !discDesktop && discLaunch.indexed ) {
+                    if( !discDesktop && pcLaunch.indexed ) {
                         stopLaunchCover();
                         if( restoreControls ) await restoreControls();
                         return "Couldn't open a 256-color display. Check that Xvfb and Openbox are installed on GuyStation.";
                     }
                     if( discDesktop ) {
                         options.env = discDesktop.env;
-                        if( !discLaunch.indexed ) command = await graphicsCommand(system, command, arguments, options.env,
+                        if( !pcLaunch.scaledDepth ) command = await graphicsCommand(system, command, arguments, options.env,
                             path.resolve("node_modules/.guystation/virtualgl"));
                     }
                 }

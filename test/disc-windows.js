@@ -5,7 +5,7 @@ const fs = require("fs-extra");
 const path = require("path");
 const os = require("os");
 const execFile = require("util").promisify(require("child_process").execFile);
-const {scanWindows, readWindows, prepareWindowsDisc, attachWindowsDisc, windowsDiscProfile, windowsDiscEnvironment, windowsDiscGame,
+const {scanWindows, readWindows, ensureWinePrefix, prepareWindowsGame, attachWindowsDisc, windowsDiscProfile, windowsDiscEnvironment, windowsDiscGame,
     startDiscDesktop, installerEnvironment} = require("../src/lib/disc-windows");
 
 // Run the optional Wine check as a normal user under Xvfb:
@@ -57,36 +57,81 @@ async function wineCheck(root, directory, entry) {
         await explicit.stop();
     }
 
-    const palette = await startDiscDesktop(host, pulse, true);
-    try {
-        assert.notStrictEqual(palette.env.DISPLAY, host.DISPLAY);
-        assert.strictEqual((await fs.stat(palette.env.XAUTHORITY)).mode & 0o777, 0o600);
-        const guest = {env: {...palette.env, LC_ALL: "C"}};
-        const {stdout} = await execFile("xwininfo", ["-root"], guest);
-        assert.match(stdout, /Width: 640$/m);
-        assert.match(stdout, /Height: 480$/m);
-        assert.match(stdout, /Depth: 8$/m);
-        assert.match(stdout, /Visual Class: PseudoColor$/m);
-        assert((await execFile("wmctrl", ["-m"], guest)).stdout.includes("Openbox"));
-        const window = (await execFile("xdotool", ["search", "--onlyvisible", "--name", "^GuyStation PC$"], {env: host})).stdout.trim();
-        assert.match(window, /^\d+$/);
-        const pid = (await execFile("xdotool", ["getwindowpid", window], {env: host})).stdout.trim();
-        assert.match(pid, /^[1-9]\d*$/);
-        const vars = (await fs.readFile("/proc/" + pid + "/environ", "utf8")).split("\0");
-        assert(vars.includes("GUYSTATION_GAME_WINDOW=" + host.GUYSTATION_GAME_WINDOW));
-    } finally {
-        await palette.stop();
+    for (const [depth, width, height, visual] of [[8, 640, 480, "PseudoColor"], [24, 1024, 768, "TrueColor"]]) {
+        const display = await startDiscDesktop(host, pulse, depth);
+        try {
+            assert.notStrictEqual(display.env.DISPLAY, host.DISPLAY);
+            assert.strictEqual((await fs.stat(display.env.XAUTHORITY)).mode & 0o777, 0o600);
+            const guest = {env: {...display.env, LC_ALL: "C"}};
+            const {stdout} = await execFile("xwininfo", ["-root"], guest);
+            for (const [key, value] of Object.entries({Width: width, Height: height, Depth: depth, "Visual Class": visual})) {
+                assert.match(stdout, new RegExp(key + ": " + value + "$", "m"));
+            }
+            assert((await execFile("wmctrl", ["-m"], guest)).stdout.includes("Openbox"));
+            const window = (await execFile("xdotool", ["search", "--onlyvisible", "--name", "^GuyStation PC$"], {env: host})).stdout.trim();
+            assert.match(window, /^\d+$/);
+            const pid = (await execFile("xdotool", ["getwindowpid", window], {env: host})).stdout.trim();
+            assert.match(pid, /^[1-9]\d*$/);
+            const vars = (await fs.readFile("/proc/" + pid + "/environ", "utf8")).split("\0");
+            assert(vars.includes("GUYSTATION_GAME_WINDOW=" + host.GUYSTATION_GAME_WINDOW));
+            if (depth === 24) await checkScaledPointer(root, host, window, guest);
+        } finally {
+            await display.stop();
+        }
+        assert(!await fs.pathExists(display.env.XAUTHORITY));
     }
-    assert(!await fs.pathExists(palette.env.XAUTHORITY));
+}
+
+async function checkScaledPointer(root, host, window, guest) {
+    // Draw fixed-size pictures without involving Wine or a window manager.
+    const bitmap = path.join(root, "game.xbm");
+    async function draw(width, height) {
+        const border = ("0x00,".repeat(16) + "\n").repeat(8 * (768 - height) / 2);
+        const side = "0x00,".repeat((1024 - width) / 16) + "\n";
+        const row = side + ("0xff,".repeat(10) + "\n").repeat(width / 80) + side;
+        await fs.writeFile(bitmap, "#define game_width 1024\n#define game_height 768\nstatic unsigned char game_bits[] = {\n" +
+            border + row.repeat(height) + border + "};\n");
+        await execFile("xsetroot", ["-fg", "red", "-bg", "black", "-bitmap", bitmap], guest);
+    }
+    const mouse = async (...args) => (await execFile("xdotool", args, {env: host})).stdout;
+    await mouse("windowfocus", window);
+    const size = await mouse("getwindowgeometry", "--shell", window);
+    const w = Number(size.match(/WIDTH=(\d+)/)[1]), h = Number(size.match(/HEIGHT=(\d+)/)[1]);
+    const left = Math.max(0, Math.floor((w - h * 4 / 3) / 2));
+    const top = Math.max(0, Math.floor((h - w * 3 / 4) / 2));
+    async function checkCorner(x, y) {
+        let position;
+        for (let i = 0; i < 40; ++i) {
+            await new Promise(resolve => setTimeout(resolve, 75));
+            position = (await execFile("xdotool", ["getmouselocation"], guest)).stdout;
+            const match = position.match(/x:(\d+) y:(\d+)/);
+            if (match && Math.abs(match[1] - x) < 10 && Math.abs(match[2] - y) < 10) return;
+        }
+        assert.fail("Expected the guest pointer near " + x + "," + y + ", got " + position);
+    }
+    await mouse("mousemove", "--window", window, String(left + 2), String(top + 2));
+    await checkCorner(0, 0);
+    await draw(640, 480);
+    await checkCorner(192, 144);
+    await execFile("xsetroot", ["-solid", "black"], guest);
+    await new Promise(resolve => setTimeout(resolve, 550));
+    await checkCorner(192, 144); // Don't zoom out during a fade.
+    await draw(800, 600);
+    await checkCorner(112, 84);
+    await execFile("xsetroot", ["-mod", "2", "2"], guest);
+    await checkCorner(0, 0);
 }
 
 function pe32(...strings) {
-    const data = Buffer.alloc(128);
+    const data = Buffer.alloc(312);
     data.write("MZ");
     data.writeUInt32LE(64, 0x3c);
     data.write("PE", 64);
     data.writeUInt16LE(0x14c, 68);
+    data.writeUInt16LE(224, 84);
     data.writeUInt16LE(0x10b, 88);
+    data.writeUInt16LE(4, 136); // Windows 4.0 GUI
+    data.writeUInt16LE(2, 156);
     return Buffer.concat([data, Buffer.from(strings.join("\0") + "\0")]);
 }
 
@@ -130,7 +175,7 @@ async function checkGameProfiles(root, moved, drive, winePrefix, entry) {
     await fs.ensureDir(path.join(legacyDisc.prefix, "dosdevices"));
     await fs.outputFile(path.join(legacyDisc.prefix, "system.reg"), "#arch=win32\n");
     await fs.outputFile(path.join(legacyDisc.prefix, ".guystation-win95"), "");
-    const book = overrides => prepareWindowsDisc({prefix: winePrefix, directory: moved, entry: {...entry, ...overrides},
+    const book = overrides => prepareWindowsGame({prefix: winePrefix, directory: moved, entry: {...entry, ...overrides},
         rom: {name: installedBook, location: installedBook}});
     assert.strictEqual((await book({})).settings.wineAudioLatencyMs, undefined);
     assert.strictEqual((await book({wineAudioLatencyMs: 75})).settings.wineAudioLatencyMs, 75);
@@ -163,7 +208,7 @@ async function checkGameProfiles(root, moved, drive, winePrefix, entry) {
     assert.strictEqual(host.WINEARCH, undefined);
 
     const disc = path.join(moved, "disc");
-    const launch = (file, overrides = {}) => prepareWindowsDisc({
+    const launch = (file, overrides = {}) => prepareWindowsGame({
         prefix: winePrefix, directory: moved, entry: {...entry, ...overrides},
         rom: {name: "/home/other-player/" + path.basename(file), location: file}
     });
@@ -217,6 +262,31 @@ async function checkGameProfiles(root, moved, drive, winePrefix, entry) {
     assert.strictEqual(installer.settings.wineUseDesktopSize, undefined, "Never pass game arguments to setup");
     await fs.outputFile(racer, Buffer.from("\0" + options.concat(sound).join("\0") + "\0"));
     assert.strictEqual(await windowsDiscGame(moved, racer), undefined, "Reject text disguised as an executable");
+
+    const bitmap = path.join(root, "installed", "Art.exe");
+    const wing = ["WING32.DLL", "WinGCreateDC", "WinGCreateBitmap", "WinGBitBlt"];
+    const gdi = ["GDI32.dll", "WINMM.dll", "\x01\x02CreateDIBSection", "SelectPalette"];
+    const portable = (overrides = {}) => prepareWindowsGame({prefix: winePrefix, entry: overrides,
+        rom: {name: "Art.exe", location: bitmap}});
+    await fs.outputFile(bitmap, pe32(...wing));
+    const scaled = await launch(bitmap);
+    assert(scaled.desktop && !scaled.indexed);
+    assert.strictEqual(scaled.scaledDepth, 24);
+    assert.strictEqual((await portable()).scaledDepth, 24, "Direct EXEs use the same display as disc installs");
+    assert(!(await portable({installer: "Art.exe"})).desktop);
+    assert(!(await portable({wineUseDesktopSize: true})).desktop);
+    await fs.outputFile(path.join(root, "installed", "SETUP.EXE"), pe32(...wing));
+    assert.strictEqual(await windowsDiscGame(moved, path.join(root, "installed", "SETUP.EXE")), undefined);
+    await fs.outputFile(bitmap, pe32(...gdi));
+    assert.strictEqual((await portable()).scaledDepth, 24, "Recognize palette-based GDI without WinG");
+    for (const driver of ["DDRAW.DLL", "D3D8.dll", "OPENGL32.dll", "d3d11.dll"]) {
+        await fs.outputFile(bitmap, pe32(...wing, ...gdi, driver));
+        assert(!(await portable()).desktop, "Don't force a software display for " + driver);
+    }
+    const recent = pe32(...gdi);
+    recent.writeUInt16LE(6, 136);
+    await fs.outputFile(bitmap, recent);
+    assert(!(await portable()).desktop, "Modern GUI programs may use the same bitmap functions");
 }
 
 async function run() {
@@ -232,6 +302,24 @@ async function run() {
     data.write("starts here");
     data.write("ends here", data.length - 9);
     try {
+        // A direct EXE or winecfg may be the first action on this host.
+        const ordinary = path.join(root, "new home", ".wine");
+        await ensureWinePrefix(ordinary);
+        assert.strictEqual((await fs.stat(ordinary)).mode & 0o777, 0o700);
+        const existing = path.join(root, "existing");
+        await fs.mkdir(existing, {mode: 0o750});
+        const previous = await fs.stat(existing);
+        await ensureWinePrefix(existing);
+        assert.strictEqual((await fs.stat(existing)).mode, previous.mode);
+        const occupied = path.join(root, "file");
+        await fs.writeFile(occupied, "keep");
+        await assert.rejects(ensureWinePrefix(occupied), /Wine folder/);
+        assert.strictEqual(await fs.readFile(occupied, "utf8"), "keep");
+        if (process.geteuid() !== 0) {
+            const locked = path.join(root, "read only");
+            await fs.mkdir(locked, {mode: 0o500});
+            await assert.rejects(ensureWinePrefix(locked), /permissions/);
+        }
         await fs.outputFile(path.join(source, "install", "Setup.exe"), "MZ");
         await fs.outputFile(path.join(source, "install", "game data", "François.BIN"), data);
         await fs.outputFile(path.join(source, "support", "Setup.exe"), Buffer.alloc(1000));
@@ -335,6 +423,21 @@ async function run() {
         await fs.writeFile(path.join(root, "wineserver"), '#!/bin/sh\ntest "$1" = "-w"\n', {mode: 0o700});
         await fs.writeFile(path.join(root, "wine"), '#!/bin/sh\necho "$*" > "$WINEPREFIX/command"\n', {mode: 0o700});
         process.env.PATH = root;
+        // Wine refuses to create a missing prefix if its parent belongs to
+        // another user, as on a station started through sudo.
+        const fresh = path.join(root, "new Win95 prefix");
+        await fs.writeFile(path.join(root, "wineboot"), `#!/bin/sh
+set -e
+test -d "$WINEPREFIX" && test "$WINEARCH" = win32 || exit 1
+/bin/mkdir "$WINEPREFIX/dosdevices"
+echo '#arch=win32' > "$WINEPREFIX/system.reg"
+`, {mode: 0o700});
+        await fs.writeFile(path.join(root, "winecfg"), '#!/bin/sh\ntest "$2" = win95\n', {mode: 0o700});
+        const firstLaunch = () => attachWindowsDisc({prefix: fresh, directory, disc: entry.disc, win95: true});
+        assert.strictEqual(await firstLaunch(), "D:");
+        assert.strictEqual((await fs.stat(fresh)).mode & 0o777, 0o700);
+        assert.strictEqual(await fs.realpath(path.join(fresh, "dosdevices/d:")), path.join(directory, "disc"));
+        assert.strictEqual(await firstLaunch(), "D:", "An existing installation should not be initialized again");
         const attach = location => attachWindowsDisc({prefix, directory: location, disc: entry.disc});
         assert.strictEqual(await attach(directory), "G:");
         assert((await fs.readFile(path.join(prefix, "command"), "utf8")).includes("/v g: /t REG_SZ /d cdrom /f /reg:64"));

@@ -6495,7 +6495,9 @@ function openShadowLaunch(row, automatic, {deviceReply, managedGame} = {}) {
         }
         status.textContent = (guest ? "Joining " : resumeOnly ? "Resuming " : "Starting ") + title + "…";
         var attempt = ++request;
-        timeout = setTimeout(() => fail("Shadow Launch did not respond"), 45000);
+        // The server allows extra time for Wine's first setup on this station.
+        var firstLaunch = target.system === "pc" && !resumeOnly && !guest;
+        timeout = setTimeout(() => fail("Shadow Launch did not respond"), firstLaunch ? 180000 : 45000);
         // A reload can happen before the game has a window. Store the token
         // now, but keep Cancel available until the server accepts the launch.
         if( !guest ) storeShadowSession(target);

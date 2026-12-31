@@ -117,6 +117,13 @@ async function profiles() {
                 await fs.outputFile(path.join(sourceHome, "pcsx2/bin/inis/PCSX2_ui.ini"),
                     "[Folders]\nMemoryCards=/old/save\n[Filenames]\nBIOS=selected.bin\n");
                 await fs.outputFile(path.join(sourceHome, "pcsx2/bin/bios/selected.bin"), "test");
+                const gs = "pcsx2/bin/inis/GSdx.ini";
+                await fs.outputFile(path.join(sourceHome, gs), "Renderer = 12\ninterlace = 2\n");
+                const accelerated = path.join(root, "hardware");
+                await prepareShadowControls({...options, home: accelerated, hardwareGraphics: true});
+                const graphics = await fs.readFile(path.join(accelerated, gs), "utf8");
+                assert.match(graphics, /^Renderer = 12$/m);
+                assert.match(graphics, /^interlace = 2$/m);
             }
             await prepareShadowControls(options);
         }
@@ -213,6 +220,7 @@ async function profiles() {
         assert.strictEqual(await fs.readlink(path.join(home, "pcsx2/bin/bios/selected.bin")),
             path.join(sourceHome, "pcsx2/bin/bios/selected.bin"));
         assert(!read("pcsx2/bin/inis/PCSX2_ui.ini").includes("/old/save"));
+        assert.match(read("pcsx2/bin/inis/GSdx.ini"), /^Renderer = 13$/m, "Use software without a verified GPU");
         const keys = read("pcsx2/bin/inis/OnePAD2.ini").split("\n");
         assert.strictEqual(keys[0], "first_time_wizard = 0");
         assert.strictEqual(keys[6], "uid[1] = 0");
