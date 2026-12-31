@@ -46,7 +46,7 @@ If Android pauses a local video when you lock the phone, tap **Play** on the loc
 
 ## Messages
 
-Open **Cocoa → More → Messages** and hold **Walkie Talkie** to speak to everyone connected. If Android asks for microphone access, allow it, then hold again. Start talking when the button turns red. Release to stop.
+Open **Cocoa → More → Messages** and hold **Walkie Talkie** to speak to connected listeners. If Android asks for microphone access, allow it, then hold again. Start talking when the button turns red. Release to stop. Incoming speech plays automatically. To turn it off on this device, uncheck **Power Options → Settings → Browser → Receive Walkie Talkie** and tap **Update**.
 
 If you previously denied access, open **Android Settings → Apps → GuyStation → Permissions → Microphone** and allow access while using the app. Check that **Microphone access** is also enabled in Android’s Quick Settings.
 
@@ -72,7 +72,7 @@ Keep GuyStation open in the foreground. The phone decodes the selected file and 
 
 ### YouTube
 
-In YouTube, tap **Share → GuyStation**. The station plays the link in picture-in-picture using the same game mute setting as the PWA. You can keep using your phone. This works independently of **Receive YouTube**, which enables YouTube’s own Cast button.
+In YouTube, tap **Share → GuyStation**. Picture in Picture opens with the link filled in. Choose a destination under **PiP To**, set the audio options and tap **Apply** to begin playback. Use the expand button for fullscreen. If you’re in a viewer or editing a form, return to the menu to see the shared link. This works independently of **Receive YouTube**, which enables YouTube’s own Cast button.
 
 ## App updates
 

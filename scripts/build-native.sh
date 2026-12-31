@@ -12,6 +12,22 @@ mv "$out/idle-cursor.tmp" "$out/idle-cursor"
 cc -O2 -shared -fPIC src/lib/fceux-display.c -o "$out/libguystation-fceux.so.tmp" -ldl -lX11 -lXinerama -lXrandr
 mv "$out/libguystation-fceux.so.tmp" "$out/libguystation-fceux.so"
 
+# Wine starts both 64-bit and 32-bit processes for legacy InstallShield CDs.
+# The dynamic loader selects the correct library through its $LIB token.
+if [ "$(uname -m)" = x86_64 ]; then
+    for arch in x86_64 i386; do
+        bits=64
+        if [ "$arch" = i386 ]; then bits=32; fi
+        dest="$out/lib/$arch-linux-gnu"
+        mkdir -p "$dest"
+        if cc -m"$bits" -O2 -shared -fPIC src/lib/installer-memory.c -o "$dest/installer-memory.so.tmp" -ldl; then
+            mv "$dest/installer-memory.so.tmp" "$dest/installer-memory.so"
+        else
+            echo "Install gcc-multilib for $bits-bit InstallShield compatibility." >&2
+        fi
+    done
+fi
+
 # Use the headers shipped with the running Node installation.
 headers=$(node -p 'require("path").resolve(process.execPath, "../../include/node")')
 cc -O2 -shared -fPIC -I"$headers" -I/usr/include/node src/lib/screencast-pointer.c \

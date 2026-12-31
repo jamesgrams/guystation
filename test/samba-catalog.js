@@ -146,7 +146,7 @@ function checkMenuAfterStorageEdit() {
     const storage = {steam: {games: {"100": {game: "100", title: "Storage only", lastLaunched: 2}}}};
     const menu = vm.createContext({XMLHttpRequest, socket: null, sambaUrl: "storage", window: {location: new URL("http://player")},
         systemsDict: player, systemsDictHash: "player-initial", fullscreenPip: true, redraw: noop, alertSuccess: noop,
-        endRequest: noop, closeModal: noop, RECENT_LIMIT: 20});
+        endRequest: noop, closeModal: noop, updateTVGame: noop, RECENT_LIMIT: 20});
     for( const name of ["makeRequest", "changeSave", "standardSuccess", "getRecentGames"] ) {
         vm.runInContext(code.match(new RegExp("^function " + name + "\\([^]*?^\\}", "m"))[0], menu);
     }
@@ -230,7 +230,7 @@ async function checkLocalCatalog() {
     const catalog = vm.createContext({
         systemsDict: {},
         players: new (require("../src/lib/players"))(),
-        fsExtra, readMetadataFile, generateGameDir: directory, sambaOn: false, MEDIA: "media", METADATA_FILENAME: "metadata.json",
+        fsExtra, readMetadataFile, generateGameDir: directory, sambaOn: false, MEDIA: "media", SYSTEM_PC: "pc", METADATA_FILENAME: "metadata.json",
         SEPARATOR: path.sep, desktopHome: root, eligibleMediaVideo: async () => false,
         generateGameMetaDataLocation: (...args) => path.join(directory(...args), "metadata.json"),
         console: {warn: (...args) => warnings.push(args)}, fetchGameData() {},

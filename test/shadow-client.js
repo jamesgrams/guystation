@@ -565,19 +565,22 @@ async function checkSharedQuit(page, events) {
     assert.deepStrictEqual((await events()).slice(first), [quit]);
     await page.evaluate(() => {
         closeModal(true);
-        makeRequest = originalRequest;
         localStorage.guystationShadowMode = "true";
     });
     await page.waitForFunction(() => !disableMenuControls);
     await snapshot(["second", "third"]);
     await page.evaluate(() => {
-        quitMenuShortcut(true, "second");
-        if (document.querySelector(".modal")) throw new Error("Stale Home hold was redirected");
-        quitMenuShortcut(true, shadowQuitKey());
-        click(".modal #are-you-sure button:last-child");
+        quitMenuShortcut(true);
+    });
+    assert.deepStrictEqual(await page.$$eval(".modal #shadow-games-form [data-quit-id]", buttons =>
+        buttons.map(button => button.dataset.quitId)), ["second", "third"]);
+    assert.strictEqual(await page.$(".modal #are-you-sure"), null);
+    assert.deepStrictEqual((await events()).slice(first), [quit], "Opening the manager should not send a quit request");
+    await page.evaluate(() => {
+        closeModal(true);
+        makeRequest = originalRequest;
         localStorage.removeItem("guystationShadowMode");
     });
-    assert.deepStrictEqual((await events()).slice(first), [quit, quit]);
     await page.waitForFunction(() => !disableMenuControls);
     // The player token should be dropped only when its own game ends.
     await page.evaluate(() => rememberShadowSession({

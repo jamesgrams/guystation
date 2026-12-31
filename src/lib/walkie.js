@@ -6,6 +6,15 @@ module.exports = function registerWalkie(io) {
     const listeners = new Set();
     let speaker;
 
+    function hasAudience(socket) {
+        return listeners.size > (listeners.has(socket) ? 1 : 0);
+    }
+
+    function unsubscribe(socket) {
+        listeners.delete(socket);
+        if (speaker && !hasAudience(speaker.socket)) finish(speaker, "No other devices are listening.");
+    }
+
     function finish(current, error) {
         if (speaker !== current) return;
         speaker = null;
@@ -17,20 +26,25 @@ module.exports = function registerWalkie(io) {
     }
 
     io.on("connection", socket => {
-        socket.on("walkie-listen", () => {
+        let registered = false;
+        socket.on("walkie-listen", enabled => {
+            registered = true;
+            // Older menus send no argument. Opting out of incoming speech
+            // still allows the user to hold the button to speak.
+            if (enabled === false) return unsubscribe(socket);
             if (listeners.has(socket)) return;
             listeners.add(socket);
-            if (speaker) socket.emit("walkie-speaking", speaker.name);
+            if (speaker && speaker.socket !== socket) socket.emit("walkie-speaking", speaker.name);
         });
         socket.on("walkie-start", (request, reply) => {
             if (typeof reply !== "function") return;
             const {id, name} = request || {};
-            if (!listeners.has(socket) || typeof id !== "string" || !/^[a-f0-9]{16}$/.test(id) ||
+            if (!registered || typeof id !== "string" || !/^[a-f0-9]{16}$/.test(id) ||
                 typeof name !== "string" || !name.trim() || name.length > 64 || /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(name)) {
                 return reply("Couldn’t start Walkie Talkie.");
             }
             if (speaker) return reply("Someone else is talking. Try again when they finish.");
-            if (listeners.size < 2) return reply("Open GuyStation on another device to hear you.");
+            if (!hasAudience(socket)) return reply("No other devices are listening. Check Receive Walkie Talkie on the other device.");
             const now = Date.now();
             const current = speaker = {socket, id, name: name.trim(), last: now, frames: 8};
             current.watchdog = setInterval(() => {
@@ -59,10 +73,8 @@ module.exports = function registerWalkie(io) {
             if (speaker && speaker.socket === socket && speaker.id === id) finish(speaker);
         });
         socket.on("disconnect", () => {
-            listeners.delete(socket);
-            if (!speaker) return;
-            if (speaker.socket === socket) finish(speaker);
-            else if (listeners.size < 2) finish(speaker, "No other devices are listening.");
+            if (speaker && speaker.socket === socket) finish(speaker);
+            unsubscribe(socket);
         });
     });
 };

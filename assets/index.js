@@ -978,6 +978,10 @@ function load() {
         if( event.key === "guystationRequireManualQuit" || event.key === null ) {
             syncSettingsCheckbox("require-manual-quit", requireManualQuitBeforeSwitching());
         }
+        if( event.key === "guystationReceiveWalkieTalkie" || event.key === null ) {
+            syncSettingsCheckbox("receive-walkie-talkie", window.localStorage.guystationReceiveWalkieTalkie !== "false");
+            if( window.walkie ) window.walkie.syncListening();
+        }
         if( event.key === "guystationRemoteMode" || event.key === null ) {
             syncSettingsCheckbox("remote-mode-checkbox", window.localStorage.guystationRemoteMode === "true");
         }
@@ -1129,6 +1133,15 @@ function load() {
             else if( !shadowViewer ) rejoinPausedShadow();
         });
 
+        // Wait for the menu and PiP destination picker before handling a PWA share.
+        if( urlParams.has("share_url") || urlParams.has("share_text") || urlParams.has("share_title") ) {
+            const page = new URL(window.location.href);
+            for( const key of ["share_url", "share_text", "share_title"] ) page.searchParams.delete(key);
+            window.history.replaceState(window.history.state, "", page);
+            sharePictureInPicture(urlParams.get("share_url"), urlParams.get("share_text"), urlParams.get("share_title"));
+        }
+        showPendingPipShare();
+
         setTimeout( function() {
        	    document.querySelector("#search").setAttribute("tabindex", "0");
         }, TABINDEX_TIMEOUT );
@@ -1139,22 +1152,6 @@ function load() {
         setInterval( function() {
             screen.orientation.lock("portrait");
         }, 5000 );
-    }
-
-    if( urlParams.has("share_url") || urlParams.has("share_text") ) {
-        var pipUrl = urlParams.get("share_url") ? urlParams.get("share_url") : urlParams.get("share_text");
-        makeRequest("POST", "/pip/start", {
-            url: pipUrl, 
-            muteMode: "game"
-        },
-        function( responseText ) { 
-            standardSuccess(responseText, "PIP enabled", null, null, null, null, null, null, true);
-            window.history.replaceState({}, document.title, "/");
-        },
-        function( responseText ) { 
-            standardFailure( responseText ); 
-            window.history.replaceState({}, document.title, "/");
-        } );
     }
 }
 
@@ -1428,7 +1425,7 @@ function enableControls() {
                     toggleAutoloadProfile();
                 }
                 if( !slDown ) {
-                    slDown = setTimeout(quitMenuShortcut, QUIT_TIME, shadowModeEnabled(), shadowQuitKey());
+                    slDown = setTimeout(quitMenuShortcut, QUIT_TIME, shadowModeEnabled());
                 }
             }
         }
@@ -1496,31 +1493,28 @@ function enableControls() {
     }
 }
 
-function quitMenuShortcut(shadow, session) {
-    // Never redirect a delayed hold to the TV or a replacement Shadow game.
+function quitMenuShortcut(shadow) {
+    // Never redirect a delayed Shadow hold to the TV if the mode changed.
     if( disableMenuControls || shadow !== shadowModeEnabled() ) return;
-    if( !shadow ) {
-        var stop = document.querySelector("#quit-game");
-        if( !stop.manageOnly ) stop.click();
-    }
-    else if( session && session === shadowQuitKey() ) confirmQuitAllShadows();
+    if( shadow ) return displayRunningGames();
+    var stop = document.querySelector("#quit-game");
+    if( !stop.manageOnly ) stop.click();
 }
 
 function startMenuHome(source) {
     var shadow = shadowModeEnabled();
-    var session = shadow ? shadowQuitKey() : null;
     var last = keysTime[source];
     var now = performance.now();
     goToPlayingGame(shadow);
-    if( last && last.shadow === shadow && last.session === session && now - last.time <= DOUBLE_TAP_TIME ) {
+    if( last && last.shadow === shadow && now - last.time <= DOUBLE_TAP_TIME ) {
         delete keysTime[source];
-        quitMenuShortcut(shadow, session);
+        quitMenuShortcut(shadow);
         return null;
     }
-    keysTime[source] = {time: now, shadow: shadow, session: session};
+    keysTime[source] = {time: now, shadow: shadow};
     return setTimeout(function() {
         delete keysTime[source];
-        quitMenuShortcut(shadow, session);
+        quitMenuShortcut(shadow);
     }, QUIT_TIME);
 }
 
@@ -2706,7 +2700,13 @@ function createGameElement(system, game, parents, sourceLabel) {
     gameTitleDiv.textContent = menuGameTitle(game);
     gameElement.appendChild(gameTitleDiv);
 
-    if(game.percent) {
+    if( game.discImport && game.status ) {
+        var importing = game.status === "downloading";
+        var progress = importing ? "Importing disc " + Math.floor(game.percent || 0) + "%" : "Disc import failed";
+        gameTitleDiv.textContent = progress + " · " + gameTitleDiv.textContent;
+        if( !importing ) gameElement.dataset.discError = game.discError || progress;
+    }
+    else if(game.percent) {
         var gamePercentage = document.createElement("canvas");
         gamePercentage.setAttribute("width", 20);
         gamePercentage.setAttribute("height", 20);
@@ -3221,10 +3221,11 @@ function toggleButtons() {
         screencastButton.classList.add("inactive");
     }
 
-    var readOnly = systemsDict[sourceSystem] && systemsDict[sourceSystem].readOnly;
+    // These forms can target a different system, even from a read-only shelf.
     var restricted = window.playerProfiles && window.playerProfiles.restricted();
-    var editableGame = !restricted && !readOnly && Object.values(systemsDict).some(system => !system.readOnly && Object.keys(system.games).length);
-    var anySave = !readOnly && document.querySelector(".game .current-save");
+    var editableSystems = restricted ? [] : gameSystemKeys();
+    var editableGame = editableSystems.some(key => Object.keys(systemsDict[key].games).length);
+    var anySave = document.querySelector(".game .current-save");
     var updateGameButton = document.getElementById("update-game");
     var deleteGameButton = document.getElementById("delete-game");
     var addSaveButton = document.getElementById("add-save");
@@ -3271,7 +3272,7 @@ function toggleButtons() {
     }
     
     var addGameButton = document.getElementById("add-game");
-    if( readOnly || restricted ) {
+    if( !editableSystems.length ) {
         addGameButton.onclick = null;
         addGameButton.classList.add("inactive");
     } else {
@@ -3666,7 +3667,7 @@ function getSelectedValues(systemSaveAllowedOnly, noFolders, onlyWithLeafNodes, 
     if( currentGameElement ) gameElementParentsString = currentGameElement.getAttribute("data-parents");
     var excludeArray = systemSaveAllowedOnly ? nonSaveSystems : nonGameSystems;
     if( noExcludeArray ) excludeArray = [];
-    if( editableOnly ) excludeArray = excludeArray.concat(Object.keys(systemsDict).filter(key => systemsDict[key].readOnly));
+    if( editableOnly || systemSaveAllowedOnly ) excludeArray = excludeArray.concat(Object.keys(systemsDict).filter(key => systemsDict[key].readOnly));
     if( currentGameElement && !excludeArray.includes(currentSystem) 
         && (!noFolders || !currentGameElement.hasAttribute("data-is-folder")) 
         && (!onlyWithLeafNodes || isLeafElement(currentGameElement, currentSystem) ) ) {
@@ -3715,16 +3716,28 @@ function getSelectedValues(systemSaveAllowedOnly, noFolders, onlyWithLeafNodes, 
     }
     else {
         // We'll have to use a different system
-        var nots = excludeArray.map( el => { return ":not([data-system='" + el + "'])"} ).join("");
-        var selector = ".system:not([data-is-recent]):not([data-is-favorites])" + nots + " .game.selected";
-        if( noFolders ) {
-            selector += ":not([data-is-folder])";
+        // Classic rotates its DOM, so measure distance in the same display
+        // order as the shelves. Prefer the next shelf when two are equally near.
+        var order = Object.keys(systemsDict).sort((a, b) => (shelfNames[a] || a).localeCompare(shelfNames[b] || b));
+        var center = order.indexOf(currentSystem);
+        var anySelectedGameElement;
+        var selector = noFolders ? ".game:not([data-is-folder])" : ".game";
+        var shelves = new Map(Array.from(document.querySelectorAll(".system"), el => [el.dataset.system, el]));
+        for( var offset = 0; offset < order.length && !anySelectedGameElement; offset++ ) {
+            for( var index of offset ? [center + offset, center - offset] : [center] ) {
+                var key = order[index];
+                var shelf = shelves.get(key);
+                if( !shelf || excludeArray.includes(key) ) continue;
+                var row = shelf.querySelector(selector + ".selected");
+                if( row && (!onlyWithLeafNodes || isLeafElement(row, key)) ) anySelectedGameElement = row;
+                else if( editableOnly || systemSaveAllowedOnly ) {
+                    // A search or a selected folder can leave no eligible highlight.
+                    anySelectedGameElement = Array.from(shelf.querySelectorAll(selector))
+                        .find(item => !onlyWithLeafNodes || isLeafElement(item, key));
+                }
+                if( anySelectedGameElement ) break;
+            }
         }
-        var anySelectedGameElements = Array.prototype.slice.call(document.querySelectorAll(selector));
-        if( onlyWithLeafNodes ) {
-            anySelectedGameElements = anySelectedGameElements.filter( (el) => isLeafElement(el, gameSourceSystem(el)) );
-        }
-        var anySelectedGameElement = anySelectedGameElements[0];
         if( anySelectedGameElement ) {
             currentSystem = anySelectedGameElement.closest(".system").getAttribute("data-system");
             currentGame = decodeURIComponent(anySelectedGameElement.getAttribute("data-game"));
@@ -3732,10 +3745,6 @@ function getSelectedValues(systemSaveAllowedOnly, noFolders, onlyWithLeafNodes, 
             if( systemSaveAllowedOnly && noFolders ) {
                 currentSave = anySelectedGameElement.querySelector(".current-save").innerText;
             }
-        }
-        else {
-            // If there is no selected game, the only thing this can be if the menu is shown
-            // is add game, meaning we don't need a selected game.
         }
     }
 
@@ -7467,7 +7476,7 @@ function screencastAxisMoved(previous, value) {
  */
 function createKeyButton( selected, x, y ) {
     var blackBackground = document.querySelector(".black-background");
-    var keySelect = createMenu( selected, Object.keys(KEYCODES).concat(Object.keys(PADCODES), "Speed Up") ).children[1];
+    var keySelect = createMenu( selected, Object.keys(KEYCODES).concat(Object.keys(PADCODES), "Speed Up", "Right Click") ).children[1];
 
     keySelect.onclick = function(e) {
         if( !document.querySelector(".black-background #action-button:not(.hidden) .fa-keyboard") ) {
@@ -7485,6 +7494,7 @@ function createKeyButton( selected, x, y ) {
     keyButton.classList.add("key-button");
     function showKey(key) {
         keyButton.classList.toggle("speed-up", key === "Speed Up");
+        keyButton.classList.toggle("right-click", key === "Right Click");
         if( key === "Speed Up" ) {
             keyDisplay.innerHTML = 'Speed Up<i class="fas fa-forward" aria-hidden="true"></i>';
         }
@@ -7666,6 +7676,11 @@ function createKeyButton( selected, x, y ) {
  * @param {boolean} down - True if the key is down, false if up.
  */
 function handleKeyButton(keyButton, down) {
+    // This modifier changes the next touch on the video, not a host key.
+    if( keyButton.classList.contains("right-click") ) {
+        keyButton.setAttribute("aria-pressed", String(down));
+        return;
+    }
     var displayValue = keyButton.querySelector(".key-display").innerText;
     if( displayValue === "Speed Up" ) {
         var background = down && keyButton.closest(".black-background");
@@ -7794,7 +7809,7 @@ function bindScreencastPointer(video, localCursor) {
     var movesInFlight = 0;
     var heldButtons = new Set();
     var lastPosition;
-    var touchId = null;
+    var touchId = null, touchButton;
     var wheelRemainderX = 0, wheelRemainderY = 0;
     var buttonNames = ["left", "middle", "right"];
     var cursorTimer;
@@ -7925,7 +7940,11 @@ function bindScreencastPointer(video, localCursor) {
         if( !point ) return;
         if( document.activeElement ) document.activeElement.blur();
         touchId = touch.identifier;
-        buttonEvent(point, "left", true);
+        // Keep the same mouse button for the whole drag even if the
+        // modifier finger lifts before the finger on the picture.
+        var controls = video.closest && video.closest(".black-background");
+        touchButton = controls && controls.querySelector('.right-click[aria-pressed="true"]') ? "right" : "left";
+        buttonEvent(point, touchButton, true);
         event.preventDefault();
     };
     video.ontouchmove = video.ontouchend = video.ontouchcancel = function(event) {
@@ -7934,7 +7953,7 @@ function bindScreencastPointer(video, localCursor) {
             if( touch.identifier !== touchId ) continue;
             if( event.type === "touchmove" ) move(touch);
             else {
-                buttonEvent(position(touch, true) || lastPosition, "left", false);
+                buttonEvent(position(touch, true) || lastPosition, touchButton, false);
                 touchId = null;
             }
             event.preventDefault();
@@ -8218,6 +8237,25 @@ function messageAvatar(icon) {
     return avatar;
 }
 
+// Captions from the share sheet can include a title and punctuation around a link.
+function* webLinks(text) {
+    const links = /(^|[\s([{"'<>])((?:https?:\/\/|www\.)[^\s<>"']+|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\b(?::\d+)?(?:[/?#][^\s<>"']*)?)/gi;
+    let match;
+    while ((match = links.exec(text))) {
+        const start = match.index + match[1].length;
+        let label = match[2].replace(/[.,;:!?…]+$/, "");
+        for (const [left, right] of [["(", ")"], ["[", "]"], ["{", "}"]]) {
+            let extra = label.split(right).length - label.split(left).length;
+            while (extra-- > 0 && label.endsWith(right)) label = label.slice(0, -1);
+        }
+        let url;
+        try { url = new URL(/^https?:\/\//i.test(label) ? label : "https://" + label); }
+        catch (_) { continue; }
+        if (!url.hostname || url.username || url.password || !/^https?:$/.test(url.protocol)) continue;
+        yield {start, label, url};
+    }
+}
+
 // Use the same text-only rendering for chat and notifications. Only the
 // parsed web address becomes an anchor, never markup from a message.
 function createMessageRow(message) {
@@ -8232,19 +8270,8 @@ function createMessageRow(message) {
     name.textContent = message.user.name + ": ";
     body.appendChild(name);
     const text = String(message.content);
-    const links = /(^|[\s([{"'<>])((?:https?:\/\/|www\.)[^\s<>"']+|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\b(?::\d+)?(?:[/?#][^\s<>"']*)?)/gi;
-    let offset = 0, match;
-    while ((match = links.exec(text))) {
-        const start = match.index + match[1].length;
-        let label = match[2].replace(/[.,;:!?…]+$/, "");
-        for (const [left, right] of [["(", ")"], ["[", "]"], ["{", "}"]]) {
-            let extra = label.split(right).length - label.split(left).length;
-            while (extra-- > 0 && label.endsWith(right)) label = label.slice(0, -1);
-        }
-        let url;
-        try { url = new URL(/^https?:\/\//i.test(label) ? label : "https://" + label); }
-        catch (_) { continue; }
-        if (!url.hostname || url.username || url.password || !/^https?:$/.test(url.protocol)) continue;
+    let offset = 0;
+    for( const {start, label, url} of webLinks(text) ) {
         const link = document.createElement("a");
         link.textContent = label;
         link.href = url.href;
@@ -8357,7 +8384,7 @@ function refreshRunningGames() {
     if( manager ) renderRunningGames(manager);
 }
 
-// A delayed Home hold or an old confirmation must never stop replacement games.
+// A Quit All confirmation must never stop replacement games.
 function shadowQuitKey() {
     return shadowGames.map(game => game.quitId).sort().join(",");
 }
@@ -8730,6 +8757,10 @@ function displaySettings() {
             form.appendChild(speedOverlay);
         }
     }
+    var walkieOption = createInput(window.localStorage.guystationReceiveWalkieTalkie !== "false",
+        "receive-walkie-talkie", "Receive Walkie Talkie", "checkbox");
+    var walkieInput = walkieOption.querySelector("input");
+    form.appendChild(walkieOption);
     var delayMenu = createMenu(screensaverIdleMinutes(), SCREENSAVER_MINUTES, "screensaver-minutes", "Screensaver");
     var delay = delayMenu.querySelector("select");
     for( var option of delay.options ) {
@@ -8824,6 +8855,8 @@ function displaySettings() {
             var updateOverlay = speedOverlayInput && speedOverlay !== speedOverlayInput.defaultChecked;
             var touchHaptics = hapticsInput && hapticsInput.checked;
             var updateHaptics = hapticsInput && !hapticsInput.disabled && touchHaptics !== hapticsInput.defaultChecked;
+            var receiveWalkie = walkieInput.checked;
+            var updateWalkie = receiveWalkie !== walkieInput.defaultChecked;
             var minutes = delay.value;
             var updateDelay = minutes !== delay.dataset.savedValue;
             var tvChanges = {};
@@ -8852,6 +8885,11 @@ function displaySettings() {
                 if( updateHaptics ) {
                     window.localStorage.guystationTouchHaptics = touchHaptics;
                     hapticsInput.defaultChecked = touchHaptics;
+                }
+                if( updateWalkie ) {
+                    window.localStorage.guystationReceiveWalkieTalkie = receiveWalkie;
+                    walkieInput.defaultChecked = receiveWalkie;
+                    if( window.walkie ) window.walkie.syncListening();
                 }
                 if( updateDelay ) {
                     window.localStorage.guystationScreensaverMinutes = minutes;
@@ -8884,6 +8922,37 @@ function displaySettings() {
     }, function() {
         if( form.closest(".modal") ) alertError("Could not load station settings");
     });
+}
+
+// Android can deliver a second link to an already-running menu. Keep a
+// viewer or unsaved form intact and open the picker when the user returns.
+var pendingPipUrl = "";
+function sharePictureInPicture(...parts) {
+    for( const text of parts ) {
+        if( !text ) continue;
+        for( const {label} of webLinks(text) ) {
+            if( !/^https?:\/\//i.test(label) ) continue;
+            pendingPipUrl = label;
+            showPendingPipShare();
+            if( pendingPipUrl && document.querySelector(".modal") ) {
+                createToast("Shared link ready. Return to the menu to choose a PiP destination.");
+            }
+            return;
+        }
+    }
+    alertError("Share a web link to open Picture in Picture.");
+}
+
+function showPendingPipShare() {
+    if( !pendingPipUrl || !socket || makingRequest ) return;
+    const open = document.querySelector(".modal #pip-url-input");
+    if( !open && (disableMenuControls || document.querySelector(".modal, .black-background")) ) return;
+    if( !open ) displayPictureInPicture();
+    const field = open || document.querySelector(".modal #pip-url-input");
+    field.value = pendingPipUrl;
+    pendingPipUrl = "";
+    // Clear any saved Browser script associated with the previous URL.
+    field.dispatchEvent(new Event("input", {bubbles: true}));
 }
 
 /**
@@ -9343,15 +9412,15 @@ function translateSymlinks(gameDictEntry, system) {
  */
 function displayAddGame() {
     var form = document.createElement("div");
-    var selectedSystemElement = document.querySelector(".system.selected");
-    var selectedGameElement = selectedSystemElement.querySelector(".game.selected");
-    var selectedSystem = selectedGameElement ? gameSourceSystem(selectedGameElement) : selectedSystemElement.getAttribute("data-system");
+    var current = document.querySelector(".system.selected");
+    var selected = !current.querySelector(".game.selected") && gameSystemKeys().includes(current.dataset.system) ?
+        {system: current.dataset.system, parents: []} : getSelectedValues(false, false, false, false, true);
     form.setAttribute("id", "add-game-form");
     form.appendChild( createFormTitle("Add Game") );
-    var systemMenu = createSystemMenu(selectedSystem, false, true, false, false, false);
+    var systemMenu = createSystemMenu(selected.system, false, true, false, false, false);
     form.appendChild(systemMenu);
-    selectedSystem = systemMenu.querySelector("select").value;
-    var selectedParents = selectedGameElement ? parentsStringToArray(selectedGameElement.getAttribute("data-parents")) : [];
+    var selectedSystem = systemMenu.querySelector("select").value;
+    var selectedParents = selected.system === selectedSystem ? selected.parents : [];
     form.appendChild( createFolderMenu( selectedParents, selectedSystem, false, false, false, false) );
     var gameInput = createGameInput(null, true);
     form.appendChild( gameInput );
@@ -9364,21 +9433,21 @@ function displayAddGame() {
     var playlistMenu = createPlaylistMenu();
     playlistMenu.classList.add("hidden");
     form.appendChild( playlistMenu );
-    form.appendChild( createButton( "Add Game", function(event) {
+    var submit = createButton( "Add Game", function(event) {
         if( (!event.detail || event.detail == 1) && !makingRequest ) {
+            var type = form.querySelector("#type-select").value;
+            var disc = form.querySelector("#disc-inputs");
+            if( type === "Take From Disc" && (!disc || !disc.value) ) return;
             startRequest();
-            var systemSelect = document.querySelector(".modal #add-game-form #system-select");
-            var gameInput = document.querySelector(".modal #add-game-form #game-input");
-            var romFileInput = document.querySelector(".modal #add-game-form #rom-file-input");
-            var romDownloadInput = document.querySelector(".modal #add-game-form #rom-download-input");
-            var typeSelect = document.querySelector(".modal #add-game-form #type-select"); 
-            var parents = extractParentsFromFolderMenu();
-            var playlistItems = extractItemsfromPlaylistContainer();
-
-            var file = romFileInput.files[0];
-            addGame( systemSelect.options[systemSelect.selectedIndex].value, gameInput.value, file || romDownloadInput.value, parents, typeSelect.options[typeSelect.selectedIndex].value == "Folder", typeSelect.options[typeSelect.selectedIndex].value == "Playlist", playlistItems, file && event.currentTarget );
+            var file = type === "Game" && form.querySelector("#rom-file-input").files[0];
+            var url = type === "Game" && form.querySelector("#rom-download-input").value;
+            addGame( form.querySelector("#system-select").value, form.querySelector("#game-input").value,
+                file || url, extractParentsFromFolderMenu(), type === "Folder", type === "Playlist",
+                type === "Playlist" ? extractItemsfromPlaylistContainer() : [], file && event.currentTarget, disc && disc.value );
         }
-    }, [ gameInput.firstElementChild.nextElementSibling ] ) );
+    }, [ gameInput.querySelector("input") ] );
+    submit.id = "add-game-submit";
+    form.appendChild(submit);
     launchModal( form );
 }
 
@@ -9387,8 +9456,10 @@ function displayAddGame() {
  * @param {string} system - The system.
  */
 function getTypeOptions(system) {
-    if( system == "media" ) return ["Game", "Folder", "Playlist"];
-    return ["Game", "Folder"];
+    var types = ["Game", "Folder"];
+    if( system === "media" ) types.push("Playlist");
+    if( system === "pc" || system === "media" ) types.push("Take From Disc");
+    return types;
 }
 
 /**
@@ -9412,6 +9483,11 @@ function folderContainsRealGames(games) {
     return false;
 }
 
+// The Cocoa editing buttons and the forms they open must agree on which systems are available.
+function gameSystemKeys(includeReadOnly) {
+    return Object.keys(systemsDict).filter(key => !nonGameSystems.includes(key) && (includeReadOnly || !systemsDict[key].readOnly));
+}
+
 /**
  * Create a select element containing systems.
  * Note: for onlyWithGames and onlyWithRealGames, they also exist on functions "below" systems such as Folders and Games
@@ -9429,7 +9505,7 @@ function folderContainsRealGames(games) {
  * @returns {HTMLElement} A select element containing the necessary keys wrapped by a label.
  */
 function createSystemMenu( selected, old, required, onlyWithGames, onlySystemsSupportingSaves, onlyWithRealGames, onlyWithLeafNodes, mediaOnly, displaySaveOld, includeReadOnly ) {
-    var systemsKeys = Object.keys(systemsDict).sort().filter(key => !nonGameSystems.includes(key) && (includeReadOnly || !systemsDict[key].readOnly));
+    var systemsKeys = gameSystemKeys(includeReadOnly).sort();
     if( mediaOnly ) systemsKeys = ["media"];
     if( onlySystemsSupportingSaves ) {
         systemsKeys = systemsKeys.filter( (element) => !nonSaveSystems.includes(element) );
@@ -9883,6 +9959,8 @@ function createRomCandidateMenu( rom, romCandidates ) {
 function createPlaylistMenu( gameDictEntries ) {
     var playlistElement = document.createElement("div");
     playlistElement.setAttribute("id", "playlist-container");
+    // Add and Update also build this hidden field on stations without Media.
+    if( !systemsDict.media ) return addLabel(playlistElement, "Playlist: ");
 
     if( !gameDictEntries ) {
         gameDictEntries = [];
@@ -10136,29 +10214,107 @@ function createSaveMenu( selected, system, game, required, parents, displaySaveO
     return createMenu( selected, Object.keys(getGamesInFolder( parents, system )[game].saves), "save-select", (displaySaveOld ? "Current " : "") + "Save: ", null, required );
 }
 
-/**
- * Create a select element containing type.
- * @param {string} [selected] - The type selected by default (will be playlist if not specified).
- * @param {Array<string>} options - A list of options for the select (should contain one or more of "Game", "Folder", and "Playlist")
- * @param {boolean} [required] - If the field is required.
- */
+// The picker lives only as long as this system and type are selected. A late
+// response for a removed picker must never change a different import.
+function showDiscPicker(form) {
+    var system = form.querySelector("#system-select").value;
+    var name = form.querySelector("#game-input");
+    var submit = form.querySelector("#add-game-submit");
+    var picker = document.createElement("div");
+    picker.id = "disc-inputs";
+    var drives = createMenu(null, [], "disc-select", "Disc: ", selectDisc, true);
+    var tracks = createMenu(null, [], "disc-track", "Track: ", selectTrack, true);
+    var drive = drives.querySelector("select");
+    var track = tracks.querySelector("select");
+    var feedback = document.createElement("div");
+    var status = document.createElement("span");
+    status.setAttribute("role", "status");
+    var retry = createButton("Scan Again", scan);
+    feedback.append(status, retry);
+    picker.append(drives, tracks, feedback);
+    form.insertBefore(picker, submit);
+    var discs;
+
+    function selectTrack() {
+        var disc = discs[drive.selectedIndex];
+        var item = disc.tracks[track.selectedIndex];
+        picker.value = {id: disc.id, track: item.number};
+        if( !name.value || name.value === picker.suggestion ) {
+            var title = disc.kind === "windows" ? disc.label || item.title : disc.label + " - " + item.title;
+            picker.suggestion = name.value = title.replace(/[_/]+/g, " ").trim();
+            name.oninput();
+        }
+        submit.disabled = false;
+    }
+
+    function selectDisc() {
+        var disc = discs[drive.selectedIndex];
+        tracks.classList.toggle("hidden", disc.kind === "windows");
+        tracks.firstElementChild.textContent = disc.kind === "dvd" ? "DVD Title: " : "Track: ";
+        track.length = 0;
+        var longest = 0;
+        for( var item of disc.tracks ) {
+            var duration = item.seconds > 0 ? " · " + formatMediaTime(Math.round(item.seconds)) : "";
+            track.add(new Option(item.title + duration, item.number));
+            if( disc.kind === "dvd" && item.seconds > longest ) {
+                longest = item.seconds;
+                track.selectedIndex = track.length - 1;
+            }
+        }
+        selectTrack();
+    }
+
+    function scan() {
+        if( makingRequest ) return;
+        picker.value = null;
+        submit.disabled = retry.disabled = true;
+        drives.classList.add("hidden");
+        tracks.classList.add("hidden");
+        status.textContent = "Reading the disc on GuyStation…";
+        // Use the same storage station as the Add Game request in Samba mode.
+        makeRequest("GET", "/disc", {system: system, omitSystems: true}, scanned, scanned, false, true);
+    }
+
+    function scanned(text) {
+        if( !picker.closest(".modal") ) return;
+        retry.disabled = false;
+        var result;
+        try { result = JSON.parse(text); } catch(err) {}
+        if( !result || result.status !== "success" || !Array.isArray(result.discs) ) {
+            status.textContent = result && result.message || "Could not read the disc. Check the drive and scan again.";
+            return;
+        }
+        discs = result.discs.filter(disc => disc.tracks && disc.tracks.length);
+        if( !discs.length ) {
+            status.textContent = system === "pc" ? "Insert a Windows game disc in GuyStation." : "Insert a DVD or audio CD in GuyStation.";
+            return;
+        }
+        drive.length = 0;
+        for( var disc of discs ) drive.add(new Option((disc.label || disc.tracks[0].title) + " · " + disc.drive, disc.id));
+        drives.classList.remove("hidden");
+        status.textContent = "Leave the disc in the drive until the import finishes.";
+        selectDisc();
+    }
+    scan();
+}
+
 function createTypeMenu( selected, options, required ) {
     return createMenu( selected, options, "type-select", "Type: ", function() {
-        if( this.options[this.selectedIndex].value == "Game" ) {
-            document.querySelector(".modal #playlist-container").parentNode.classList.add("hidden");
-            document.querySelector(".modal #rom-file-input").parentNode.classList.remove("hidden");
-            document.querySelector(".modal #rom-download-input").parentNode.classList.remove("hidden");
+        var form = this.closest("#add-game-form");
+        form.querySelector("#rom-file-input").parentNode.classList.toggle("hidden", this.value !== "Game");
+        form.querySelector("#rom-download-input").parentNode.classList.toggle("hidden", this.value !== "Game");
+        form.querySelector("#playlist-container").parentNode.classList.toggle("hidden", this.value !== "Playlist");
+        var picker = form.querySelector("#disc-inputs");
+        if( picker ) {
+            var name = form.querySelector("#game-input");
+            if( name.value === picker.suggestion ) {
+                name.value = "";
+                name.oninput();
+            }
+            picker.remove();
+            form.querySelector("#add-game-submit").disabled = false;
         }
-        else if ( this.options[this.selectedIndex].value == "Folder" ) {
-            document.querySelector(".modal #rom-file-input").parentNode.classList.add("hidden");
-            document.querySelector(".modal #rom-download-input").parentNode.classList.add("hidden");
-            document.querySelector(".modal #playlist-container").parentNode.classList.add("hidden");
-        }
-        else { // Playlist
-            document.querySelector(".modal #rom-file-input").parentNode.classList.add("hidden");
-            document.querySelector(".modal #rom-download-input").parentNode.classList.add("hidden");
-            document.querySelector(".modal #playlist-container").parentNode.classList.remove("hidden");
-        }
+        if( this.value === "Take From Disc" ) showDiscPicker(form);
     }, required );
 }
 
@@ -10361,6 +10517,7 @@ function closeModal(force) {
                     if( !document.querySelector(".modal") ) {
                         disableMenuControls = false;
                         enableModalControls = false;
+                        if( pendingPipUrl ) setTimeout(showPendingPipShare, 0);
                     }
                 }
             }
@@ -10529,6 +10686,7 @@ function launchMenuGameOnServer(row) {
 function activateMenuItem(source, element, selected, clickCount) {
     if( !element || element.hasAttribute("data-status") || element.hasAttribute("data-is-folder") ) {
         menuLaunchTaps.delete(source);
+        if( selected && element && element.hasAttribute("data-disc-error") ) alertError(element.dataset.discError);
         if( selected && element && element.hasAttribute("data-is-folder") ) document.querySelector("#launch-game").click();
         return;
     }
@@ -10802,11 +10960,16 @@ async function goHomeOnThisDevice(guard) {
  * @param {boolean} [isPlaylist] - True if the "game" is a playlist.
  * @param {Array<Array<string>>} playlistItems - The items in the playlist.
  * @param {HTMLButtonElement} [uploadButton] - The button that shows progress for a local file upload.
+ * @param {{id:string, track:number}} [disc] - A selection from the station's optical drive.
  */
-function addGame( system, game, file, parents, isFolder, isPlaylist, playlistItems, uploadButton ) {
-    makeRequest( "POST", "/game", { "system": system, "game": game, "file": file ? file : "", "parents": JSON.stringify(parents), "isFolder": isFolder ? isFolder : "", "isPlaylist": isPlaylist ? isPlaylist : "", "playlistItems": JSON.stringify(playlistItems) }, 
-    function( responseText ) { standardSuccess(responseText, "Game successfully added") },
-    function( responseText ) { standardFailure( responseText ) }, true, true, false, uploadButton );
+function addGame( system, game, file, parents, isFolder, isPlaylist, playlistItems, uploadButton, disc ) {
+    var parameters = { system, game, parents: JSON.stringify(parents), isFolder: isFolder || "",
+        isPlaylist: isPlaylist || "", playlistItems: JSON.stringify(playlistItems) };
+    if( disc ) parameters.disc = JSON.stringify(disc);
+    else parameters.file = file || "";
+    makeRequest("POST", "/game", parameters,
+        responseText => standardSuccess(responseText, disc ? "Disc import started" : "Game successfully added"),
+        responseText => standardFailure(responseText), true, true, false, uploadButton);
 }
 
 /**
@@ -10976,6 +11139,7 @@ function startRequest() {
  */
 function endRequest() {
     makingRequest = false;
+    if( pendingPipUrl ) setTimeout(showPendingPipShare, 0);
     clearTimeout(headerMarqueeTimeout);
     document.body.classList.remove("loading-train");
     var modal = document.querySelector(".modal");

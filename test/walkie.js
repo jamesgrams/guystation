@@ -40,6 +40,25 @@ function testRelay() {
     b.start(assert.ifError);
     c.on.disconnect();
     assert.strictEqual(b.events.pop(), "walkie-ended");
+
+    const d = device();
+    d.on["walkie-listen"](false);
+    b.start(error => assert(error, "A muted browser does not count as an audience"));
+    d.start(assert.ifError); // Muting incoming speech doesn't prevent speaking.
+    b.on["walkie-listen"](false);
+    assert.deepStrictEqual(d.events, ["walkie-ended"]);
+    d.on["walkie-listen"](true);
+    b.start(assert.ifError);
+    b.on["walkie-voice"](id, frame);
+    assert.deepStrictEqual(d.events.slice(-2), ["walkie-speaking", "walkie-voice"]);
+    const e = device();
+    d.on["walkie-listen"](false);
+    b.on["walkie-voice"](id, frame);
+    assert.deepStrictEqual(e.events, ["walkie-speaking", "walkie-voice"]);
+    assert.strictEqual(d.events.length, 3);
+    d.on["walkie-listen"](true);
+    assert.strictEqual(d.events.pop(), "walkie-speaking");
+    b.on["walkie-stop"](id);
 }
 
 async function run() {
@@ -49,7 +68,7 @@ async function run() {
     const systems = {nes: {games: {Sample: {game: "Sample", rom: "sample.nes"}}}};
     const data = url => url.startsWith("/data")
         ? {status: "success", systems, systemsDictHash: "abcdef", systemsDictHashNoPlaytimeInfo: "abcdef", ip: "10.0.0.2"}
-        : {status: "success", messages: []};
+        : {status: "success", messages: [], remotes: []};
     io.on("connection", socket => socket.on("request", (req, reply) => reply(JSON.stringify(data(req.url)))));
     app.use((req, res, next) => {
         res.set("Access-Control-Allow-Origin", "*");
@@ -69,14 +88,13 @@ async function run() {
         if (name === "phone") await page.setViewport({width: 375, height: 812, hasTouch: true, isMobile: true});
         await page.evaluateOnNewDocument(() => {
             window.received = window.requests = 0;
-            // DevTools often grants autoplay implicitly. Simulate WebView's
-            // stricter policy on a listener that hasn't interacted yet.
-            if (location.hostname === "tv.invalid") {
-                let tapped = false;
-                document.addEventListener("pointerdown", () => { tapped = true; }, true);
+            // Some browsers require ordinary user activity before Web Audio can run.
+            if (location.hostname === "strict.invalid") {
+                let activated = false;
+                document.addEventListener("keydown", () => { activated = true; }, true);
                 window.AudioContext = class extends AudioContext {
-                    constructor(...args) { super(...args); if (!tapped) this.suspend(); }
-                    resume() { return tapped ? super.resume() : Promise.resolve(); }
+                    constructor(...args) { super(...args); if (!activated) this.suspend(); }
+                    resume() { return activated ? super.resume() : Promise.resolve(); }
                 };
             }
             const start = AudioBufferSourceNode.prototype.start;
@@ -108,7 +126,9 @@ async function run() {
             }
         });
         await page.goto("http://" + name + ".invalid/");
-        await page.waitForFunction(() => window.socket && socket.connected && document.querySelector(".system.selected"));
+        // Puppeteer evaluations can grant activation. Leave the TV alone until
+        // it has played the first frames without a user gesture.
+        if (name !== "tv") await page.waitForFunction(() => window.socket && socket.connected && document.querySelector(".system.selected"));
         return page;
     }
     const button = ".modal-shown #walkie-talkie";
@@ -121,7 +141,7 @@ async function run() {
                 "--use-fake-device-for-media-stream", "--autoplay-policy=no-user-gesture-required",
                 "--unsafely-treat-insecure-origin-as-secure=http://phone.invalid,http://desk.invalid",
                 "--host-resolver-rules=MAP *.invalid 127.0.0.1:" + server.address().port + ", MAP * ~NOTFOUND"]});
-        const tv = await device("tv"), desk = await device("desk"), phone = await device("phone");
+        const tv = await device("tv"), strict = await device("strict"), desk = await device("desk"), phone = await device("phone");
         for (const page of [desk, phone]) {
             await page.evaluate(() => displayMessaging());
             await state(page, "idle");
@@ -165,10 +185,47 @@ async function run() {
         assert.strictEqual(await desk.evaluate(() => requests), 0);
         assert.strictEqual(await phone.evaluate(() => received), 0);
         assert(await phone.evaluate(() => window.usedWorklet));
-        await tv.waitForFunction(() => document.body.innerText.includes("Tap to hear Phone"));
+        const tvSession = await tv.target().createCDPSession();
+        const readTV = async expression => (await tvSession.send("Runtime.evaluate", {expression, userGesture: false})).result.value;
+        const deadline = Date.now() + 6000;
+        while (!await readTV("received >= 6")) {
+            assert(Date.now() < deadline, "A TV with autoplay permission should play voice without a click");
+            await new Promise(done => setTimeout(done, 50));
+        }
+        assert.strictEqual(await readTV("navigator.userActivation.hasBeenActive"), false);
+        await tvSession.detach();
+        assert.strictEqual(await strict.evaluate(() => received), 0);
+        assert(!await strict.evaluate(() => document.body.innerText.includes("Tap to hear")));
+        await strict.keyboard.press("ArrowDown");
+        await strict.waitForFunction(() => received >= 3);
+
+        // Applying a browser preference should stop an in-progress transmission
+        // here without interrupting the other devices.
+        const preference = ".modal #receive-walkie-talkie", update = ".modal #update-settings-button";
+        const settings = async () => {
+            await tv.evaluate(() => displaySettings());
+            await tv.waitForSelector(update);
+        };
+        await settings();
+        assert(await tv.$eval(preference, input => input.checked));
+        await tv.click(preference);
+        const draft = await tv.evaluate(() => received);
+        await tv.waitForFunction(count => received > count, {}, draft);
+        await tv.click(update);
+        await tv.waitForFunction(() => localStorage.guystationReceiveWalkieTalkie === "false");
+        const muted = await tv.evaluate(() => received);
+        const deskCount = await desk.evaluate(() => received);
+        await desk.waitForFunction(count => received > count + 3, {}, deskCount);
+        assert.strictEqual(await tv.evaluate(() => received), muted);
+        await tv.reload();
+        await tv.waitForFunction(() => socket && socket.connected && !!document.querySelector(".system.selected"));
+        await settings();
+        assert(!await tv.$eval(preference, input => input.checked));
         assert.strictEqual(await tv.evaluate(() => received), 0);
-        await tv.mouse.click(5, 5);
-        await tv.waitForFunction(() => received >= 3);
+        await tv.click(preference);
+        await tv.click(update);
+        await tv.waitForFunction(() => localStorage.guystationReceiveWalkieTalkie === "true" && received >= 3);
+        assert.strictEqual(await tv.evaluate(() => requests), 0);
         await lift();
         await released(phone);
         await state(desk, "idle");
@@ -207,7 +264,7 @@ async function run() {
         await released(phone);
         await lift();
         assert.deepStrictEqual(errors, []);
-        console.log("Walkie Talkie relay, touch, keyboard, permission release, autoplay and cleanup passed.");
+        console.log("Walkie Talkie relay, touch, keyboard, permission release, autoplay, browser opt-out and cleanup passed.");
     } finally {
         if (browser) await browser.close();
         io.close();

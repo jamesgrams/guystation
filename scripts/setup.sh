@@ -84,6 +84,10 @@ DEP_BLASTEM="libglew-dev"
 DEP_64="$DEP_GENERAL $DEP_FCEUX $DEP_DESMUME $DEP_VBAM $DEP_MUPEN $DEP_DOLPHIN $DEP_CITRA $DEP_PPSSPP $DEP_SNES9X $DEP_BLASTEM"
 sudo apt-get -y install $DEP_64
 
+# Take From Disc uses the storage station's optical drive.
+sudo apt-get -y install udev cdparanoia lsdvd handbrake-cli ffmpeg
+if getent group cdrom >/dev/null; then sudo usermod -aG cdrom "$(id -un)"; fi
+
 # Use standalone Media download tools alongside the station's Node 12 runtime.
 sh "$HOME/guystation/scripts/install-youtube.sh" || exit 1
 
@@ -254,6 +258,7 @@ sudo apt install -y ./libfaudio0_19.07-0~bionic_i386.deb
 rm ./libfaudio0_19.07-0~bionic_amd64.deb
 rm ./libfaudio0_19.07-0~bionic_i386.deb
 sudo apt install -y --install-recommends winehq-stable
+sudo apt install -y --no-install-recommends fluidsynth timgm6mb-soundfont
 # Keep existing games, saves and Wine settings when re-running setup.
 sudo mkdir -p "$HOME/.wine"
 

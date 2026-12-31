@@ -424,6 +424,9 @@ async function check(page, server) {
     assert(await page.$eval(".modal #require-manual-quit", el => el.checked));
     if (!server) await press("Down", "Down", "Down"); // Remote Mode, Shadow Mode and its speed overlay.
     await press("Down");
+    await focused("receive-walkie-talkie");
+    assert(await page.$eval(".modal #receive-walkie-talkie", el => el.checked));
+    await press("Down");
     await focused("screensaver-minutes");
     assert.strictEqual(await value(".modal #screensaver-minutes"), "5");
     await press("Left", "Left");

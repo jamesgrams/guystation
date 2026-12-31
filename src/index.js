@@ -18,7 +18,10 @@ const saveHistory = require("./lib/save-history");
 const quickResume = require("./lib/quick-resume");
 const {startShadowBrowser, isShadowTarget, tabCaptureArgs, createStationPage} = require("./lib/shadow-browser");
 const {createMediaPreviews} = require("./lib/media-previews");
-const {preparePcInstaller} = require("./lib/pc-installer");
+const {preparePcInstaller, signalWineGames, wineDisplayArgs} = require("./lib/pc-installer");
+const {startWineMidi} = require("./lib/pc-audio");
+const {createDiscImporter, interrupted: interruptedDisc, message: discMessage} = require("./lib/disc-import");
+const {attachWindowsDisc, installerEnvironment} = require("./lib/disc-windows");
 const {createPipVideo} = require("./lib/pip-video");
 const {createSwitch2Stream} = require("./lib/switch2-stream");
 const {createTvRemoteRouter, controlBrowserMedia, navigationKeys, remoteGameKeyArgs, remotePointerWindow} = require("./lib/tv-remotes");
@@ -649,7 +652,7 @@ app.use(async (req, res, next) => {
     const device = req.query.playerDevice;
     const body = req.body || {};
     const postingMessage = req.method === "POST" && req.path === "/message";
-    const scoped = postingMessage || /^\/(launch|quick-resume|save|media|recent|favorite|players|game|data|data-quick|controls|controls-multiple)(\/|$)/.test(req.path);
+    const scoped = postingMessage || /^\/(launch|quick-resume|save|media|recent|favorite|players|game|disc|data|data-quick|controls|controls-multiple)(\/|$)/.test(req.path);
     req.view = undefined;
     req.tvPlayback = false;
     try {
@@ -1032,6 +1035,79 @@ app.delete("/save", async function(request, response) {
     }
 });
 
+const discImports = createDiscImporter({
+    progressChanged() { catalogPreviewsChanged = true; },
+    async refresh() {
+        while( requestLocked && !stoppingGuystation ) await sleep(REQUEST_LOCKED_CHECK_TIME);
+        if( !stoppingGuystation ) await getData();
+    }
+});
+
+// Only the storage station owns the drive, the scan IDs and the running
+// import. Phones and other browsers on a Samba station have no ?smb= URL.
+async function storageDiscRequest(request, fields) {
+    const scan = request.method === "GET";
+    const params = {playerDevice: request.query.playerDevice};
+    if( scan ) Object.assign(params, {system: request.query.system, omitSystems: true});
+    try {
+        const {data} = await axios({
+            method: request.method, url: HTTP + sambaUrl + ":" + PORT + (scan ? "/disc" : "/game"),
+            params, data: scan ? undefined : {...fields, omitSystems: true}, timeout: scan ? 120000 : 60000
+        });
+        if( data && data.status === SUCCESS && (!scan || Array.isArray(data.discs)) ) {
+            return {error: false, discs: data.discs};
+        }
+    } catch(err) {
+        const remote = err.response && err.response.data;
+        if( remote && typeof remote.message === "string" && remote.message ) return {error: remote.message};
+    }
+    return {error: "Could not contact the storage station for the disc import."};
+}
+
+app.get("/disc", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    if( (req.view ? req.view.player : players.current).blocked.length ) {
+        return writeActionResponse(req, res, "Switch to an unrestricted player to edit the library.");
+    }
+    try {
+        if( sambaOn ) {
+            const {error, discs} = await storageDiscRequest(req);
+            return writeActionResponse(req, res, error, {discs});
+        }
+        const discs = await discImports.scan(req.query.system);
+        writeActionResponse(req, res, false, {discs});
+    } catch(err) { writeActionResponse(req, res, discMessage(err)); }
+});
+
+async function addDiscGame(request) {
+    const {system, game, parents, disc, isFolder, isPlaylist, file} = request.body;
+    const catalog = request.view ? request.view.systems : systemsDict;
+    if( request.method !== "POST" || request.file || file || isFolder || isPlaylist ||
+        ![SYSTEM_PC, MEDIA].includes(system) || !catalog[system] ) return "Choose a disc in Add Game under Windows or Media.";
+    let selection, folders;
+    try {
+        selection = JSON.parse(disc);
+        folders = JSON.parse(parents);
+    } catch(err) { return "Choose a valid disc and folder."; }
+    const validName = name => typeof name === "string" && name.trim() && !/[\\/\0]/.test(name) &&
+        name !== "." && name !== ".." && !Object.prototype.hasOwnProperty.call(Object.prototype, name);
+    if( !validName(game) ) return "Enter a valid game or track name.";
+    if( !Array.isArray(folders) || !folders.every(validName) ) return ERROR_MESSAGES.invalidParents;
+    if( sambaOn ) return (await storageDiscRequest(request, {system, game, parents, disc})).error;
+    for( let i = 0; i < folders.length; i++ ) {
+        const parent = getGameDictEntry(system, folders[i], folders.slice(0, i), catalog);
+        if( !parent || !parent.isFolder ) return ERROR_MESSAGES.invalidParents;
+    }
+    if( getGameDictEntry(system, game, folders, catalog) ) return ERROR_MESSAGES.gameAlreadyExists;
+    const directory = generateGameDir(system, game, folders);
+    try {
+        const root = await fsExtra.realpath(generateGamesDir(system));
+        if( await fsExtra.realpath(path.dirname(directory)) !== path.join(root, ...folders) ) return ERROR_MESSAGES.invalidParents;
+        await discImports.start(system, selection, directory);
+        return false;
+    } catch(err) { return err.code === "EEXIST" ? ERROR_MESSAGES.gameAlreadyExists : discMessage(err); }
+}
+
 // Add or update a game. Only Multer can supply a temporary filesystem
 // path. The ordinary form field holds a URL or an existing path string.
 app.post("/game", upload.single("file"), rejectProtectedEdit, editGame);
@@ -1044,6 +1120,12 @@ async function editGame(request, response) {
         const file = request.file || body.file;
         if( !request.file && file != null && typeof file !== "string" ) {
             return writeActionResponse(request, response, ERROR_MESSAGES.invalidFileName);
+        }
+        if( body.disc !== undefined ) {
+            requestLocked = ownsLock = true;
+            const error = await addDiscGame(request);
+            if( !error ) await getData(false, false, false, request.view);
+            return writeActionResponse(request, response, error);
         }
         const fields = [body.system, body.game, file, JSON.parse(body.parents),
             body.isFolder, body.isPlaylist, JSON.parse(body.playlistItems)];
@@ -1070,7 +1152,7 @@ app.delete("/game", rejectProtectedEdit, async function(request, response) {
     if( ! requestLocked ) {
         requestLocked = true;
         try {
-            let errorMessage = await deleteGame( request.body.system, request.body.game, request.body.parents );
+            let errorMessage = await deleteGame( request.body.system, request.body.game, request.body.parents, false, false, request );
             await getData(false, false, false, request.view);
             requestLocked = false;
             writeActionResponse( request, response, errorMessage );
@@ -1729,6 +1811,7 @@ async function startGuystation() {
 async function stopGuystation() {
     if( stoppingGuystation ) return;
     stoppingGuystation = true;
+    await discImports.shutdown();
     youtubeDial.close();
     stopLaunchCover();
     if( currentEmulator && currentEmulator.speed ) await currentEmulator.speed.stop();
@@ -1922,6 +2005,9 @@ async function launchBrowser() {
             '--no-sandbox',
             '--disable-infobars',
             '--start-maximized',
+            // A TV controlled by a gamepad may never get a browser click
+            // before receiving its first Walkie Talkie transmission.
+            '--autoplay-policy=no-user-gesture-required',
             '--disable-blink-features=AutomationControlled',
             ...tabCaptureArgs,
             // Request immediate playout for screencast viewers that support it.
@@ -3186,6 +3272,16 @@ async function generateGames(system, games, parents=[], startup, noPlaying, view
                 }
             }
             gameData.rom = metadataFileContents.rom;
+            if( system === SYSTEM_PC && metadataFileContents.wineUseDesktopSize === true ) gameData.wineUseDesktopSize = true;
+            if( system === SYSTEM_PC && Number.isInteger(metadataFileContents.wineAudioLatencyMs) &&
+                metadataFileContents.wineAudioLatencyMs >= 10 && metadataFileContents.wineAudioLatencyMs <= 200 ) {
+                gameData.wineAudioLatencyMs = metadataFileContents.wineAudioLatencyMs;
+            }
+            if( metadataFileContents.disc ) gameData.disc = metadataFileContents.disc;
+            if( metadataFileContents.discImport ) {
+                gameData.discImport = true;
+                if( metadataFileContents.discError ) gameData.discError = metadataFileContents.discError;
+            }
             gameData.installer = metadataFileContents.installer;
             gameData.romCandidates = metadataFileContents.romCandidates;
             gameData.isPlaylist = metadataFileContents.isPlaylist;
@@ -3236,7 +3332,13 @@ async function generateGames(system, games, parents=[], startup, noPlaying, view
                 if( restored ) delete gameData.status;
                 else gameData.status = STATUS_ROM_FAILED;
                 delete gameData.percent;
-                await updateGameMetaData(system, game, curParents, {status: gameData.status || null, percent: null});
+                const recovery = {status: gameData.status || null, percent: null};
+                if( gameData.discImport ) {
+                    recovery.discError = gameData.discError = interruptedDisc;
+                    const token = metadataFileContents.discImport;
+                    if( /^[a-f0-9]{32}$/.test(token) ) await fsExtra.remove(path.join(gameDir, ".guystation-disc-" + token));
+                }
+                await updateGameMetaData(system, game, curParents, recovery);
             }
         }
 
@@ -3859,6 +3961,7 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
             return Promise.resolve(isInvalid);
         }
         gameDictEntry = getGameDictEntry(system, game, parents, catalog);
+        if( gameDictEntry.discImport ) return gameDictEntry.discError || "Wait for the disc import to finish.";
         if( gameDictEntry.status == STATUS_DOWNLOADING ) {
             return Promise.resolve(ERROR_MESSAGES.romNotYetDownloaded);
         }
@@ -3931,6 +4034,13 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
             }
         }
         properEmulatorResolution = null;
+
+        if( gameDictEntry && gameDictEntry.disc && system === SYSTEM_PC ) {
+            try {
+                await attachWindowsDisc({prefix: WINE_PREFIX, directory: generateGameDir(system, game, parents),
+                    disc: gameDictEntry.disc});
+            } catch(err) { return err.userMessage || "Could not attach the saved CD in Wine. Check the game files and Wine settings."; }
+        }
 
         let command = catalog[system].command;
         if( noGame && catalog[system].frontendCommand ) command = catalog[system].frontendCommand;
@@ -4031,7 +4141,7 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
         }
         // Stage controls after quitting the previous game, including its final
         // config writes. A refocus never touches the running game's bindings.
-        let restoreControls, resumeSession, speedPlan;
+        let restoreControls, resumeSession, speedPlan, midi;
         try {
             if( !noGame && system === SYSTEM_DOS && path.basename(command) === "dosbox" ) speedPlan = configureSpeed(system, "").plan;
             if( catalog[system].config ) {
@@ -4070,10 +4180,19 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
             }
             const options = {detached: true, stdio: 'ignore', env};
             if( system === SYSTEM_PC ) {
+                if( launchRom ) arguments.push(...wineDisplayArgs(gameDictEntry, launchRom, properResolution));
+                if( gameDictEntry && gameDictEntry.wineAudioLatencyMs && !env.PULSE_LATENCY_MSEC ) {
+                    options.env = {...env, PULSE_LATENCY_MSEC: String(gameDictEntry.wineAudioLatencyMs)};
+                }
+                if( gameDictEntry && gameDictEntry.disc ) options.env = await installerEnvironment(launchRom, options.env);
                 if( pcInstaller ) pcInstaller.stop();
                 pcInstaller = null;
                 // Installers often open additional files relative to their working directory.
-                if( launchRom ) options.cwd = path.dirname(launchRom.location);
+                if( launchRom ) {
+                    options.cwd = path.dirname(launchRom.location);
+                    midi = await startWineMidi(launchRom.location, pulseMuteOptions())
+                        .catch(err => console.warn("Wine MIDI unavailable:", err.message));
+                }
                 if( gameDictEntry && (!gameDictEntry.installer || launchRom.name === gameDictEntry.installer) ) {
                     // Take the snapshot before spawning. A fast installer may finish before the first poll.
                     pcInstaller = await preparePcInstaller({
@@ -4084,6 +4203,17 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
                 }
             }
             currentEmulator = proc.spawn(command, arguments, options);
+            if( system === SYSTEM_PC && !noGame ) {
+                // Wine's /wait launcher and the actual game have separate PIDs.
+                currentEmulator.signalWine = signal => {
+                    if( midi ) {
+                        if( signal === "SIGKILL" ) midi.stop();
+                        else midi.signal(signal);
+                    }
+                    signalWineGames(env.GUYSTATION_GAME_WINDOW, signal);
+                };
+                if( midi ) currentEmulator.once("close", midi.stop);
+            }
             if( system === SYSTEM_PC && pcInstaller && currentEmulator.pid ) pcInstaller.start(currentEmulator);
             // A profile edit can hide this system before Quit. Keep the
             // emulator's shutdown behavior with the process that needs it.
@@ -4103,6 +4233,7 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
                 currentEmulator.once("close", () => resumeSession.close().catch(console.error));
             }
         } catch(err) {
+            if( midi ) midi.stop();
             if( resumeSession ) await resumeSession.close();
             if( restoreControls ) await restoreControls();
             if( ps1LaunchDir ) await fsExtra.remove(ps1LaunchDir);
@@ -4124,11 +4255,25 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
         currentEmulator.menuRequested = false;
         if( env.GUYSTATION_GAME_WINDOW ) currentEmulator.windowEnv = env;
         if( system === SYSTEM_PC && !noGame ) {
-            // An installer or launcher may open the actual game in a second Wine process.
-            const changes = proc.spawn("xprop", ["-spy", "-root", "_NET_ACTIVE_WINDOW", "_NET_CLIENT_LIST"], {stdio: ["ignore", "pipe", "ignore"]});
+            // Wine may open a new game window, then drop fullscreen when it
+            // changes the display mode. Recheck after the resize has settled.
+            const emulator = currentEmulator;
+            let settle;
+            const changes = proc.spawn("xprop", ["-spy", "-root", "_NET_ACTIVE_WINDOW", "_NET_CLIENT_LIST",
+                "_NET_DESKTOP_GEOMETRY"], {stdio: ["ignore", "pipe", "ignore"]});
+            const fitWindow = () => {
+                if( emulator !== currentEmulator || emulator.menuRequested || stoppingGuystation ) return;
+                execFile("python3", ["scripts/game-window.py", "--active"], {env: emulator.windowEnv}).catch(console.error);
+            };
             changes.on("error", console.error);
-            changes.stdout.on("data", () => execFile("python3", ["scripts/game-window.py", "--active"], {env}).catch(console.error));
-            currentEmulator.once("close", () => changes.kill());
+            changes.stdout.on("data", () => {
+                clearTimeout(settle);
+                settle = setTimeout(fitWindow, 850);
+            });
+            emulator.once("close", () => {
+                clearTimeout(settle);
+                changes.kill();
+            });
         }
         if( ps1LaunchDir ) currentEmulator.once("close", () => fsExtra.remove(ps1LaunchDir).catch(console.error));
         currentEmulator.on('exit', blankCurrentGame);
@@ -4301,6 +4446,7 @@ async function quitGame(keepMediaPlayer = false) {
                         console.log(err);
                     }
                 }
+                if( currentEmulator.signalWine ) currentEmulator.signalWine("SIGKILL");
                 await execPromise( KILL_COMMAND + currentEmulator.pid );
             }
             catch(err) {
@@ -5254,7 +5400,8 @@ async function saveUploadedRom( file, system, game, parents, destinationSystem =
             await fsExtra.move(file.path, payload);
             await install(payload, path.join(gameDir, rom));
         }
-        await updateGameMetaData(system, game, parents, {rom, romCandidates, installer: null, status: null, percent: null});
+        await updateGameMetaData(system, game, parents, {rom, romCandidates, installer: null, status: null, percent: null,
+            disc: null, discImport: null, discError: null});
         return false;
     } catch(err) {
         for( const {target, backup} of installed.reverse() ) {
@@ -5281,7 +5428,10 @@ async function saveUploadedRom( file, system, game, parents, destinationSystem =
 async function downloadRom(url, system, game, parents, callback) {
     if( !downloadUrl(url) ) return ERROR_MESSAGES.invalidUrl;
     try {
-        await updateGameMetaData(system, game, parents, {status: STATUS_DOWNLOADING, percent: 0});
+        // A URL can replace a failed disc import. Only a real disc job can
+        // be cancelled by Delete Game while the transfer is in progress.
+        await updateGameMetaData(system, game, parents, {status: STATUS_DOWNLOADING, percent: 0,
+            discImport: null, discError: null});
     } catch(err) {
         return ERROR_MESSAGES.downloadRomError;
     }
@@ -5465,8 +5615,8 @@ function hasPendingDownload(entry) {
  * @param {Array<string>} parents - The parents of the track.
  * @returns {boolean} True if a track has symlinks being played, otherwise false.
  */
-function hasSymlinksBeingPlayed( system, game, parents ) {
-    let symlinks = getAllSymlinksToItem( system, game, parents, systemsDict[MEDIA].games );
+function hasSymlinksBeingPlayed( system, game, parents, catalog = systemsDict ) {
+    let symlinks = getAllSymlinksToItem( system, game, parents, catalog[MEDIA].games );
     for( let symlink of Object.keys(symlinks) ) {
         let symlinkEntry = symlinks[symlink];
         if( isBeingPlayed(MEDIA, symlinkEntry.game, symlinkEntry.parents) ) {
@@ -5647,7 +5797,8 @@ async function updateGame( oldSystem, oldGame, oldParents=[], system, game, file
             if( typeof file === STRING_TYPE ) {
                 if( file.startsWith("/") ) {
                     await updateGameMetaData(oldSystem, oldGame, oldParents, {
-                        rom: file, status: null, percent: null, installer: null, romCandidates: null
+                        rom: file, status: null, percent: null, installer: null, romCandidates: null,
+                        discImport: null, discError: null
                     });
                 } else {
                     if( !downloadUrl(file) ) return ERROR_MESSAGES.invalidUrl;
@@ -5851,10 +6002,16 @@ async function updatePlaylistSymlinksToItem( game, parents, oldGame, oldParents 
  * @param {Array<string>} [parents] - An array of parent folders for a game.
  * @param {boolean} [force] - True if the game validity check should be skipped.
  * @param {boolean} isPlaylist - Overwrite the default isPlaylist value when force is used.
+ * @param {Object} [request] - The requesting device for a disc cancellation.
  * @returns {Promise<boolean|string>} A promise containing an error message if there was an error, false if there was not.
  */
-async function deleteGame( system, game, parents=[], force, isPlaylist=false ) {
+async function deleteGame( system, game, parents=[], force, isPlaylist=false, request ) {
     let isFolder = false;
+    // The TV catalog may not yet include an import started by another player.
+    const deviceEntry = request && request.view && getGameDictEntry(system, game, parents, request.view.systems);
+    const view = deviceEntry && deviceEntry.discImport ? request.view : undefined;
+    const catalog = view ? view.systems : systemsDict;
+    const entry = !force && getGameDictEntry(system, game, parents, catalog);
 
     // Error check
     if( !force ) {
@@ -5862,12 +6019,11 @@ async function deleteGame( system, game, parents=[], force, isPlaylist=false ) {
         if( invalidName ) return Promise.resolve(invalidName);
 
         // Make sure the game and system are valid
-        isInvalid = isInvalidGame( system, game, parents );
+        const isInvalid = isInvalidGame( system, game, parents, catalog );
         if( isInvalid ) {
             // Check to see if it is a folder
-            let gameDictEntry = getGameDictEntry(system, game, parents);
-            if( gameDictEntry ) {
-                if( Object.keys(gameDictEntry.games).length ) {
+            if( entry ) {
+                if( Object.keys(entry.games).length ) {
                     if( !force ) return Promise.resolve(ERROR_MESSAGES.nonEmptyDirectory);
                 }
                 else {
@@ -5878,14 +6034,10 @@ async function deleteGame( system, game, parents=[], force, isPlaylist=false ) {
                 return Promise.resolve(isInvalid);
             }
         }
-        else {
-            let gameDictEntry = getGameDictEntry(system, game, parents);
-            if( gameDictEntry.isPlaylist ) {
-                isPlaylist = true;
-            }
-        }
-        // Don't allow updates while still trying to download
-        if( hasPendingDownload(getGameDictEntry(system, game, parents)) ) {
+        else if( entry.isPlaylist ) isPlaylist = true;
+        // Delete Game can cancel the specific disc read, never a download
+        // or an entire folder with an import still in progress.
+        if( !entry.discImport && hasPendingDownload(entry) ) {
             return Promise.resolve(ERROR_MESSAGES.romNotYetDownloaded);
         }
         // Can't change the save of a playing game
@@ -5893,10 +6045,11 @@ async function deleteGame( system, game, parents=[], force, isPlaylist=false ) {
             return Promise.resolve(ERROR_MESSAGES.gameBeingPlayed);
         }
         if( !isPlaylist && !isFolder && system == MEDIA ) {
-            if( hasSymlinksBeingPlayed( system, game, parents ) ) {
+            if( hasSymlinksBeingPlayed( system, game, parents, catalog ) ) {
                 return Promise.resolve(ERROR_MESSAGES.symlinkToItemBeingPlayed);
             }
         }
+        if( entry.discImport && sambaOn ) return (await storageDiscRequest(request, {system, game, parents})).error;
         // isBeingPlayedRecursive will work here since playlists are only one level deep folders
         // we don't have to check for this for folders since we can't delete empty folders
         if( isPlaylist && isBeingPlayedRecursive(system, game, parents)) {
@@ -5907,7 +6060,7 @@ async function deleteGame( system, game, parents=[], force, isPlaylist=false ) {
     if( !isFolder && !isPlaylist ) {
         // If this is a NAND game, make sure we have a directory in place
         // in case they want to play the game outside of guystation
-        let nandPath = await getNandPath( system, game, parents );
+        let nandPath = await getNandPath( system, game, parents, view );
         if( nandPath && (await fsExtra.exists(nandPath)) ) {
             try {
                 await fsExtra.unlink(nandPath);
@@ -5918,7 +6071,7 @@ async function deleteGame( system, game, parents=[], force, isPlaylist=false ) {
 
         // Recusively delete all the symlinks in the playlist
         if( system == MEDIA ) {
-            let symlinks = getAllSymlinksToItem( system, game, parents, systemsDict[MEDIA].games );
+            let symlinks = getAllSymlinksToItem( system, game, parents, catalog[MEDIA].games );
             for( let symlink of Object.keys(symlinks) ) {
                 let symlinkEntry = symlinks[symlink];
                 await deleteGame( MEDIA, symlinkEntry.game, symlinkEntry.parents, true );
@@ -5927,6 +6080,9 @@ async function deleteGame( system, game, parents=[], force, isPlaylist=false ) {
         }
     }
     
+    if( entry && entry.discImport ) {
+        await discImports.cancel(generateGameDir(system, game, parents));
+    }
     await fsExtra.remove( generateGameDir( system, game, parents ) );
     
     if( !force ) await getData();
@@ -5987,7 +6143,10 @@ async function pauseGame(emulator, playtime = recordCurrentPlaytime) {
     } else if( !isBrowserOrClone(currentSystem) && currentSystem != MEDIA ) {
         await ensureProperResolution(); // Instantly get the right resolution
         await execPromise( SLEEP_HALF_COMMAND ); // give time to go back to the menu
-        if( emulator === currentEmulator && playtime === recordCurrentPlaytime ) await execPromise( PAUSE_COMMAND + emulator.pid );
+        if( emulator === currentEmulator && playtime === recordCurrentPlaytime ) {
+            if( emulator.signalWine ) emulator.signalWine("SIGSTOP");
+            await execPromise( PAUSE_COMMAND + emulator.pid );
+        }
     }
     return Promise.resolve(false);
 }
@@ -6001,7 +6160,10 @@ async function resumeGame() {
     const emulator = currentEmulator;
     if(emulator && currentSystem !== "steam" && !isBrowserOrClone(currentSystem) && currentSystem != MEDIA) {
         await execPromise( SLEEP_HALF_COMMAND ); // give time to load to avoid button press issues
-        if( emulator === currentEmulator && !emulator.menuRequested ) await execPromise( RESUME_COMMAND + emulator.pid );
+        if( emulator === currentEmulator && !emulator.menuRequested ) {
+            if( emulator.signalWine ) emulator.signalWine("SIGCONT");
+            await execPromise( RESUME_COMMAND + emulator.pid );
+        }
     }
     return Promise.resolve(false);
 }

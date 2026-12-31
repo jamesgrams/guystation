@@ -33,6 +33,14 @@ async function run() {
     await context.resumeGame();
     assert.deepStrictEqual(commands, ["pause 42", "resume 42"]);
 
+    const signals = [];
+    next.signalWine = signal => signals.push(signal);
+    await context.pauseGame(next);
+    await context.resumeGame();
+    assert.deepStrictEqual(signals, ["SIGSTOP", "SIGCONT"]);
+    commands.splice(2);
+    delete next.signalWine;
+
     context.execPromise = async command => {
         if( command === "delay" ) context.recordCurrentPlaytime = () => {};
         else commands.push(command);
@@ -168,6 +176,7 @@ async function run() {
     events.length = 0;
     Object.assign(context, {
         currentEmulator: {pid: 66, speed},
+        discImports: {shutdown() { events.push("stop disc jobs"); }},
         stoppingGuystation: false, shadowLaunch: {shutdown() { events.push("stop Shadow"); }},
         localTvGamepads: null, expressStatic: null, expressDynamic: null, switch2Stream: {stop() {}},
         muteSubscription: null, ensureMuteTimeout: null, clearTimeout, hotwordRecording: null,
@@ -175,7 +184,7 @@ async function run() {
         process: {pid: 100, removeListener() {}, kill(pid, signal) { events.push([pid, signal]); }}
     });
     await Promise.all([context.stopGuystation(), context.stopGuystation()]);
-    assert.deepStrictEqual(events, ["release", "stop Shadow", [100, "SIGTERM"]]);
+    assert.deepStrictEqual(events, ["stop disc jobs", "release", "stop Shadow", [100, "SIGTERM"]]);
 }
 
 run().catch(error => { console.error(error); process.exitCode = 1; });

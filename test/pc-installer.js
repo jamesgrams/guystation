@@ -5,7 +5,7 @@ const {EventEmitter} = require("events");
 const fs = require("fs-extra");
 const os = require("os");
 const path = require("path");
-const {preparePcInstaller} = require("../src/lib/pc-installer");
+const {preparePcInstaller, signalWineGames, wineDisplayArgs} = require("../src/lib/pc-installer");
 const {readMetadataFile, updateMetadataFile} = require("../src/lib/game-files");
 
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -17,7 +17,48 @@ async function until(check) {
     }
 }
 
+async function checkWineProcesses(root) {
+    const calls = [];
+    const tag = "123-456";
+    const host = {root: path.join(root, "proc"), kill: (pid, signal) => calls.push([pid, signal])};
+    async function add(pid, exe, session = tag, loader = "wine-preloader") {
+        const dir = path.join(host.root, String(pid));
+        await fs.ensureDir(dir);
+        await fs.symlink("/fixture/drive_c/Games", path.join(dir, "cwd"));
+        await fs.symlink("/opt/wine/bin/" + loader, path.join(dir, "exe"));
+        await fs.writeFile(path.join(dir, "cmdline"), exe + "\0C:\\Games\\Another.exe\0");
+        await fs.writeFile(path.join(dir, "environ"), "WINEPREFIX=/fixture\0GUYSTATION_GAME_WINDOW=" + session + "\0");
+    }
+    // The wrapper and the Wine services carry exactly the same marker.
+    await add(301, "start.exe");
+    await add(302, "C:\\windows\\system32\\start.exe");
+    await add(303, "C:\\Windows\\arbitrary.exe", tag, "wine64-preloader");
+    await add(304, "Z:\\helpers\\services.exe");
+    await add(305, "C:\\Games\\Another.exe", tag + "0");
+    await add(306, "C:\\Games\\Native.exe", tag, "other-process");
+    await add(307, "C:\\Program Files (x86)\\My Game\\Game.exe");
+    await add(308, "E:\\Bonus\\Other.EXE", tag, "wine64-preloader");
+    await fs.mkdir(path.join(host.root, "309")); // Exit during enumeration.
+    await add(310, "Puzzle.exe");
+    await add(311, "services.exe");
+    for (const signal of ["SIGSTOP", "SIGCONT", "SIGKILL"]) {
+        assert.strictEqual(signalWineGames(tag, signal, host), 3);
+        assert.deepStrictEqual(calls.splice(0).sort(), [[307, signal], [308, signal], [310, signal]]);
+    }
+    assert.strictEqual(signalWineGames("", "SIGKILL", host), 0);
+    assert.strictEqual(signalWineGames(tag, "SIGINT", host), 0);
+    assert.deepStrictEqual(calls, []);
+}
+
 async function run() {
+    const display = {wineUseDesktopSize: true, installer: "disc/Install Game.exe"};
+    const program = {name: "Game.exe"};
+    assert.deepStrictEqual(wineDisplayArgs(display, program, "1920x1080"), ["/width", "1920", "/height", "1080"]);
+    assert.deepStrictEqual(wineDisplayArgs({}, program, "1920x1080"), []);
+    assert.deepStrictEqual(wineDisplayArgs(display, program, "unknown"), []);
+    for (const name of [display.installer, "disc/setup.exe", "disc/setup.msi"]) {
+        assert.deepStrictEqual(wineDisplayArgs(display, {name}, "1920x1080"), []);
+    }
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "guystation-pc-install-"));
     const filename = path.join(root, "metadata.json");
     const prefix = path.join(root, "Test Prefix");
@@ -38,6 +79,7 @@ async function run() {
         return child;
     }
     try {
+        await checkWineProcesses(root);
         // A fresh prefix may not exist until the installer starts. Wine
         // creates its own executables, and an installer may leave temp files.
         const child = await launch({rom: installer, sessions: [[10, 20]]});

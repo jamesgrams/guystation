@@ -42,7 +42,7 @@ if (typeof AudioWorkletProcessor !== "undefined") {
         }
     });
 } else window.walkie = (() => {
-    let connection, sending, speaker, audio, worklet, idle, nextFrame = 0;
+    let connection, sending, speaker, audio, worklet, idle, nextFrame = 0, listening = true;
     const Audio = window.AudioContext || window.webkitAudioContext;
     const moduleUrl = document.currentScript && document.currentScript.src || "/assets/walkie.js";
 
@@ -64,14 +64,16 @@ if (typeof AudioWorkletProcessor !== "undefined") {
         if (audio.state !== "running") audio.resume().catch(() => {});
         return audio;
     }
+    function closeAudio() {
+        clearTimeout(idle);
+        if (audio) audio.close().catch(() => {});
+        audio = worklet = null;
+        nextFrame = 0;
+    }
     function release() {
         if (!audio || sending || speaker) return;
         clearTimeout(idle);
-        idle = setTimeout(() => {
-            audio.close().catch(() => {});
-            audio = worklet = null;
-            nextFrame = 0;
-        }, 15000);
+        idle = setTimeout(closeAudio, 15000);
     }
 
     function play(data) {
@@ -240,20 +242,31 @@ if (typeof AudioWorkletProcessor !== "undefined") {
         return el;
     }
 
+    function syncListening() {
+        listening = window.localStorage.guystationReceiveWalkieTalkie !== "false";
+        if (!listening) {
+            speaker = null;
+            show();
+            // Stop queued speech immediately, even on an older relay that
+            // doesn't support unsubscribing. Leave a live mic alone.
+            if (!sending) closeAudio();
+        }
+        if (connection && connection.connected) connection.emit("walkie-listen", listening);
+    }
+
     function attach(socket) {
         connection = socket;
-        const listen = () => socket.emit("walkie-listen");
-        socket.on("connect", listen);
-        if (socket.connected) listen();
+        socket.on("connect", syncListening);
+        if (socket.connected) syncListening();
         socket.on("walkie-speaking", name => {
+            if (!listening) return;
             speaker = name;
             stop(sending);
             show();
             if (!Audio) return;
             try { context(); } catch (_) { return; }
             setTimeout(() => {
-                if (speaker === name) notify(audio.state === "running" ?
-                    name + " is talking" : "Tap to hear " + name);
+                if (speaker === name && audio && audio.state === "running") notify(name + " is talking");
             }, 100);
         });
         socket.on("walkie-voice", play);
@@ -261,11 +274,13 @@ if (typeof AudioWorkletProcessor !== "undefined") {
         const quiet = () => { speaker = null; show(); release(); };
         socket.on("walkie-quiet", quiet);
         socket.on("disconnect", () => { stop(sending); quiet(); });
+        // Ordinary browsers can block incoming audio until the first user
+        // gesture. Resume silently on normal navigation, never replay old speech.
         const unlock = () => { if (speaker && audio && audio.state !== "running") audio.resume().catch(() => {}); };
-        for (const event of ["pointerdown", "touchend", "keydown", "click"]) document.addEventListener(event, unlock, true);
+        for (const event of ["pointerdown", "pointerup", "touchend", "keydown", "click"]) document.addEventListener(event, unlock, true);
         window.addEventListener("blur", () => stop(sending));
         window.addEventListener("pagehide", () => stop(sending));
         document.addEventListener("visibilitychange", () => { if (document.hidden) stop(sending); });
     }
-    return {attach, button};
+    return {attach, button, syncListening};
 })();

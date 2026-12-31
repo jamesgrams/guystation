@@ -994,6 +994,27 @@ body:not(.bookshelf-mode) #time {
     background: linear-gradient(90deg, white var(--upload-progress, 0%), rgba(255, 255, 255, 0.5) var(--upload-progress, 0%));
 }
 
+#add-game-form button:disabled { opacity: .5; cursor: default; }
+#disc-inputs label { display: flex; align-items: center; }
+#disc-inputs label > span { flex: 0 0 205px; }
+#disc-inputs select { flex: 1; width: 0; min-width: 0; text-overflow: ellipsis; }
+#disc-inputs > div {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin: 10px 5px 20px;
+    font-size: 80%;
+    color: #ddd;
+}
+#disc-inputs [role="status"] { flex: 1; width: 0; overflow-wrap: anywhere; }
+#disc-inputs button {
+    margin: 0;
+    width: auto;
+    background: transparent;
+    color: white;
+    border: 1px solid #aaa;
+}
+
 .modal h2, .dying-modal h2 {
     text-align: center;
     margin: 10px;
@@ -1972,6 +1993,11 @@ body {
     white-space: nowrap;
 }
 
+.black-background .key-button.right-click .key-display {
+    white-space: normal;
+    line-height: 1;
+}
+
 .black-background .key-button.speed-up .key-display {
     font-size: 0;
 }
@@ -2422,6 +2448,26 @@ body {
     .modal > * > label > span, .dying-modal > * > label > span {
         display: block;
     }
+    #add-game-form:has(#disc-inputs) {
+        width: min(500px, 100vw - 20px);
+        box-sizing: border-box;
+        padding: 14px;
+        font-size: 22px;
+    }
+    #add-game-form:has(#disc-inputs) > label, #disc-inputs label {
+        display: grid;
+        grid-template-columns: 98px minmax(0, 1fr);
+        align-items: center;
+        padding-block: 1px;
+    }
+    #add-game-form:has(#disc-inputs) > label > span { width: auto; }
+    #add-game-form:has(#disc-inputs) :is(input, select) {
+        min-width: 0;
+        width: 100%;
+        box-sizing: border-box;
+        font-size: 20px;
+    }
+    #add-game-form:has(#disc-inputs) #folder-select-container label { width: 100%; }
     #screensaver-options label > span {
         width: 100%;
     }

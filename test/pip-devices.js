@@ -108,7 +108,7 @@ async function run() {
     });
     app.use((req, res) => res.json(data(req.url)));
 
-    async function device(name, mobile) {
+    async function device(name, mobile, query = "") {
         const page = await (await browser.createIncognitoBrowserContext()).newPage();
         page.setDefaultTimeout(10000);
         page.on("pageerror", error => errors.push(error.message));
@@ -120,7 +120,7 @@ async function run() {
             // Use loopback ICE candidates only.
             window.RTCPeerConnection = class extends RTCPeerConnection { constructor() { super(); } };
         }, name);
-        await page.goto("http://" + name + ".invalid/");
+        await page.goto("http://" + name + ".invalid/" + query);
         await page.waitForFunction(() => socket && socket.connected && document.querySelector(".system.selected"));
         await page.evaluate(() => {
             window.events = [];
@@ -167,6 +167,54 @@ async function run() {
             bounds.left >= 0 && bounds.top >= 0 && bounds.right <= innerWidth && bounds.bottom <= innerHeight;
     });
 
+    async function checkSharedLinks(receiver) {
+        const link = "https://youtu.be/abc_123-XYZ?si=abc%2Bdef&t=12#clip";
+        const query = new URLSearchParams({share_title: "Watch this", share_url: link,
+            share_text: "Another link https://other.invalid/", keep: "yes"});
+        const page = await device("Share", true, "?" + query + "#menu");
+        const value = () => page.$eval(".modal #pip-url-input", field => field.value);
+        await page.waitForSelector(".modal-shown #pip-url-input");
+        assert.strictEqual(await value(), link);
+        assert.strictEqual(await page.evaluate(() => location.search + location.hash), "?keep=yes#menu");
+        assert.strictEqual(await destination(page), "tv");
+        const den = await choose(page, "Den");
+        // Android can deliver another share to this same window.
+        await page.evaluate(url => sharePictureInPicture(url), channel.siteUrl);
+        assert.strictEqual(await value(), channel.siteUrl);
+        assert.strictEqual(await destination(page), den);
+        assert.strictEqual(await page.$$eval(".modal #pip-form", forms => forms.length), 1);
+        await page.reload();
+        await page.waitForFunction(() => socket && socket.connected && systemsDict);
+        assert(!await page.$(".modal #pip-form"), "Reload must not repeat a share");
+
+        await page.goto("http://share.invalid/?share_text=" + encodeURIComponent("Watch this\n(" + link + ")."));
+        await page.waitForSelector(".modal-shown #pip-url-input");
+        assert.strictEqual(await value(), link);
+        await dismiss(page);
+        // A share arriving during another dialog must wait for it to close.
+        await page.evaluate(link => {
+            const draft = document.createElement("textarea");
+            draft.value = "unsaved";
+            launchModal(draft);
+            sharePictureInPicture(link);
+        }, link);
+        assert.strictEqual(await page.$eval(".modal textarea", field => field.value), "unsaved");
+        await page.evaluate(() => closeModal());
+        await page.waitForSelector(".modal-shown #pip-url-input");
+        assert.strictEqual(await value(), link);
+        assert.deepStrictEqual(tv, [], "Share must never start TV playback automatically");
+        assert.deepStrictEqual(sources, [], "Share must wait for Apply before contacting another device");
+        await choose(page, "Den");
+        await button(page, "Apply");
+        await playing(receiver, 160);
+        assert.strictEqual(sources[0].url, link);
+        await page.click("#toggle-fs-pip");
+        await receiver.waitForSelector("#device-pip.expanded");
+        await button(page, "Stop");
+        await receiver.waitForSelector("#device-pip", {hidden: true});
+        await page.close();
+    }
+
     try {
         for (const url of ["file:///etc/hosts", "javascript:alert(1)", "https://user:pass@site.invalid/",
             "https://site.invalid/stream.html"]) await assert.rejects(station.resolveDevicePip({url}));
@@ -181,9 +229,12 @@ async function run() {
         browser = await puppeteer.launch({executablePath: process.env.CHROME_BIN || "/usr/bin/google-chrome",
             args: ["--no-sandbox", "--no-proxy-server", "--disable-features=WebRtcHideLocalIpsWithMdns",
                 "--host-resolver-rules=MAP *.invalid 127.0.0.1:" + server.address().port + ", MAP * ~NOTFOUND"]});
-        tab = await browser.newPage();
         const sender = await device("Phone", true);
         const receiver = await device("Den", false);
+        tab = await browser.newPage();
+        await checkSharedLinks(receiver);
+        tab = await browser.newPage();
+        sources.length = commands.length = 0;
         const startMediaPip = async () => {
             await open(sender);
             await choose(sender, "Den");

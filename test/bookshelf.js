@@ -39,9 +39,12 @@ const systems = {
     snes: {games: {Echo: game("Echo", {cover}), Lake: game("Lake"), Moon: game("Moon"), Ridge: game("Ridge"), Snow: game("Snow")}}
 };
 
-async function checkShadowShortcuts(browser) {
+async function checkShadowShortcuts(browser, status) {
     const context = await browser.createIncognitoBrowserContext();
     try {
+        // Running Management requests the current catalog when it opens.
+        systems.snes.games.Lake.playing = true;
+        status.tvGame = {system: "snes", game: "Lake", parents: [], tvSessionId: "tv", paused: false};
         const page = await context.newPage();
         page.setDefaultTimeout(6000);
         const errors = [];
@@ -65,7 +68,6 @@ async function checkShadowShortcuts(browser) {
             };
             quitGame = () => shortcutEvents.push("TV Quit");
             goHome = () => shortcutEvents.push("TV Home");
-            systemsDict.snes.games.Lake.playing = true;
             updateShadowGames(games);
             rememberShadowVisit("film");
             rememberShadowVisit("leaf");
@@ -82,12 +84,18 @@ async function checkShadowShortcuts(browser) {
             "Home selects this browser's most recent visit, even when a different shadow game is selected");
         assert.deepStrictEqual(await page.evaluate(() => shortcutEvents), []);
         await page.keyboard.press("Escape");
+        await page.waitForSelector(".modal #shadow-games-form");
+        assert.strictEqual(await page.$(".modal #are-you-sure"), null);
+        assert.deepStrictEqual(await page.$$eval(".modal [data-quit-id]", rows => rows.map(row => row.dataset.quitId)),
+            ["tv", ...games.map(game => game.quitId)]);
+        assert.deepStrictEqual(await page.evaluate(() => shortcutEvents), [], "Double Escape only opens Running Management");
+        await page.click(".modal #quit-shadow-game");
         await page.waitForSelector(".modal #are-you-sure");
-        assert.match(await page.$eval("#are-you-sure", form => form.innerText), /Quit all 3 Shadow games for everyone/);
+        assert.match(await page.$eval(".modal #are-you-sure", form => form.innerText), /Quit all 3 Shadow games for everyone/);
         assert.deepStrictEqual(await page.$$eval(".modal .shadow-quit-list li", items =>
             items.map(item => [item.firstChild.textContent, item.querySelector("small").textContent])),
             [["Film", "Media"], ["Leaf", "NES › Folder › Archive"], ["Bookmark", "Browser"]]);
-        assert.deepStrictEqual(await page.evaluate(() => shortcutEvents), [], "Double Escape must wait for confirmation");
+        assert.deepStrictEqual(await page.evaluate(() => shortcutEvents), [], "Quit All must wait for confirmation");
         assert.strictEqual(await page.$eval("#search", input => input.value), "");
         assert.strictEqual(await page.$$eval(".system.selected .game.children-showing", items => items.length), 2);
         await page.click(".modal #are-you-sure button:last-child");
@@ -98,15 +106,50 @@ async function checkShadowShortcuts(browser) {
         // No remaining Shadow games must never redirect a shortcut to the TV.
         await page.keyboard.press("Escape");
         await page.keyboard.press("Escape");
+        await page.waitForSelector(".modal #shadow-games-form");
+        assert(await page.$eval(".modal #quit-shadow-game", button => button.hidden));
+        assert(await page.$('.modal [data-quit-id="tv"]'));
         assert.deepStrictEqual(await page.evaluate(() => shortcutEvents), quit);
-        await page.evaluate(() => { localStorage.guystationShadowMode = "false"; });
+        await page.evaluate(() => { closeModal(true); localStorage.guystationShadowMode = "false"; });
+        await page.waitForFunction(() => !disableMenuControls);
         await page.keyboard.press("Escape");
         assert.deepStrictEqual(await selected(), ["snes", "Lake", false]);
         assert.deepStrictEqual(await page.evaluate(() => shortcutEvents), quit);
+        await page.keyboard.press("Escape");
+        assert.deepStrictEqual(await page.evaluate(() => shortcutEvents), [...quit, "TV Quit"]);
         assert.deepStrictEqual(errors, []);
     } finally {
+        delete systems.snes.games.Lake.playing;
+        delete status.tvGame;
         await context.close();
     }
+}
+
+async function checkSteamEditing(page) {
+    await page.evaluate(() => {
+        for (const action of ["add-game", "update-game", "delete-game", "add-save", "change-save", "update-save", "delete-save"]) {
+            const button = document.getElementById(action);
+            if (!button.onclick || button.matches(".inactive, :disabled")) throw Error(action + " disabled on Steam");
+            button.click();
+            const form = document.querySelector(".modal #" + action + "-form");
+            if (!form) throw Error(action + " did not open");
+            const systems = form.querySelectorAll("#system-select, #old-system-select");
+            if (systems.length !== (action === "update-game" ? 2 : 1)) throw Error("Missing system picker in " + action);
+            for (const select of systems) {
+                if (!select.value || select.querySelector('option[value="steam"]')) throw Error("Invalid Steam fallback in " + action);
+                if (select.value !== "snes") throw Error(action + " should start on the closest populated shelf, got " + select.value);
+            }
+            if (action !== "add-game") {
+                const game = form.querySelector("#game-select, #old-game-select").value;
+                const highlighted = document.querySelector('.system[data-system="snes"] .game.selected');
+                if (highlighted && game !== decodeURIComponent(highlighted.dataset.game)) throw Error("Lost the adjacent game in " + action);
+                const entry = getGamesInFolder(extractParentsFromFolderMenu(action === "update-game", form), systems[0].value)[game];
+                if (!entry || (action.endsWith("-save") && !entry.saves)) throw Error("Invalid game fallback in " + action);
+            }
+            closeModal(true);
+        }
+    });
+    await page.waitForFunction(() => !disableMenuControls && !document.querySelector(".dying-modal"));
 }
 
 async function checkLoadingTrain(page) {
@@ -1198,7 +1241,7 @@ async function run() {
         browser = await puppeteer.launch({executablePath: process.env.CHROME_BIN ||
             (fs.existsSync("/usr/bin/google-chrome") ? "/usr/bin/google-chrome" : puppeteer.executablePath()),
             args: ["--no-sandbox", "--no-proxy-server", "--host-resolver-rules=MAP guystation.invalid 127.0.0.1:" + server.address().port]});
-        await checkShadowShortcuts(browser);
+        await checkShadowShortcuts(browser, status);
         const page = await browser.newPage();
         await page.evaluateOnNewDocument(() => {
             // Isolate the fixture from controllers being used on the host.
@@ -1614,7 +1657,7 @@ async function run() {
         assert.strictEqual(await page.$("#settings-form #back-to-power-options"), null);
         assert.deepStrictEqual(await page.$$eval("#settings-form h3, #settings-form input[type='checkbox'], #settings-form button",
             controls => controls.map(el => el.matches("input") ? el.id : el.textContent.trim())), [
-            "Browser", "classic-view", "require-manual-quit", "remote-mode-checkbox", "shadow-mode", "speed-overlay", "Preview",
+            "Browser", "classic-view", "require-manual-quit", "remote-mode-checkbox", "shadow-mode", "speed-overlay", "receive-walkie-talkie", "Preview",
             "System", "windowed-checkbox", "dedicated-menu-window", "motion-detect-game-checkbox", "Update"
         ]);
         assert.strictEqual(await page.$eval("#require-manual-quit", el => el.closest("label").textContent.trim()), "Require Quit");
@@ -2483,8 +2526,7 @@ async function run() {
         assert.strictEqual(await page.$eval(card("steam", "70") + " .bookshelf-fallback", el => el.textContent), "Alpha");
         assert.strictEqual(await page.$eval(scope("steam") + " .bookshelf-heading img", el => el.complete && el.naturalWidth > 0), true);
         assert.strictEqual(await page.$(scope("steam") + " .current-save"), null);
-        assert(await page.evaluate(() => ["add-game","update-game","delete-game","add-save","change-save","update-save","delete-save"]
-            .every(id => !document.getElementById(id).onclick)));
+        await checkSteamEditing(page);
         const steamLibrary = {system: "steam", game: null, parents: []};
         const steamHeading = scope("steam") + " .bookshelf-heading button";
         const waitForSeparateClick = () => page.waitForFunction(() => !menuLaunchTaps.has("pointer") ||
@@ -2515,6 +2557,8 @@ async function run() {
             return [result, Array.from(editSystems).some(option => option.value === "steam"), Array.from(motionGames, option => [option.value, option.text])];
         });
         assert.deepStrictEqual(checks, [["70"], false, [["70", "Alpha"], ["10", "Zeta"]]]);
+        // The only search match is on Steam. Editing still needs a real game from another shelf.
+        await checkSteamEditing(page);
         await page.evaluate(() => {
             localStorage.guystationMenuView = "classic";
             redraw();
@@ -2547,6 +2591,7 @@ async function run() {
             draw(start);
         });
         assert.strictEqual(await page.$(".system.selected .game"), null);
+        await checkSteamEditing(page);
         await page.focus(classicSteamHeading);
         await page.keyboard.press("Enter");
         await checkLaunch(steamLibrary);

@@ -191,6 +191,55 @@ async function checkSpeedAction(page, count) {
     assert(!await visible());
 }
 
+async function checkRightClick(page, touch) {
+    const selector = ".black-background .key-button.right-click";
+    await page.click("#edit-button");
+    await page.click("#action-button");
+    await page.click("#action-button");
+    await page.select(".black-background .key-select", "Right Click");
+    await page.select(".black-background .key-button.right-click + .key-button .key-select", "⎋");
+    await page.click("#edit-button");
+    await page.click("#exit-button");
+    await page.click(fullscreen);
+    assert(await page.$eval(selector, button => {
+        const other = button.nextElementSibling;
+        const display = button.querySelector(".key-display").getBoundingClientRect();
+        const box = button.getBoundingClientRect();
+        return display.width <= box.width && display.height <= box.height &&
+            button.offsetWidth === other.offsetWidth && button.offsetHeight === other.offsetHeight &&
+            getComputedStyle(button).opacity === getComputedStyle(other).opacity;
+    }), "Right Click persists in the layout and matches the other touch buttons");
+    const picture = await rect(page);
+    const onVideo = {id: 2, x: picture.x + picture.width / 2, y: picture.y + picture.height / 2};
+    const modifier = {id: 1, x: 80, y: 705};
+    const send = (type, ...touchPoints) => touch.send("Input.dispatchTouchEvent", {type, touchPoints});
+    const packets = () => page.evaluate(() => sent.splice(0).map(e => [e.path, e.data.button, e.data.down]));
+    await page.evaluate(() => { sent.length = 0; });
+    await send("touchStart", modifier);
+    assert.deepStrictEqual(await packets(), [], "A modifier alone does not send a host event");
+    await send("touchStart", modifier, onVideo);
+    await page.$eval(selector, button => button.releaseTouches());
+    await send("touchEnd");
+    assert.deepStrictEqual(await packets(), [["/screencast/pointer", "right", true], ["/screencast/pointer", "right", false]],
+        "Releasing the modifier first cannot leave a right-button drag stuck");
+    await send("touchStart", modifier);
+    await send("touchCancel");
+    await page.touchscreen.tap(onVideo.x, onVideo.y);
+    assert.deepStrictEqual(await packets(), [["/screencast/pointer", "left", true], ["/screencast/pointer", "left", false]]);
+    await page.touchscreen.tap(210, 705);
+    assert.deepStrictEqual(await page.evaluate(() => sent.splice(0).map(e => [e.path, e.data.buttons, e.data.down])),
+        [["/screencast/buttons", [27], true], ["/screencast/buttons", [27], false]], "Touch Escape sends one press");
+    await page.evaluate(() => { shadowViewer = {ready: true, token: "test-shadow"}; });
+    await send("touchStart", modifier);
+    await send("touchStart", modifier, onVideo);
+    await send("touchEnd");
+    assert.deepStrictEqual(await page.evaluate(() => {
+        shadowViewer = null;
+        return sent.splice(0).map(({path, data}) => [path, data.token, data.path, data.body.button, data.body.down]);
+    }), [["shadow-input", "test-shadow", "/screencast/pointer", "right", true],
+        ["shadow-input", "test-shadow", "/screencast/pointer", "right", false]], "Shadow clicks stay on the private display");
+}
+
 async function checkSpeedUp(page, touch) {
     const speed = ".black-background .key-button.speed-up";
     const visible = () => page.$eval(speed, button => !!button.offsetWidth);
@@ -510,6 +559,7 @@ async function run() {
         await page.click(fullscreen);
         await page.touchscreen.tap(80, 705);
         assert(await page.evaluate(() => sent.some(e => e.path === "/screencast/buttons" && e.data.down)));
+        await checkRightClick(page, touch);
         await checkSpeedUp(page, touch);
         await page.evaluate(() => { delete localStorage.guystationShadowSpeedButton; });
         await page.setViewport({width: 1024, height: 768, hasTouch: false, isMobile: false});

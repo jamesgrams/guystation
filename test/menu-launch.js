@@ -544,18 +544,8 @@ function checkShadowMenuHome() {
         {quitId: "other", system: "snes", game: "Two", parents: []}];
     client.rememberShadowVisit("first");
     client.goToPlayingGame = shadow => actions.push(shadow ? "select " + client.lastShadowGame().quitId : "TV");
-    let confirm;
-    client.displayConfirm = (question, yes) => {
-        assert.match(question, /Quit all 2 Shadow games for everyone/);
-        actions.push("confirm");
-        confirm = yes;
-    };
-    client.socket.connected = true;
-    client.socket.on("shadow-quit-all", ({quitIds}, ack) => {
-        actions.push("quit " + quitIds.join(","));
-        ack({ok: true});
-    });
-    client.closeModal = client.createToast = () => {};
+    client.displayRunningGames = () => actions.push("manage");
+    client.confirmQuitAllShadows = () => assert.fail("A shortcut must not request Quit All");
     client.setTimeout = (fn, delay) => {
         const timer = {fn, due: now + delay};
         if( fn !== client.manageGamepadInput ) timers.add(timer);
@@ -583,21 +573,19 @@ function checkShadowMenuHome() {
         "Mapped Escape and separate pads never combine");
     poll(20, 1, true);
     poll(20, 1, false);
-    assert.deepStrictEqual(actions.splice(0), ["select first", "confirm"]);
-    confirm();
-    assert.deepStrictEqual(actions.splice(0), ["quit first,other"]);
+    assert.deepStrictEqual(actions.splice(0), ["select first", "manage"]);
     poll(600, 0, true);
     poll(2499);
     assert.deepStrictEqual(actions.splice(0), ["select first"]);
     poll(1);
     poll(50, 0, false);
-    assert.deepStrictEqual(actions.splice(0), ["confirm"], "A long Home press also needs confirmation");
+    assert.deepStrictEqual(actions.splice(0), ["manage"], "A long Home press opens Running Management");
     poll(600, 0, true);
     client.shadowGames[1] = {quitId: "replacement"};
-    client.alertError = message => assert.match(message, /games changed/);
-    confirm();
     poll(2500);
     poll(20, 0, false);
+    assert.deepStrictEqual(actions.splice(0), ["select first", "manage"],
+        "The manager can show the current list even if games changed during the hold");
     poll(20, 1, true);
     client.window.dispatchEvent({type: "gamepaddisconnected", gamepad: pads[1]});
     poll(2500, 1, false);
@@ -605,8 +593,8 @@ function checkShadowMenuHome() {
     client.window.localStorage.guystationShadowMode = "false";
     poll(2500);
     client.document.onkeyup(esc);
-    assert.deepStrictEqual(actions, ["select first", "select first", "select first"],
-        "A stale confirmation or hold must not quit a replacement game or the TV");
+    assert.deepStrictEqual(actions, ["select first", "select first"],
+        "Disconnecting the controller or changing modes cancels the hold");
 }
 
 function checkRemoteMediaHome() {

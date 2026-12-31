@@ -12,7 +12,9 @@ async function test() {
     }
     const browser = await puppeteer.launch({
         executablePath: process.env.CHROME || "/usr/bin/google-chrome",
-        args: ["--mute-audio", ...(process.getuid && !process.getuid() ? ["--no-sandbox"] : [])]
+        // Opening a host audio device can stall the mocked permission callback
+        // beyond the bridge's gesture timeout. Playback is tested in test/walkie.js.
+        args: ["--mute-audio", "--disable-audio-output", ...(process.getuid && !process.getuid() ? ["--no-sandbox"] : [])]
     });
     try {
         const page = await browser.newPage();

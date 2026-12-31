@@ -77,7 +77,7 @@ public final class MainActivity extends Activity {
     private VibrationEffect buttonPress;
     private boolean configuring;
     private boolean ready, authenticating;
-    private String remoteId, pendingLink, loadingLink;
+    private String remoteId, pendingLink;
     private int navigation;
 
     @Override protected void onCreate(Bundle state) {
@@ -118,7 +118,7 @@ public final class MainActivity extends Activity {
         boolean autoBefore = Station.settings.getBoolean("automatic", false);
         AppSettings panel = new AppSettings(this, () -> {
             if (previous != null && !previous.equals(Station.ORIGIN)) {
-                pendingLink = loadingLink = remoteId = null;
+                pendingLink = remoteId = null;
                 gallery.clear();
                 MediaControls.dismissed = null;
             }
@@ -197,7 +197,6 @@ public final class MainActivity extends Activity {
                         offline != null && offline.getVisibility() == View.VISIBLE) return;
                 if (!ready) {
                     ready = true;
-                    loadingLink = null;
                     attachBridge();
                     gameLinks.attach();
                     media.connected();
@@ -483,13 +482,7 @@ public final class MainActivity extends Activity {
             offline.setVisibility(View.GONE);
             offlineReason.setText(Station.HOST);
         }
-        Uri.Builder url = Uri.parse(Station.ORIGIN + "/").buildUpon();
-        if (pendingLink != null) {
-            loadingLink = pendingLink;
-            pendingLink = null;
-        }
-        if (loadingLink != null) url.appendQueryParameter("share_url", loadingLink);
-        web.loadUrl(url.build().toString());
+        web.loadUrl(Station.ORIGIN + "/");
     }
 
     private void deliverAction() {
@@ -497,17 +490,12 @@ public final class MainActivity extends Activity {
         gameLinks.deliver();
         gallery.open(web);
         if (pendingLink != null) {
-            // Reuse the PWA's Picture-in-Picture request without reloading a running viewer.
+            // Use the same picker on a cold start and when returning to a running viewer.
             String link = pendingLink;
             pendingLink = null;
-            web.evaluateJavascript("(function(){if(!window.makeRequest)return false;"
-                    + "makeRequest('POST','/pip/start',{url:" + JSONObject.quote(link) + ",muteMode:'game'},"
-                    + "r=>standardSuccess(r,'PIP enabled',null,null,null,null,null,null,true),standardFailure);"
-                    + "return true;})()", result -> {
-                if ("false".equals(result)) {
-                    pendingLink = link;
-                    loadHome();
-                }
+            web.evaluateJavascript("(function(){if(!window.sharePictureInPicture)return false;"
+                    + "sharePictureInPicture(" + JSONObject.quote(link) + ");return true;})()", result -> {
+                if ("false".equals(result)) toast("Update your GuyStation server to choose where to play shared links.");
             });
         }
         if (remoteId != null) {

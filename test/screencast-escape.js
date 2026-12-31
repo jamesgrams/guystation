@@ -65,6 +65,7 @@ async function run() {
         const host = vm.createContext({
             menuPage: page, currentEmulator: null, fullscreenPip: false, hookLocked: false,
             SYSTEM_DOS: "dos", SYSTEM_PC: "pc", MEDIA: "media", currentSystem: null, currentGameStart: null, recordCurrentPlaytime: null,
+            BROWSER: "browser", browsePage: null, LOCALHOST: "localhost", IP: "192.0.2.24", PORT: 8080, URL,
             ESCAPE_DOUBLE_TAP_MS: 500, escapeTaps: new Map(), localEscapeSource: Symbol("keyboard"),
             localEscapeDown: false, sendingGameEscape: false, screencastGameEscapes: new Set(), setTimeout,
             screencastKeyboardWrite: Promise.resolve(), screencastMenuEscapes: new Set(),
@@ -150,6 +151,16 @@ async function run() {
 
         host.fullscreenPip = false;
         host.currentGameStart = 1;
+        host.currentSystem = "browser";
+        host.currentEmulator = true;
+        for (const site of ["http://localhost/assets/stream.html?camera=1", "https://example.test/"]) {
+            host.browsePage = {isClosed: () => false, url: () => site};
+            const before = homes;
+            await press(true);
+            await press(false);
+            assert.strictEqual(homes, before + 1, "one Escape returns Home from Browser, including Stream");
+            assert.deepStrictEqual(native, [], "Escape must not exit the host's fullscreen browser");
+        }
         let target = "123";
         host.fs = {promises: {readFile: async () => "GUYSTATION_GAME_WINDOW=fixture\0"}};
         host.execFile = async (program, args) => {

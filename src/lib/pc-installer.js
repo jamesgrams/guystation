@@ -1,6 +1,7 @@
 "use strict";
 
-const fs = require("fs").promises;
+const procfs = require("fs");
+const fs = procfs.promises;
 const {O_RDONLY, O_NOFOLLOW, O_NONBLOCK} = require("fs").constants;
 const path = require("path");
 const {updateMetadataFile} = require("./game-files");
@@ -8,6 +9,45 @@ const {updateMetadataFile} = require("./game-files");
 // Wine itself populates several of these on the first launch of a new prefix.
 const systemFolder = /^(Common Files|InstallShield Installation Information|Windows Media Player|Internet Explorer|Windows NT)$/i;
 const auxiliary = /(?:unins(?:t(?:all(?:er)?)?)?\d*|^(?:setup|install|dxsetup|vcredist|vc_redist|crashreporter|unitycrashhandler)(?:[._ -]?(?:x86|x64|32|64))?)\.exe$/i;
+
+// Older games may switch the TV to a video mode without reliable HDMI
+// audio. Only pass these switches to a game explicitly known to accept them.
+function wineDisplayArgs(entry, rom, resolution) {
+    if (!entry || entry.wineUseDesktopSize !== true || !rom || rom.name === entry.installer ||
+        !/\.exe$/i.test(rom.name) || auxiliary.test(path.basename(rom.name))) return [];
+    const size = /^(\d{3,5})x(\d{3,5})$/.exec(resolution);
+    return size ? ["/width", size[1], "/height", size[2]] : [];
+}
+
+// Wine start /wait /unix can leave the game in its own session, reparented
+// to init. Wine's shared services also inherit the tag on a cold start.
+function signalWineGames(tag, signal, host = {root: "/proc", kill: process.kill}) {
+    if (!tag || typeof tag !== "string" || !["SIGSTOP", "SIGCONT", "SIGTERM", "SIGKILL"].includes(signal)) return 0;
+    const marker = "GUYSTATION_GAME_WINDOW=" + tag;
+    let count = 0;
+    for (const entry of procfs.readdirSync(host.root)) {
+        if (!/^[1-9]\d*$/.test(entry) || +entry <= 1 || +entry === process.pid) continue;
+        const dir = path.join(host.root, entry);
+        try {
+            const owner = procfs.statSync(dir);
+            if (owner.uid !== process.getuid() || !/\/wine(?:64)?(?:-preloader)?$/.test(procfs.readlinkSync(dir + "/exe"))) continue;
+            let exe = procfs.readFileSync(dir + "/cmdline", "utf8").split("\0")[0].replace(/\\/g, "/");
+            // A collection's launcher can start a game by basename alone.
+            if (/^[^/]+\.exe$/i.test(exe)) exe = path.join(procfs.readlinkSync(dir + "/cwd"), exe);
+            if (!/^(?:[a-z]:)?\/.+\.exe$/i.test(exe) || /\/(?:windows|winnt|system32|syswow64)\//i.test(exe) ||
+                /\/(?:start|services|winedevice|explorer|svchost|rpcss|plugplay|wineboot|conhost|winemenubuilder|msiexec|rundll32)\.exe$/i.test(exe)) continue;
+            // Recheck identity synchronously so exiting processes and recycled
+            // PIDs cannot be confused with another game between event-loop turns.
+            if (!procfs.readFileSync(dir + "/environ", "utf8").split("\0").includes(marker) ||
+                procfs.statSync(dir).ino !== owner.ino) continue;
+            host.kill(+entry, signal);
+            ++count;
+        } catch (err) {
+            if (!["ENOENT", "ESRCH", "EACCES"].includes(err.code)) throw err;
+        }
+    }
+    return count;
+}
 
 // Ignore symlinks, in-progress files and entries removed while scanning.
 async function executable(file) {
@@ -112,4 +152,4 @@ async function preparePcInstaller({prefix, game, entry, filename, refresh, inter
     return {start, stop};
 }
 
-module.exports = {preparePcInstaller};
+module.exports = {preparePcInstaller, signalWineGames, wineDisplayArgs};

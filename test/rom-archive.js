@@ -183,7 +183,8 @@ async function check() {
         metadata.status = "downloading";
         await fs.writeFile(archive, binary(912));
         await upload("pc", "Plain.exe");
-        assert.deepStrictEqual(metadata, {rom: "Plain.exe", installer: null, romCandidates: null, percent: null, status: null});
+        assert.deepStrictEqual(metadata, {rom: "Plain.exe", installer: null, romCandidates: null, percent: null, status: null,
+            disc: null, discImport: null, discError: null});
     } finally {
         await fs.remove(root);
     }

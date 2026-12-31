@@ -94,7 +94,7 @@ async function run() {
                 return {path: file, originalname: "movie.mp4"};
             }
         });
-        for (const name of ["addGame", "updateGame", "getGameDictEntry", "isInvalidGame", "isBrowserOrClone",
+        for (const name of ["addGame", "updateGame", "deleteGame", "getGameDictEntry", "isInvalidGame", "isBrowserOrClone",
             "generateRomLocation", "hasPendingDownload", "downloadRom", "downloadRomBackground", "removeReplacedRom",
             "isInvalidFileName", "saveUploadedRom", "gameArchiveType", "unpackGetLargestFile"]) {
             vm.runInContext(source.match(new RegExp("^(?:async )?function " + name + "\\([^]*?^\\}", "m"))[0], ctx);
@@ -130,6 +130,22 @@ async function run() {
             ["No Length", "missing-size.webm"]]) {
             assert.deepStrictEqual(await readMetadataFile(meta("media", name)), {rom});
             assert.deepStrictEqual(await fs.readFile(path.join(dir("media", name), rom)), bytes);
+        }
+        assert.deepStrictEqual(await readMetadataFile(meta("media", "Broken")), {status: "failed"});
+        // Retrying a failed disc import with a URL starts an ordinary download.
+        // Deleting it before publication would leave a transfer with no owner.
+        await updateMetadataFile(meta("media", "Broken"), {discImport: "old", discError: "Unreadable CD"});
+        await ctx.getData();
+        ctx.requestLocked = true;
+        try {
+            assert.strictEqual(await ctx.updateGame("media", "Broken", [], "media", "", base + "/missing", []), false);
+            assert.strictEqual(await ctx.deleteGame("media", "Broken", []), "pending");
+            const pending = await readMetadataFile(meta("media", "Broken"));
+            assert.strictEqual(pending.status, "downloading");
+            assert(!pending.discImport && !pending.discError);
+        } finally {
+            ctx.requestLocked = false;
+            await finish();
         }
         assert.deepStrictEqual(await readMetadataFile(meta("media", "Broken")), {status: "failed"});
         const replace = (file, name = "") => ctx.updateGame("media", "Movie", [], "media", name, file, []);

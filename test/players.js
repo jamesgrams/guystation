@@ -26,7 +26,7 @@ async function fixture(root, storagePort) {
         axios: axios.create({proxy: false}), sambaSystemMetadata: null, sambaCatalogHash: null,
         requestLocked: false, currentEmulator: null, pendingGameLaunches: 0, tvSessionId: null, randomBytes: require("crypto").randomBytes,
         shadowLaunch: {running: () => false, protects: () => false, conflict: () => false},
-        SYSTEM_PS1: "ps1", SYSTEM_N64: "n64", SYSTEM_PSP: "psp", STARTUP_ACTIVATE_TRIES: 1,
+        SYSTEM_PS1: "ps1", SYSTEM_N64: "n64", SYSTEM_PSP: "psp", SYSTEM_PC: "pc", STARTUP_ACTIVATE_TRIES: 1,
         syncMenuInput() {}, startLaunchCover() {}, stopLaunchCover() {}, toggleSoundCardProfile() {}, updateMute() {},
         launchBrowseTab: url => assert.strictEqual(url, "https://example.org/"),
         SYSTEMS_DIR_FULL: path.join(root, "systems"), SEPARATOR: "/", GAMES_DIR: "games", SAVES_DIR: "saves",
