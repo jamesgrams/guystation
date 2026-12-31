@@ -1162,6 +1162,8 @@ function load() {
 function refreshMenuCatalog(responseText, requestedHash) {
     if( requestedHash !== systemsDictHash ) return;
     var response = JSON.parse(responseText);
+    var pipChanged = "fullscreenPip" in response && response.fullscreenPip !== fullscreenPip;
+    if( pipChanged ) fullscreenPip = response.fullscreenPip;
     updateTVGame(response);
     if( response.systems ) {
         if( window.playerProfiles ) window.playerProfiles.sync(response.player);
@@ -1173,10 +1175,9 @@ function refreshMenuCatalog(responseText, requestedHash) {
         systemsDictHashNoPlaytimeInfo = response.systemsDictHashNoPlaytimeInfo;
         redraw(null, null, null, null, null, null, true);
     }
-    else if(response.fullscreenPip !== fullscreenPip) {
+    else if( pipChanged ) {
         createToast( CHANGES_DETECTED );
-        fullscreenPip = response.fullscreenPip;
-        toggleButtons();
+        updateHomeStopButtons();
     }
 }
 
@@ -3118,6 +3119,34 @@ function toggleMenuFolder(folder) {
     saveMenuPosition();
 }
 
+// A paused TV or Shadow game can still be stopped. Pausing local media
+// leaves the player open, so its screen can still go Home.
+function updateHomeStopButtons() {
+    var stop = document.getElementById("quit-game");
+    var home = document.getElementById("go-home");
+    var tv = !!tvGame || !!document.querySelector(".system.playing, .game.playing");
+    var homeOnTV = fullscreenPip || (tv && !(tvGame && tvGame.paused));
+    var local = runningLocalGames().length > 0;
+    var canStop = tv || local || shadowGames.length > 0;
+    var canGoHome = homeOnTV || local || shadowGames.some(game => game.playing) ||
+        (window.deviceLaunch && window.deviceLaunch.hasViewer && window.deviceLaunch.hasViewer());
+    stop.manageOnly = !tv;
+    stop.disabled = !canStop;
+    stop.classList.toggle("inactive", stop.disabled);
+    stop.onclick = !canStop ? null : function(e) {
+        e.stopPropagation();
+        if( tv ) quitGame();
+        else displayRunningGames();
+    };
+    home.disabled = !canGoHome;
+    home.classList.toggle("inactive", home.disabled);
+    home.onclick = !canGoHome ? null : function(e) {
+        e.stopPropagation();
+        if( homeOnTV ) goHome();
+        else openHeldMenuAction(home);
+    };
+}
+
 /**
  * Toggle what buttons are available to click.
  */
@@ -3150,21 +3179,7 @@ function toggleButtons() {
         };
     }
 
-    // Keep the hold actions reachable even with only a remote or Shadow game open.
-    var quitGameButton = document.getElementById("quit-game");
-    var goHomeButton = document.getElementById("go-home");
-    var tvActive = !!tvGame || !!document.querySelector(".system.playing, .game.playing");
-    quitGameButton.manageOnly = !tvActive;
-    quitGameButton.onclick = function(e) {
-        e.stopPropagation();
-        if( tvActive ) quitGame();
-        else displayRunningGames();
-    };
-    goHomeButton.onclick = function(e) {
-        e.stopPropagation();
-        if( tvActive || fullscreenPip ) goHome();
-        else openHeldMenuAction(goHomeButton);
-    };
+    updateHomeStopButtons();
 
     // Only allow browser if we are "playing" it
     var browserControlsButton = document.getElementById("browser-controls");
@@ -8333,6 +8348,7 @@ function updateTVGame(response) {
 }
 
 function refreshRunningGames() {
+    updateHomeStopButtons();
     var form = document.querySelector(".modal #power-options-form");
     if( form ) updatePowerRunningGames(form);
     var manager = document.querySelector(".modal #shadow-games-form");
@@ -10697,7 +10713,7 @@ function goHome() {
 }
 
 function openHeldMenuAction(button) {
-    if( makingRequest || disableMenuControls || gameInputActive ) return;
+    if( button.disabled || makingRequest || disableMenuControls || gameInputActive ) return;
     if( button.id === "go-home" ) window.deviceLaunch.openHome();
     else if( button.id === "quit-game" ) displayRunningGames();
 }

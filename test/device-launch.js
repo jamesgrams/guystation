@@ -93,6 +93,39 @@ async function run() {
                 "--host-resolver-rules=MAP *.invalid 127.0.0.1:" + server.address().port + ", MAP * ~NOTFOUND"]});
         const sender = await pageFor("Phone"), receiver = await pageFor("Den");
         await sender.bringToFront();
+        const buttons = (home, stop) => sender.waitForFunction((home, stop) => {
+            const matches = (id, enabled) => {
+                const button = document.getElementById(id);
+                return button.classList.contains("inactive") === !enabled && !!button.onclick === enabled &&
+                    button.disabled === !enabled;
+            };
+            return matches("go-home", home) && matches("quit-game", stop);
+        }, {}, home, stop);
+        const tvState = paused => sender.evaluate(({item, paused}) => {
+            updateTVGame({tvGame: paused === null ? null : {...item, tvSessionId: "tv-session", paused}});
+        }, {item, paused});
+        await buttons(false, false);
+        await tvState(false);
+        await buttons(true, true);
+        await tvState(true);
+        await buttons(false, true);
+        await tvState(null);
+        await buttons(false, false);
+        const shadowState = paused => sender.evaluate(({item, paused}) => {
+            updateShadowGames(paused === null ? [] : [{...item, sessionId: "game", quitId: "q", ready: true, playing: !paused, paused}]);
+        }, {item, paused});
+        await shadowState(true);
+        await buttons(false, true);
+        await shadowState(false);
+        await buttons(true, true);
+        await shadowState(null);
+        await buttons(false, false);
+        await sender.evaluate(() => refreshMenuCatalog(JSON.stringify({
+            systems: systemsDict, systemsDictHash, systemsDictHashNoPlaytimeInfo, fullscreenPip: true
+        }), systemsDictHash));
+        await buttons(true, false);
+        await sender.evaluate(() => refreshMenuCatalog(JSON.stringify({fullscreenPip: false}), systemsDictHash));
+        await buttons(false, false);
         const drawGame = (view, game = item) => sender.evaluate(({item, view}) => {
             localStorage.guystationMenuView = view;
             const start = generateStartSystem();
@@ -106,6 +139,17 @@ async function run() {
         const touch = (type, x, y) => client.send("Input.dispatchTouchEvent", {
             type, touchPoints: type === "touchEnd" ? [] : [{x, y, id: 1}]
         });
+        const modalGuarded = () => sender.$eval(".modal h2", heading => {
+            const blocked = ["contextmenu", "selectstart", "dragstart"].every(type =>
+                !heading.dispatchEvent(new Event(type, {bubbles: true, cancelable: true})));
+            // Some Android WebViews create a selection even with no selectstart.
+            window.getSelection().selectAllChildren(heading);
+            document.dispatchEvent(new Event("selectionchange"));
+            const input = heading.parentElement.appendChild(document.createElement("input"));
+            const editable = input.dispatchEvent(new Event("selectstart", {bubbles: true, cancelable: true}));
+            input.remove();
+            return blocked && editable && getComputedStyle(heading).userSelect === "none" && window.getSelection().isCollapsed;
+        });
         async function touchHold(selector, drift, shouldOpen, refresh = false, modal = "#launch-on-form") {
             const box = await (await sender.waitForSelector(selector, {visible: true})).boundingBox();
             const x = box.x + box.width / 2, y = box.y + box.height / 2;
@@ -118,11 +162,31 @@ async function run() {
             }
             await touch("touchMove", x + drift, y);
             if (refresh) await sender.evaluate(() => redraw(null, null, null, null, null, null, true));
-            if (shouldOpen) await sender.waitForSelector(".modal " + modal);
-            else await new Promise(resolve => setTimeout(resolve, 680));
+            if (shouldOpen) {
+                await sender.waitForSelector(".modal " + modal);
+                assert(await modalGuarded(), selector + " must not select the modal under the finger");
+                if (selector === "#go-home i") {
+                    await sender.$eval(selector, el => el.dispatchEvent(new PointerEvent("pointercancel",
+                        {bubbles: true, isPrimary: true, pointerType: "touch"})));
+                    await new Promise(resolve => setTimeout(resolve, 600));
+                    assert(await modalGuarded(), "Native pointer cancellation can precede the actual touch release");
+                }
+            } else await new Promise(resolve => setTimeout(resolve, 680));
             await touch("touchEnd");
             assert.strictEqual(!!await sender.$(".modal " + modal), shouldOpen, selector + " drift " + drift);
             if (shouldOpen) {
+                assert(await modalGuarded(), selector + " must also block delayed native selection on release");
+                if (selector.includes("bookshelf-title-button")) {
+                    await sender.$eval("#launch-on-default", button => button.addEventListener("click", event => {
+                        event.stopImmediatePropagation();
+                        button.dataset.tapped = "yes";
+                    }, {capture: true, once: true}));
+                    await sender.tap("#launch-on-default");
+                    assert(await sender.$eval("#launch-on-default", button => button.dataset.tapped === "yes"),
+                        "The first deliberate tap on the new dialog should work immediately");
+                    assert(await sender.$eval(".modal h2", el => getComputedStyle(el).userSelect !== "none" &&
+                        el.dispatchEvent(new Event("selectstart", {bubbles: true, cancelable: true}))));
+                }
                 await sender.evaluate(() => closeModal(true));
                 await sender.waitForFunction(() => !disableMenuControls);
             }
@@ -136,6 +200,9 @@ async function run() {
             const menu = document.querySelector("#functions.open");
             return menu && menu.getBoundingClientRect().right <= innerWidth + 1;
         });
+        await touchHold("#go-home i", 2, false, false, "#home-on-screen");
+        await touchHold("#quit-game i", 2, false, false, "#shadow-games-form");
+        await tvState(false);
         await touchHold("#go-home i", 2, true, false, "#home-on-screen");
         await touchHold("#quit-game i", 2, true, false, "#shadow-games-form");
         await touchHold("#launch-game i", 2, true);
@@ -156,6 +223,7 @@ async function run() {
         }), [1, 1]);
         assert(await sender.$eval("#search", input => input.dispatchEvent(
             new Event("selectstart", {bubbles: true, cancelable: true}))), "Search text must stay selectable");
+        await tvState(null);
         await sender.evaluate(() => closeMenu());
         await sender.waitForFunction(() => document.querySelector("#functions").getBoundingClientRect().left >= innerWidth - 1);
         // Older Android wrappers add their own hold-to-pin handler to the menu.
@@ -237,6 +305,7 @@ async function run() {
         await sender.click("#launch-on-default");
         await receiver.waitForFunction(() => opened.length === 1);
         await sender.waitForFunction(() => deviceLaunch.running().length === 1 && !disableMenuControls);
+        await buttons(true, true);
         const first = await sender.evaluate(() => deviceLaunch.running()[0]);
         assert.deepStrictEqual(first, {...site, paused: false, deviceId: id, deviceName: first.deviceName, localId: first.localId});
         assert.match(first.deviceName, /^Den · [0-9A-F]{4}$/);
@@ -290,11 +359,21 @@ async function run() {
         }), first);
         const choices = await sender.evaluate(() => new Promise(resolve => socket.emit("launch-list", resolve)));
         assert.strictEqual(choices.find(option => option.id === id).busy, false, "Unknown items must not claim a device");
+        const homeOn = target => sender.evaluate(target => new Promise(resolve => socket.emit("home-on", target, resolve)), target);
+        // A real cross-origin popup can go Home without an extension when
+        // the browser allows it and preserves the opener's window reference.
         await receiver.evaluate(() => {
             delete window.gsExtensionRunScript;
             delete window.gsExtensionHome;
-            window.open = () => null;
+            systemsDict.browser.games.Shows.games.TV.siteUrl = "http://player.invalid/watch";
         });
+        assert.strictEqual(await request({...site, mode: "default"}), "started");
+        const popup = await browser.waitForTarget(target => target.url() === "http://player.invalid/watch", {timeout: 6000});
+        await buttons(true, true);
+        assert.strictEqual(await homeOn(id), "home");
+        await buttons(false, false);
+        assert(!browser.targets().includes(popup), "Home should close the player tab without an extension");
+        await receiver.evaluate(() => { window.open = () => null; });
         assert.strictEqual(await request({...site, mode: "default"}), "blocked");
         await receiver.evaluate(() => {
             localStorage.guystationRemoteMode = localStorage.guystationShadowMode = "false";
@@ -302,6 +381,8 @@ async function run() {
         await sender.waitForFunction(() => !disableMenuControls);
         await drawGame("bookshelf");
         // A held Cocoa button must never also run its short-press handler.
+        await buttons(false, false);
+        await tvState(false);
         await sender.evaluate(() => {
             window.taps = [];
             // A catalog update can rebind onclick while the manager is open.
@@ -344,14 +425,15 @@ async function run() {
             await release(button);
         }
         assert.deepStrictEqual(await sender.evaluate(() => taps), ["go-home", "quit-game"]);
+        await tvState(null);
         assert.strictEqual(await request({mode: "local"}), "unavailable");
         assert.strictEqual(await request({game: "No such game"}), "unavailable");
         assert.strictEqual(await request({parents: [".."]}), "unavailable");
-        const homeOn = target => sender.evaluate(target => new Promise(resolve => socket.emit("home-on", target, resolve)), target);
         await receiver.evaluate(() => displayRemoteMedia("media", "Film", [], false, true));
         await sender.waitForFunction(() => deviceLaunch.running().some(row => row.game === "Film"));
         const film = await sender.evaluate(() => deviceLaunch.running()[0]);
         assert(film.paused);
+        await buttons(true, true); // Paused video is still open on the other screen.
         await sender.evaluate(() => displayRunningGames());
         assert.match(await sender.$eval("#shadow-games-form li", el => el.innerText), /Den · .*Paused/);
         await receiver.evaluate(() => deviceLaunch.setLocalGame({system: "media", game: "Film", parents: [], paused: false}));
@@ -366,6 +448,7 @@ async function run() {
         assert.strictEqual(await forwardQuit(film), "unavailable");
         assert.strictEqual(await quit(await sender.evaluate(() => deviceLaunch.running()[0])), true);
         await sender.waitForFunction(() => !document.querySelector("#shadow-games-form li"));
+        await buttons(false, false);
         await sender.evaluate(() => closeModal(true));
         assert.strictEqual(await receiver.$(".modal #remote-media-form"), null);
         await receiver.evaluate(() => {
@@ -390,11 +473,18 @@ async function run() {
             window.stops = 0;
             launchModal(form, () => { stops++; screencastViewerId = null; });
         });
+        const viewer = io.sockets.sockets.get(await receiver.evaluate(() => socket.id));
+        viewer.screencastViewerId = viewer.id;
+        viewer.notifyViewerChange();
+        await buttons(true, false); // A viewer can go Home without a running TV game.
         assert.strictEqual(await request({}), "started", "Launch on an existing TV viewer");
         assert.strictEqual(await receiver.evaluate(() => stops), 0, "Retain the live screencast");
         assert.strictEqual(await request({system: "media", game: "Other", parents: [], mode: "default"}), "started");
         assert.strictEqual(await receiver.evaluate(() => stops), 1, "Release the viewer when switching to local media");
+        delete viewer.screencastViewerId;
+        viewer.notifyViewerChange();
         assert.strictEqual(await homeOn(id), "home");
+        await buttons(false, false);
         // Re-selecting the current Shadow must not disconnect other players.
         // A conflicting launch uses the freshly paused session for its prompt.
         await receiver.evaluate(item => {

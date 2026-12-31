@@ -148,7 +148,7 @@ function mockMenuSelection(client) {
     const buttons = {};
     client.document.getElementById = id => {
         if( !buttons[id] ) buttons[id] = {
-            classList: {add() {}, remove() {}},
+            classList: {add() {}, remove() {}, toggle() {}},
             setAttribute(name, value) { this[name] = value; },
             click() { if( this.onclick ) this.onclick({stopPropagation() {}}); }
         };

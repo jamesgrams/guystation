@@ -609,6 +609,7 @@ async function checkActionHolds(page) {
     await fixture(page, false, errors);
     const events = () => page.evaluate(() => actions.splice(0));
     await page.evaluate(() => {
+        updateTVGame({tvGame: {system: "nes", game: "Test", parents: [], tvSessionId: "test", paused: false}});
         window.actions = [];
         for (const button of document.querySelectorAll("#go-home, #quit-game")) {
             button.onclick = event => {

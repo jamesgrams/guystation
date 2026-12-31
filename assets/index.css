@@ -497,7 +497,8 @@ body:not(.bookshelf-mode) #time {
 /* Keep mobile selection handles and image callouts off the hold targets,
    including their icons. Allow native shelf and Cocoa menu scrolling. */
 :is(#systems .game, .game-preview, .bookshelf-title-button, #launch-game, #shadow-launch, #go-home, #quit-game),
-:is(#systems .game, .game-preview, .bookshelf-title-button, #launch-game, #shadow-launch, #go-home, #quit-game) * {
+:is(#systems .game, .game-preview, .bookshelf-title-button, #launch-game, #shadow-launch, #go-home, #quit-game) *,
+:is(.opened-by-hold, .opened-by-hold *):not(input, textarea, select, select *, [contenteditable], [contenteditable] *) {
     -webkit-touch-callout: none;
     -webkit-user-select: none;
     user-select: none;

@@ -75,7 +75,12 @@ function registerMirroring(io, {resolvePip, pipWorker, isLocalGame}) {
     const devices = new Map();
     const key = () => randomBytes(16).toString("hex");
     function changed() {
-        for (const peer of devices.values()) peer.socket.emit("mirror-changed");
+        // Home can dismiss a viewer even when there is no game to stop.
+        // Only share whether one is open, never a viewer ID.
+        const viewing = Array.from(devices.values()).some(peer => peer.home &&
+            (peer.socket.screencastViewerId || (peer.call && !peer.call.pip &&
+                peer.call.accepted && peer.call.receiver === peer)));
+        for (const peer of devices.values()) peer.socket.emit("mirror-changed", viewing);
     }
     function publishLocalGames() {
         const games = Array.from(devices.values()).filter(peer => peer.local)
@@ -137,6 +142,7 @@ function registerMirroring(io, {resolvePip, pipWorker, isLocalGame}) {
     }
     io.on("connection", socket => {
         let self;
+        socket.notifyViewerChange = changed;
         function matching(message, pip = false) {
             const call = self && self.call;
             return call && !!call.pip === pip && message && message.session === call.session ? call : null;
@@ -253,6 +259,7 @@ function registerMirroring(io, {resolvePip, pipWorker, isLocalGame}) {
             clearTimeout(call.timer);
             call.accepted = true;
             for (const peer of [call.sender, call.receiver]) peer.socket.emit("mirror-accepted", {session: call.session});
+            changed();
         });
         socket.on("mirror-signal", data => {
             const call = matching(data);

@@ -2,8 +2,8 @@
 // controller mappings or profile identifiers travel between the two menus.
 window.deviceLaunch = (() => {
     "use strict";
-    let connection, panel, press, releaseTimer, swallowClick = false;
-    let local, games = [];
+    let connection, panel, press, heldModal, releaseTimer, swallowClick = false;
+    let local, games = [], viewing = false;
     const messages = {
         busy: "That screen is finishing another action. Try again in a moment.",
         form: "Finish or close the open form on that screen first.",
@@ -22,9 +22,13 @@ window.deviceLaunch = (() => {
         };
         socket.on("connect", register);
         if (socket.connected) register();
-        socket.on("mirror-changed", refresh);
+        socket.on("mirror-changed", hasViewer => {
+            updateViewer(hasViewer === true);
+            refresh();
+        });
         socket.on("disconnect", () => {
             if (panel) panel.update([]);
+            updateViewer(false);
             updateGames([]);
         });
         socket.on("local-games", updateGames);
@@ -64,6 +68,12 @@ window.deviceLaunch = (() => {
         const row = createGameElement(system, entry, parents);
         row.dataset.sourceSystem = system;
         return row;
+    }
+
+    function updateViewer(active) {
+        if (viewing === active) return;
+        viewing = active;
+        updateHomeStopButtons();
     }
 
     function updateGames(rows) {
@@ -321,12 +331,37 @@ window.deviceLaunch = (() => {
         if (press) swallowClick = true;
         cancel();
     }
+    function heldText(node) {
+        if (!heldModal || !node || !heldModal.contains(node)) return false;
+        const element = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+        return !element.closest("input, textarea, select, [contenteditable]");
+    }
+    function clearHeldSelection() {
+        // Some WebViews begin native selection without a cancelable selectstart.
+        const selection = window.getSelection();
+        if (selection && !selection.isCollapsed && (heldText(selection.anchorNode) || heldText(selection.focusNode))) {
+            selection.removeAllRanges();
+        }
+    }
+    function endHold() {
+        clearTimeout(releaseTimer);
+        swallowClick = false;
+        if (!heldModal) return;
+        clearHeldSelection();
+        document.removeEventListener("selectionchange", clearHeldSelection);
+        heldModal.classList.remove("opened-by-hold");
+        heldModal = null;
+    }
     function release(e) {
         if (e.type === "pointerup") cancel();
         else abandon();
+        // Native long-press handling can cancel the pointer while the finger
+        // is still down. Wait for the end of the underlying touch in that case.
+        if (heldModal && e.type === "pointercancel" && e.pointerType === "touch" && "ontouchend" in window) return;
         // Some browsers never synthesize a click. Don't consume a later
         // click sent independently by the GuyStation media remote.
-        if (swallowClick) releaseTimer = setTimeout(() => { swallowClick = false; }, 500);
+        clearTimeout(releaseTimer);
+        if (swallowClick || heldModal) releaseTimer = setTimeout(endHold, 500);
     }
     function item(node) {
         if (node.closest("#launch-game, #shadow-launch")) return document.querySelector(".system.selected .game.selected");
@@ -345,10 +380,10 @@ window.deviceLaunch = (() => {
     document.addEventListener("pointerdown", e => {
         if (!e.isPrimary) return abandon();
         cancel();
-        clearTimeout(releaseTimer);
-        swallowClick = false;
+        endHold();
         if (e.button !== 0 || disableMenuControls || makingRequest || !connection) return;
         const control = e.target.closest("#go-home, #quit-game");
+        if (control && control.disabled) return;
         const row = !control && item(e.target);
         if (!control && (!row || !row.matches("[data-game]:not([data-status]):not([data-is-folder])"))) return;
         // Older Android builds inject their own cover hold after this handler.
@@ -366,19 +401,28 @@ window.deviceLaunch = (() => {
             if (makingRequest || disableMenuControls || gameInputActive) return;
             swallowClick = true;
             menuLaunchTaps.delete("pointer");
-            if (control) return openHeldMenuAction(control);
-            open(target, shadow);
+            if (control) openHeldMenuAction(control);
+            else open(target, shadow);
+            // A finger can now be over the new dialog. Guard it until release
+            // and any delayed compatibility events, or the next real press.
+            heldModal = document.querySelector(".modal");
+            if (heldModal) {
+                heldModal.classList.add("opened-by-hold");
+                document.addEventListener("selectionchange", clearHeldSelection);
+                clearHeldSelection();
+            }
         }, 500)};
     }, true);
     document.addEventListener("pointermove", e => {
         const tolerance = e.pointerType === "touch" ? 16 : 10;
         if (press && e.pointerId === press.id && Math.hypot(e.clientX - press.x, e.clientY - press.y) > tolerance) abandon();
     }, true);
-    for (const name of ["pointerup", "pointercancel"]) document.addEventListener(name, release, true);
+    for (const name of ["pointerup", "pointercancel", "touchcancel"]) document.addEventListener(name, release, true);
     document.addEventListener("wheel", abandon, true);
     window.addEventListener("blur", release);
     for (const name of ["contextmenu", "selectstart", "dragstart"]) {
         document.addEventListener(name, e => {
+            if (heldText(e.target)) return e.preventDefault();
             if (!(press || swallowClick) || !e.target.closest) return;
             if (e.target.closest("#go-home, #quit-game") || item(e.target)) e.preventDefault();
         }, true);
@@ -386,7 +430,9 @@ window.deviceLaunch = (() => {
     // Mobile browsers may retarget a delayed tap to the modal that just
     // appeared. Cancel only the release, leaving scrolling and zoom intact.
     document.addEventListener("touchend", e => {
-        if (swallowClick && e.cancelable && !e.touches.length) e.preventDefault();
+        if (e.touches.length || !(swallowClick || heldModal)) return;
+        if (e.cancelable) e.preventDefault();
+        release(e);
     }, {capture: true, passive: false});
     document.addEventListener("click", e => {
         if (!swallowClick || !e.detail) return;
@@ -394,5 +440,5 @@ window.deviceLaunch = (() => {
         e.preventDefault();
         e.stopImmediatePropagation();
     }, true);
-    return {attach, openHome, setLocalGame, running, quitLocal};
+    return {attach, openHome, setLocalGame, running, quitLocal, hasViewer: () => viewing};
 })();

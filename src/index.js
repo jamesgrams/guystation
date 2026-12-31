@@ -7582,6 +7582,7 @@ io.on('connection', function(socket) {
     function attachViewer(id, token) {
         socket.screencastViewerId = id;
         screencastViewers.set(id, {token, socket});
+        socket.notifyViewerChange();
         socket.emit("screencast-viewer", {id, token});
         socket.emit("screencast-speed", currentEmulator && currentEmulator.speed ?
             currentEmulator.speed.state() : {shadow: false, available: false, active: false});
@@ -7955,6 +7956,7 @@ async function stopScreencast(id) {
         if( viewer.socket.id !== id ) viewer.socket.leave(id);
         delete viewer.socket.screencastViewerId;
         screencastViewers.delete(id);
+        viewer.socket.notifyViewerChange();
     }
     if( currentEmulator && currentEmulator.speed ) currentEmulator.speed.disconnect(id);
     endScreencastInput(id);
