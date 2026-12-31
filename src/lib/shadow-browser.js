@@ -1,7 +1,8 @@
 "use strict";
 
 const {EventEmitter} = require("events");
-const {randomBytes} = require("crypto");
+const {createHash, randomBytes} = require("crypto");
+const path = require("path");
 const {execFile} = require("child_process");
 const {promisify} = require("util");
 const {captureShadow, timeout} = require("./shadow-desktop");
@@ -10,18 +11,38 @@ const {createPipVideo} = require("./pip-video");
 const run = promisify(execFile);
 const wait = promisify(setTimeout);
 const nonce = () => randomBytes(16).toString("hex");
-const captureTitle = "GSShadow-" + nonce();
-const tabCaptureFlag = "--auto-select-tab-capture-source-by-title=" + captureTitle;
+// Chrome shows getDisplayMedia's tab-sharing bar in every tab of the
+// profile, even on the TV. Use tabCapture for a specific offscreen tab.
+// The local extension has only a blank page, no scripts or host access.
+// Chrome derives unpacked extension IDs from the absolute directory path.
+const capturePath = path.resolve(__dirname, "../shadow-capture");
+const captureId = createHash("sha256").update(capturePath).digest("hex").slice(0, 32)
+    .replace(/./g, n => String.fromCharCode(97 + parseInt(n, 16)));
+const tabCaptureArgs = ["--enable-unsafe-extension-debugging", "--allowlisted-extension-id=" + captureId];
+const loaded = new WeakSet();
 const owned = new WeakSet();
 const opening = new Set();
 const selections = new WeakMap();
 
-// Chrome accepts one auto-select title per process. X11 also invalidates
-// xdotool's window search if another worker remaps a window mid-search.
+// X11 invalidates xdotool's window search if another worker remaps a
+// window mid-search. Load the extension once over Puppeteer's local pipe.
 // Serialize just this setup, never the website loads or playback.
 async function selectTab(browser, task) {
     const previous = selections.get(browser) || Promise.resolve();
-    const current = previous.then(task, task);
+    const start = async () => {
+        if (!loaded.has(browser)) {
+            const {id} = await timeout(browser._connection.send("Extensions.loadUnpacked", {path: capturePath}),
+                5000, "Loading Shadow Browser").catch(() => {
+                const error = new Error("Update Chrome or Chromium and allow local extensions for Browser streaming.");
+                error.userMessage = error.message;
+                throw error;
+            });
+            if (id !== captureId) throw new Error("Unexpected Shadow Browser extension.");
+            loaded.add(browser);
+        }
+        await task();
+    };
+    const current = previous.then(start, start);
     selections.set(browser, current);
     try { await current; }
     finally {
@@ -50,8 +71,8 @@ async function createStationPage(browser) {
 // Open in the existing default context. A second Chrome process must never
 // open the live profile directory. Chrome needs a mapped window to draw the
 // captured tab, even though the TV must keep its own foreground window.
-async function openWindow(browser, title, windows, closed, relay = false) {
-    const url = "data:text/html,<title>" + title + "</title>";
+async function openWindow(browser, title, windows, closed) {
+    const url = "chrome-extension://" + captureId + "/capture.html?" + title;
     opening.add(url);
     try {
         const {targetId} = await browser._connection.send("Target.createTarget", {
@@ -65,19 +86,13 @@ async function openWindow(browser, title, windows, closed, relay = false) {
         windows.add(page);
         const cdp = await target.createCDPSession();
         await cdp.send("Emulation.setFocusEmulationEnabled", {enabled: true});
-        // Give both bootstrap documents a secure loopback origin for tab
-        // capture. Never send this request to a web server or load menu code.
-        const bootstrap = "http://127.0.0.1/gs-shadow-" + nonce();
-        await page.setRequestInterception(true);
-        const intercept = req => (req.url() === bootstrap ?
-            req.respond({contentType: "text/html", body: "<title>" + title + "</title>"}) :
-            req.abort()).catch(() => {});
-        page.on("request", intercept);
-        await page.goto(bootstrap, {timeout: 5000});
-        if (!relay) {
-            await page.setRequestInterception(false);
-            page.removeListener("request", intercept);
-        }
+        await page.waitForFunction(expected => location.href === expected && document.readyState === "complete",
+            {timeout: 5000}, url);
+        const tabId = await page.evaluate(async title => {
+            document.title = title;
+            return (await chrome.tabs.getCurrent()).id;
+        }, title);
+        if (!Number.isInteger(tabId) || tabId < 0) throw new Error("Could not identify the Shadow Browser tab.");
         const options = {timeout: 2000};
         const search = () => run("xdotool", ["search", "--sync", "--onlyvisible", "--all", "--pid",
             String(browser.process().pid), "--name", "^" + title], options);
@@ -93,7 +108,7 @@ async function openWindow(browser, title, windows, closed, relay = false) {
         await run("xdotool", ["set_window", "--overrideredirect", "1", id,
             "windowunmap", "--sync", id, "windowmap", "--sync", id,
             "windowmove", "--", id, "-3000", "-3000"], options);
-        return {page, cdp};
+        return {page, cdp, tabId};
     } finally {
         opening.delete(url);
     }
@@ -267,27 +282,22 @@ function startShadowBrowser(browser) {
         cdp = player.cdp;
         game.once("close", () => close());
         await cdp.send("Emulation.setDeviceMetricsOverride", {width: 1280, height: 720, deviceScaleFactor: 1, mobile: false});
-        const capture = await openWindow(browser, "GSRelay-" + nonce(), windows, () => closing, true);
+        const capture = await openWindow(browser, "GSRelay-" + nonce(), windows, () => closing);
         if (closing) return;
         sender = capture.page;
         const lost = () => close(new Error("The shadow tab stopped sharing."));
         sender.once("close", lost);
         await sender.exposeFunction("sendSignal", data => notify("signal", data));
         await sender.exposeFunction("captureEnded", lost);
-        const handle = nonce();
-        await game.evaluate((handle, title) => {
-            navigator.mediaDevices.setCaptureHandleConfig({handle, permittedOrigins: [location.origin]});
-            document.title = title;
-        }, handle, captureTitle);
-        await timeout(sender.evaluate(captureShadow, handle), 10000, "Chrome could not share the shadow tab.");
-        await game.evaluate(title => { document.title = title; }, title);
+        // Start capture before navigating, so the site's first sounds stay
+        // on the private stream. A tab ID is stable across navigations.
+        await timeout(sender.evaluate(captureShadow, player.tabId), 10000, "Chrome could not share the shadow tab.");
     }
     async function launch(spec) {
         pip = spec.pip === true;
         await selectTab(browser, async () => {
             if (closing) return;
-            // Retire even a failed or cancelled picker before the next
-            // worker can claim the shared title.
+            // Finish remapping or closing these windows before the next worker.
             try { await openCapture(); }
             catch (error) { await close(error); }
         });
@@ -340,4 +350,4 @@ function startShadowBrowser(browser) {
     return worker;
 }
 
-module.exports = {startShadowBrowser, isShadowTarget, tabCaptureFlag, createStationPage};
+module.exports = {startShadowBrowser, isShadowTarget, tabCaptureArgs, createStationPage};

@@ -467,10 +467,13 @@ var scrollVerticalTotal = 0;
 var scrollHorizontalTotal = 0;
 var touchResetTimeout;
 var messages = [];
+var messagesHaveEarlier = false;
+var clearedMessageId = 0;
 var fetchedMessages = false;
 var swRegistration;
 var autoplayMedia = false; // manually force autoplay on remote media
 var fullscreenPip = false;
+var localBrowserPlayer = null;
 var voiceRecording = false;
 var rtmpRecorder = null;
 var rtmpStatusInterval = null;
@@ -492,6 +495,7 @@ var shadowSystems = null;
 var shadowPlayerCounts = {};
 var shadowLaunchLocks = {};
 var shadowGames = [];
+var tvGame = null;
 var shadowVisits = [];
 var touchCount = 0;
 var touchDirection = null;
@@ -1025,6 +1029,7 @@ function load() {
     makeRequest( "GET", "/data", {}, function(responseText) {
         var response = JSON.parse(responseText);
         systemsDict = response.systems; // we know it will be defined since hash was previously blank
+        tvGame = response.tvGame || null;
         if( window.playerProfiles ) window.playerProfiles.sync(response.player);
         systemsDictHash = response.systemsDictHash;
         systemsDictHashNoPlaytimeInfo = response.systemsDictHashNoPlaytimeInfo;
@@ -1080,63 +1085,27 @@ function load() {
             var response = JSON.parse(responseText);
             if( response.samba ) serverIsSamba = true;
         } );
-        // Check for new messages every second
+        // Idle polls only return a change marker. Older history is loaded on demand.
         var reloadMessages = function() {
-            makeRequest( "GET", "/message", { omitSystems: true }, function(responseText) {
-                var response = JSON.parse(responseText);
-                if( JSON.stringify(messages) != JSON.stringify(response.messages) ) {
-                    var maxId = messages.length ? messages[messages.length-1].id : -1;
-                    var newMessages = [];
-                    // determine the new messages
-                    for( var i=response.messages.length-1; i>=0; i-- ) {
-                        if( response.messages[i].id > maxId ) {
-                            newMessages.push( response.messages[i] );
-                        }
-                        else{
-                            break;
-                        }
-                    }
-
-                    messages = response.messages;
-
-                    var messagingBox = document.querySelector("#messaging-box");
-
-                    if( !messagingBox ) {
-
-                        if( fetchedMessages ) {
-                            // filter out messages sent by me in the toast
-                            var toastMessages = [];
-                            for( var i=0; i<newMessages.length; i++ ) {
-                                if( newMessages[i].user.id != window.localStorage.guystationMessagingId ) {
-                                    toastMessages.push(createMessageRow(newMessages[i]));
-                                }
-                            }
-                            if( toastMessages.length ) {
-                                // create a toast of the new messages
-                                var rows = document.createDocumentFragment();
-                                rows.append(...toastMessages);
-                                createToast(rows);
-                            }
-                        }
-                    }
-                    else {
-                        // there should definately be new messages, update the box if needed
-                        updateMessages( messagingBox );
-                    }
-
-                }
+            const latest = messages.length ? messages[messages.length - 1].id : 0;
+            const schedule = () => setTimeout(reloadMessages, document.querySelector("#messaging-box") ?
+                CHATTING_MESSAGES_INTERVAL : RELOAD_MESSAGES_INTERVAL);
+            makeRequest("GET", "/message", {omitSystems: true, latest}, text => {
+                const result = JSON.parse(text);
+                if (Array.isArray(result.messages)) receiveMessagePage(result);
                 fetchedMessages = true;
-                setTimeout( reloadMessages, document.querySelector("#messaging-box") ? CHATTING_MESSAGES_INTERVAL : RELOAD_MESSAGES_INTERVAL );
-            }, function() {
-                setTimeout( reloadMessages, document.querySelector("#messaging-box") ? CHATTING_MESSAGES_INTERVAL : RELOAD_MESSAGES_INTERVAL );
-            } );
-        }
-        setTimeout( reloadMessages, RELOAD_MESSAGES_INTERVAL );
+                schedule();
+            }, schedule);
+        };
+        setTimeout(reloadMessages, RELOAD_MESSAGES_INTERVAL);
 
         // Preserve HTTP authentication on the public proxy's signaling port.
         socket = io.connect(window.location.protocol + "//" + window.location.hostname + ":3000", {withCredentials: true});
         if( window.screenMirror ) window.screenMirror.attach(socket);
+        if( window.walkie ) window.walkie.attach(socket);
+        socket.on("message-history-cleared", clearMessageDisplay);
         if( window.devicePip ) window.devicePip.attach(socket);
+        if( window.deviceLaunch ) window.deviceLaunch.attach(socket);
         watchScreencastSpeed();
         socket.on("switch2-controller-active", setSwitch2ScreencastActive);
         socket.on("shadow-systems", function(systems) { shadowSystems = new Set(systems); });
@@ -1149,6 +1118,7 @@ function load() {
             if( reply && reply.error ) alertError(reply.error);
         });
         if( window.tvRemotes ) {
+            if( window.deviceRemote ) window.deviceRemote.attach(socket);
             socket.on("tv-remotes-changed", window.tvRemotes.changed);
             // Reconnection events belong to the Socket.IO manager in v4.
             if( socket.io ) socket.io.on("reconnect", window.tvRemotes.changed);
@@ -1192,6 +1162,7 @@ function load() {
 function refreshMenuCatalog(responseText, requestedHash) {
     if( requestedHash !== systemsDictHash ) return;
     var response = JSON.parse(responseText);
+    updateTVGame(response);
     if( response.systems ) {
         if( window.playerProfiles ) window.playerProfiles.sync(response.player);
         if( response.systemsDictHashNoPlaytimeInfo !== systemsDictHashNoPlaytimeInfo ) {
@@ -1527,7 +1498,10 @@ function enableControls() {
 function quitMenuShortcut(shadow, session) {
     // Never redirect a delayed hold to the TV or a replacement Shadow game.
     if( disableMenuControls || shadow !== shadowModeEnabled() ) return;
-    if( !shadow ) document.querySelector("#quit-game").click();
+    if( !shadow ) {
+        var stop = document.querySelector("#quit-game");
+        if( !stop.manageOnly ) stop.click();
+    }
     else if( session && session === shadowQuitKey() ) confirmQuitAllShadows();
 }
 
@@ -3176,25 +3150,21 @@ function toggleButtons() {
         };
     }
 
-    // Only allow a game to be quit if one is not selected
+    // Keep the hold actions reachable even with only a remote or Shadow game open.
     var quitGameButton = document.getElementById("quit-game");
     var goHomeButton = document.getElementById("go-home");
-    if( !document.querySelector(".system.playing, .game.playing") ) {
-        quitGameButton.classList.add("inactive");
-        quitGameButton.onclick = null;
-    }
-    else {
-        quitGameButton.classList.remove("inactive");
-        quitGameButton.onclick = function(e) { e.stopPropagation(); quitGame(); };
-    }
-    if( !document.querySelector(".system.playing, .game.playing") && !fullscreenPip ) {
-        goHomeButton.classList.add("inactive");
-        goHomeButton.onclick = null;
-    }
-    else {
-        goHomeButton.classList.remove("inactive");
-        goHomeButton.onclick = function(e) { e.stopPropagation(); goHome(); };
-    }
+    var tvActive = !!tvGame || !!document.querySelector(".system.playing, .game.playing");
+    quitGameButton.manageOnly = !tvActive;
+    quitGameButton.onclick = function(e) {
+        e.stopPropagation();
+        if( tvActive ) quitGame();
+        else displayRunningGames();
+    };
+    goHomeButton.onclick = function(e) {
+        e.stopPropagation();
+        if( tvActive || fullscreenPip ) goHome();
+        else openHeldMenuAction(goHomeButton);
+    };
 
     // Only allow browser if we are "playing" it
     var browserControlsButton = document.getElementById("browser-controls");
@@ -3761,21 +3731,43 @@ function getSelectedValues(systemSaveAllowedOnly, noFolders, onlyWithLeafNodes, 
  * Open a browser link remotely.
  * @param {string} system - The browser system.
  */
-function openRemoteMediaBrowser( system, fromRemoteMode ) {
-    var selected = getSelectedValues( null, null, null, true );
+function openRemoteMediaBrowser( system, fromRemoteMode, selected ) {
     var data = getGamesInFolder( selected.parents, system )[selected.game];
-    if( !data || !data.siteUrl ) return;
+    if( !data || !data.siteUrl ) return false;
+    var linked = !isServer && fromRemoteMode === true;
+    var player = {};
+    function closed() {
+        player.closed = true;
+        if( player.timer ) clearInterval(player.timer);
+        if( localBrowserPlayer !== player ) return;
+        localBrowserPlayer = null;
+        window.deviceLaunch.setLocalGame(null);
+    }
+    function openedItem(success) {
+        if( success === false ) return false;
+        recordSharedRecentItem(system, selected.game, selected.parents);
+        if( linked && window.deviceLaunch && window.deviceLaunch.setLocalGame && !player.closed &&
+            (player.popup || typeof gsExtensionHome === "function") ) {
+            if( localBrowserPlayer && localBrowserPlayer.timer ) clearInterval(localBrowserPlayer.timer);
+            localBrowserPlayer = player;
+            var active = () => localBrowserPlayer === player && !player.closed && (!player.popup || !player.popup.closed);
+            window.deviceLaunch.setLocalGame({system, ...selected, paused: false}, active);
+            if( player.popup ) player.timer = setInterval(() => { if( player.popup.closed ) closed(); }, 1500);
+        }
+        return true;
+    }
     // They may have the GuyStation remote chrome extension installed which allows us to run scripts remotely.
     if( typeof gsExtensionRunScript !== 'undefined' ) {
-        gsExtensionRunScript( data.siteUrl, data.script, { returnToGuyStation: !isServer && fromRemoteMode === true } );
+        // Older versions dispatch the launch without returning an acknowledgement.
+        var result = gsExtensionRunScript( data.siteUrl, data.script, {returnToGuyStation: linked, onClosed: closed} );
+        return result && typeof result.then === "function" ? result.then(openedItem, () => false) : openedItem(result);
     }
-    else {
-        var appWindow = isServer && new URLSearchParams(window.location.search).has("app_window");
-        // With noopener Chrome returns null even after successfully opening the tab.
-        var opened = window.open(data.siteUrl, "_blank", appWindow ? "noopener" : "");
-        if( !opened && !appWindow ) return;
-    }
-    recordSharedRecentItem(system, selected.game, selected.parents);
+    var appWindow = isServer && new URLSearchParams(window.location.search).has("app_window");
+    // With noopener Chrome returns null even after successfully opening the tab.
+    var opened = window.open(data.siteUrl, "_blank", appWindow ? "noopener" : "");
+    if( !opened && !appWindow ) return false;
+    if( linked ) player.popup = opened;
+    return openedItem(true);
 }
 
 function recordSharedRecentItem(system, game, parents, player) {
@@ -3998,8 +3990,7 @@ function wrapVideoControls(video, title, subtitle, next, previous) {
     playElement.classList.add("fas", "fa-play");
     function playPause(e) {
         e.stopPropagation();
-        if( playElement.classList.contains("fa-play") ) video.play();
-        else video.pause();
+        runLocalMediaAction(video, "playPause");
     }
     playElement.addEventListener("click", function(e) {
         if(noClick) return;
@@ -4414,6 +4405,19 @@ function displayRemoteMedia(system, game, parents, serverLaunched, fromRemoteMod
 
     var localOwner = !serverLaunched && window.playerProfiles ? {playerId: window.playerProfiles.id()} : undefined;
     var watchTimer;
+    var localPlayer = !serverLaunched && !isServer && window.deviceLaunch && window.deviceLaunch.setLocalGame;
+    function reportMedia(newTrack) {
+        if( !localPlayer || !form.closest(".modal") ) return;
+        var track = videoElement.getAttribute("data-game");
+        var parents = selected.parents.slice();
+        var game = isPlaylistMedia ? parents.pop() : decodeURIComponent(track);
+        localPlayer({system: selected.system, game, parents, paused: videoElement.paused},
+            newTrack ? () => !!form.closest(".modal") && videoElement.getAttribute("data-game") === track : undefined);
+    }
+    if( localPlayer ) {
+        videoElement.addEventListener("playing", () => reportMedia(false));
+        videoElement.addEventListener("pause", () => reportMedia(false));
+    }
     form.stopTracking = function() {
         clearInterval(watchTimer);
         videoElement.onloadeddata = null;
@@ -4456,6 +4460,7 @@ function displayRemoteMedia(system, game, parents, serverLaunched, fromRemoteMod
             }
         };
         videoElement.src = ["systems", selected.system, "games"].concat(selected.parents, track, entry.rom).map(encodeURIComponent).join("/");
+        reportMedia(true);
     };
     form.playTrack(selected.game, entries, playback);
  
@@ -4463,11 +4468,17 @@ function displayRemoteMedia(system, game, parents, serverLaunched, fromRemoteMod
     launchModal( form, function() { 
         if( stopHomeControls ) stopHomeControls();
         form.stopTracking();
+        if( localPlayer ) localPlayer(null);
         if(serverLaunched) { 
             quitGame(); 
         } 
     }, serverLaunched ? true : false );
     if( form.closest(".modal") ) {
+        if( localPlayer && localBrowserPlayer ) {
+            clearInterval(localBrowserPlayer.timer);
+            localBrowserPlayer = null;
+        }
+        reportMedia(true);
         if( fromRemoteMode && !serverLaunched && !isServer ) stopHomeControls = enableRemoteMediaHome(form, videoElement);
         if( mediaStartsFullscreen() && !document.pictureInPictureElement ) {
             var menuFillsScreen = window.matchMedia("(display-mode: fullscreen)").matches ||
@@ -4618,8 +4629,16 @@ function handleMediaKey(event) {
     var target = event.target;
     if( target && target.closest && target.closest(".modal") && target.closest("input, button, select, textarea, a") ) return false;
     event.preventDefault();
-    if( !event.repeat || event.key.startsWith("Arrow") ) runMediaAction(video, action).catch(console.error);
+    if( !event.repeat || event.key.startsWith("Arrow") ) runLocalMediaAction(video, action);
     return true;
+}
+
+function runLocalMediaAction(video, action) {
+    runMediaAction(video, action).catch(function(error) {
+        if( error.name === "AbortError" || !video.isConnected ) return;
+        var message = error.name === "NotAllowedError" ? "Click or tap Play once on this screen to enable playback." : error.message;
+        createToast(message, "failure", false, video.closest(".video-container"));
+    });
 }
 
 async function runMediaAction(video, action) {
@@ -4655,16 +4674,22 @@ async function runMediaAction(video, action) {
     }
 }
 
-// Called by the server on its own menu page, including when Home has minimized the player.
-async function controlStationMedia(action) {
-    if( !isServer ) return {active: false};
+// Shared by the built-in station remote and explicitly addressed GuyStation pages.
+async function controlStationMedia(action, deviceRemote = false) {
+    if( !isServer && !deviceRemote ) return {active: false};
     function player() {
         return document.querySelector('.modal #remote-media-form video[data-system="media"]') ||
             document.querySelector('#remote-media-placeholder #remote-media-form[data-is-server-launched] video');
     }
     var video = player();
     if( video && action !== "status" ) {
-        await runMediaAction(video, action);
+        try {
+            await runMediaAction(video, action);
+        } catch(error) {
+            // A command from another device does not activate the receiving browser.
+            if( error.name !== "NotAllowedError" ) throw error;
+            throw new Error("Playback was blocked. Click or tap Play once on the receiving screen, then try the remote again.");
+        }
         video = player();
     }
     // Never feed Enter or live keyboard input back into the remote itself.
@@ -6179,12 +6204,12 @@ function startShadowControllers(viewer, reply, setting, requested, limit, change
 
 // The selected game's window and this tab's previous game are independent.
 // Only an explicit replacement may end the previous game.
-function openShadowLaunch(row, automatic) {
+function openShadowLaunch(row, automatic, {deviceReply, managedGame} = {}) {
     if( makingRequest || shadowViewer || pendingScreencastOpen || screencastViewerId || document.querySelector(".modal") ) return;
     if( !socket || !socket.connected ) return alertError("Waiting for a connection to GuyStation");
     var last = lastShadowGame();
     var selected = row && row.hasAttribute("data-game") && !row.hasAttribute("data-is-folder") && !row.hasAttribute("data-status");
-    var running = selected ? shadowGameFor(row) : last;
+    var running = managedGame || (selected ? shadowGameFor(row) : last);
     if( !running && (!selected || isServer) ) return;
     var notice = "";
     var blocker = !running && shadowBlocker(gameSourceSystem(row));
@@ -6196,6 +6221,9 @@ function openShadowLaunch(row, automatic) {
         previous = null;
     }
     var claimId = running && running.sessionId;
+    // A remote launch can leave an unrelated game paused. Never take over
+    // another player or quit a conflicting game without a local choice.
+    if( deviceReply && previous && !blocker ) previous = null;
     var target = shadowLaunchTarget(row, running);
     var launchPlayer = shadowPlayerContext();
     var guest = false;
@@ -6235,6 +6263,10 @@ function openShadowLaunch(row, automatic) {
     var wrapper, stopPointer, stopWatching, timeout, cursor, hideCursor;
     var request = 0, starting = false, quitting = false, detached = false, interrupted = false;
     function active() { return shadowViewer === viewer; }
+    function reportLaunch(result) {
+        if( deviceReply ) deviceReply(result);
+        deviceReply = null;
+    }
     function outsideViewer(event) {
         if( !active() || event.target.closest(".modal, .black-background") ) return;
         // Closing the viewer over a visible shelf or Cocoa button must not also launch a game on the TV.
@@ -6284,6 +6316,7 @@ function openShadowLaunch(row, automatic) {
         }
     }
     function dispose() {
+        reportLaunch("failed");
         ++request;
         stopStream();
         socket.off("connect", reconnect);
@@ -6423,6 +6456,7 @@ function openShadowLaunch(row, automatic) {
                 }
                 return fail(reply && reply.error || "Could not start Shadow Launch");
             }
+            reportLaunch("started");
             if( reply.quitId ) viewer.quitId = target.quitId = reply.quitId;
             if( guest ) {
                 // A guest may rejoin this instance only. Never save an owner token for a guest.
@@ -6525,6 +6559,7 @@ function openShadowLaunch(row, automatic) {
         }
         if( running.ready !== false ) controls.appendChild(resume);
         controls.appendChild(quit);
+        choice("manage-shadows", "Running Management", displayRunningGames);
     }
     // A second device can open this dialog before the first video frame.
     // Follow startup, but never redirect a pending choice to a new owner.
@@ -6550,7 +6585,15 @@ function openShadowLaunch(row, automatic) {
         });
         else controls.appendChild(cancel);
         choice("shadow-replace", "Quit & Launch", quitShadow);
-    } else if( running ) showRunningGame();
+        choice("manage-shadows", "Running Management", displayRunningGames);
+        reportLaunch("choice");
+    } else if( managedGame && canResumeManagedShadow(managedGame) ) {
+        // Running Management already offered Resume for this exact session.
+        start(true);
+    } else if( running ) {
+        showRunningGame();
+        reportLaunch("choice");
+    }
     else start(false);
 }
 
@@ -7892,6 +7935,91 @@ function bindScreencastPointer(video, localCursor) {
     };
 }
 
+function clearMessageDisplay(through) {
+    if (!Number.isSafeInteger(through)) return;
+    clearedMessageId = Math.max(clearedMessageId, through);
+    messages = messages.filter(item => item.id > clearedMessageId);
+    messagesHaveEarlier = false;
+    document.querySelectorAll(".toast .message").forEach(row => {
+        if (Number(row.dataset.messageId) <= clearedMessageId) row.remove();
+    });
+    updateMessages();
+}
+
+function receiveMessagePage(result) {
+    const incoming = result.messages.filter(item => item.id > clearedMessageId);
+    if (result.messages.length && !incoming.length) return; // An old poll completed after Clear History.
+    const box = document.querySelector("#messaging-box");
+    const latest = messages.length ? messages[messages.length - 1].id : 0;
+    const overlap = incoming.length && box ? messages.findIndex(item => item.id === incoming[0].id) : -1;
+    if (overlap > 0) {
+        // Preserve earlier pages while reading, even as new messages arrive.
+        messages = messages.slice(0, overlap).concat(incoming);
+    } else {
+        messages = incoming;
+        messagesHaveEarlier = !!result.hasEarlier;
+    }
+    if (box) updateMessages(box);
+    else if (fetchedMessages) {
+        const rows = document.createDocumentFragment();
+        for (const item of incoming.slice().reverse()) {
+            if (item.id > latest && item.user.id !== localStorage.guystationMessagingId) rows.appendChild(createMessageRow(item));
+        }
+        if (rows.childElementCount) createToast(rows);
+    }
+}
+
+function earlierMessages(box, button) {
+    const before = messages[0].id;
+    button.disabled = true;
+    makeRequest("GET", "/message", {omitSystems: true, before}, text => {
+        if (!box.isConnected || !messages.length || messages[0].id !== before) return;
+        const result = JSON.parse(text);
+        const height = box.scrollHeight, position = box.scrollTop;
+        messagesHaveEarlier = !!result.hasEarlier;
+        messages = result.messages.concat(messages);
+        updateMessages(box);
+        box.scrollTop = position + box.scrollHeight - height;
+    }, () => {
+        button.disabled = false;
+        createToast("Couldn’t load earlier messages.");
+    });
+}
+
+function addClearHistory(form) {
+    const actions = form.querySelector(".message-actions");
+    const ask = createButton("Clear History", () => {
+        prompt.hidden = false;
+        actions.hidden = true;
+        cancel.focus({preventScroll: true});
+        prompt.scrollIntoView({block: "nearest"});
+    });
+    ask.id = "clear-message-history";
+    ask.disabled = !messages.length;
+    actions.prepend(ask);
+    const prompt = document.createElement("div");
+    prompt.className = "message-confirm";
+    prompt.hidden = true;
+    const reset = () => {
+        prompt.hidden = true;
+        actions.hidden = false;
+        cancel.disabled = confirm.disabled = false;
+    };
+    const cancel = createButton("Cancel", reset);
+    const confirm = createButton("Clear History", async () => {
+        cancel.disabled = confirm.disabled = true;
+        try {
+            const response = await fetch("/message", {method: "DELETE", headers: {"X-GuyStation-Clear": "history"}});
+            if (!response.ok) throw new Error();
+            clearMessageDisplay((await response.json()).through);
+        } catch (_) { createToast("Couldn’t clear chat history."); }
+        finally { reset(); }
+    });
+    confirm.id = "confirm-clear-history";
+    prompt.append("Delete all messages and shared files for everyone?", cancel, confirm);
+    form.appendChild(prompt);
+}
+
 /**
  * Display messaging.
  */
@@ -7905,6 +8033,7 @@ function displayMessaging() {
     cast.id = "cast-screen";
     cast.prepend(document.getElementById("cast-icon").content.cloneNode(true));
     header.appendChild(cast);
+    if( window.walkie ) header.appendChild(window.walkie.button());
     form.appendChild(header);
 
     var messagingBox = document.createElement("div");
@@ -7926,12 +8055,51 @@ function displayMessaging() {
     alias.title = "Use a temporary name until you close Messages";
     usernameInput.firstElementChild.prepend(messageAvatar(sender.icon));
     form.appendChild( usernameInput );
-    var contentInput = createInput( "", "content-input", "Message", null, true );
-    form.appendChild( contentInput );
-    var send = createButton("Send", function() {
-        const field = contentInput.querySelector("input");
+    addMessageComposer(form, alias, userId);
+    addClearHistory(form);
+
+    launchModal( form );
+    window.screenMirror.updateButtons(cast);
+    messagingBox.scrollTop = messagingBox.scrollHeight;
+
+    registerNotification();
+}
+
+function messageFileLabel(file) {
+    const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let size = file.size, unit = 0;
+    while (size >= 1024 && unit < units.length - 1) {
+        size /= 1024;
+        unit++;
+    }
+    return file.name + " (" + (unit < 2 ? Math.ceil(size) : size.toFixed(1)) + " " + units[unit] + ")";
+}
+
+function addMessageComposer(form, alias, userId) {
+    const contentInput = createInput("", "content-input", "Message");
+    const field = contentInput.querySelector("input");
+    const picker = document.createElement("input");
+    picker.type = "file";
+    picker.hidden = true;
+    picker.id = "message-file";
+    const selection = document.createElement("div");
+    selection.id = "message-selection";
+    selection.setAttribute("aria-live", "polite");
+    const actions = document.createElement("div");
+    actions.className = "message-actions";
+    let upload;
+    const attach = createButton("Attach File", () => {
+        if (upload) return upload.abort();
+        if (!picker.files.length) return picker.click();
+        picker.value = "";
+        update();
+    });
+    attach.id = "attach-message-file";
+    const send = createButton("Send", () => {
+        if (upload || (!field.value && !picker.files.length)) return;
         const content = field.value;
         const user = {id: userId, name: alias.value.trim()};
+        if (picker.files.length) return sendFile(picker.files[0], content, user);
         makeRequest("POST", "/message", {omitSystems: true, message: {content, user}}, null, () => {
             if (!field.value) {
                 field.value = content;
@@ -7941,15 +8109,88 @@ function displayMessaging() {
         });
         field.value = "";
         field.dispatchEvent(new Event("input"));
-    }, [contentInput.querySelector("input")]);
+    });
     send.id = "send-message";
-    form.appendChild(send);
+    actions.append(attach, send);
+    form.append(contentInput, picker, selection, actions);
 
-    launchModal( form );
-    window.screenMirror.updateButtons(cast);
-    messagingBox.scrollTop = messagingBox.scrollHeight;
+    function update() {
+        const file = picker.files[0];
+        selection.hidden = !file;
+        selection.textContent = file ? messageFileLabel(file) : "";
+        attach.textContent = upload ? "Cancel Upload" : file ? "Remove File" : "Attach File";
+        actions.classList.toggle("sending-file", !!upload);
+        field.disabled = alias.disabled = !!upload;
+        send.disabled = !!upload || (!field.value && !file);
+        send.classList.toggle("inactive", send.disabled && !upload);
+        send.classList.toggle("uploading", !!upload);
+        if (!upload) {
+            send.textContent = "Send";
+            send.style.removeProperty("--upload-progress");
+        }
+    }
+    picker.onchange = update;
+    field.oninput = field.onchange = update;
+    update();
 
-    registerNotification();
+    async function sendFile(file, content, user) {
+        const chunkSize = 8 * 1024 * 1024;
+        const failure = "Couldn’t send the file. Check your connection and try again.";
+        let path, xhr, cancelled = false, offset = 0;
+        upload = {abort() {
+            cancelled = true;
+            // Let the initial request return its ID so we can discard it.
+            if (path) xhr.abort();
+        }};
+        update();
+        send.textContent = "0%";
+
+        function post(url, body, expectedStatus) {
+            return new Promise((resolve, reject) => {
+                xhr = new XMLHttpRequest();
+                xhr.open("POST", url);
+                xhr.setRequestHeader("X-GuyStation-Upload", "message");
+                xhr.setRequestHeader("Content-Type", path ? "application/octet-stream" : "application/json");
+                xhr.responseType = "json";
+                if (!path) xhr.timeout = 30000;
+                else xhr.upload.onprogress = event => {
+                    if (!file.size) return;
+                    const progress = Math.min(99, Math.floor((offset + event.loaded) / file.size * 100)) + "%";
+                    send.style.setProperty("--upload-progress", progress);
+                    send.textContent = progress;
+                };
+                xhr.onloadend = () => {
+                    if (xhr.status === expectedStatus) resolve(xhr.response);
+                    else reject(new Error(xhr.response && xhr.response.message || failure));
+                };
+                xhr.send(body);
+            });
+        }
+
+        try {
+            const metadata = {userId: user.id, name: user.name, content, playerId: window.playerProfiles.id(),
+                playerDevice: window.playerProfiles.device() || undefined, filename: file.name, size: file.size};
+            const start = await post("/message-file", JSON.stringify(metadata), 201);
+            if (!start || !/^[a-f0-9]{32}$/.test(start.id)) throw new Error(failure);
+            path = "/message-file/" + start.id;
+            if (cancelled) throw new Error(failure);
+            // One slice at a time bounds memory use and works through upload
+            // proxies. An empty file still needs one request to publish it.
+            do {
+                const end = Math.min(offset + chunkSize, file.size);
+                const result = await post(path + "?offset=" + offset, file.slice(offset, end), end === file.size ? 201 : 200);
+                if (end < file.size && (!result || !result.ok)) throw new Error(failure);
+                offset = end;
+            } while (offset < file.size);
+            picker.value = field.value = "";
+        } catch (error) {
+            if (path) fetch(path, {method: "DELETE", headers: {"X-GuyStation-Upload": "message"}, keepalive: true}).catch(() => {});
+            if (!cancelled) createToast(error.message || failure);
+        } finally {
+            upload = null;
+            update();
+        }
+    }
 }
 
 function messageAvatar(icon) {
@@ -7965,6 +8206,7 @@ function messageAvatar(icon) {
 function createMessageRow(message) {
     const row = document.createElement("div");
     row.className = "message";
+    row.dataset.messageId = message.id;
     row.appendChild(messageAvatar(message.user.icon));
     const body = document.createElement("span");
     row.appendChild(body);
@@ -7995,6 +8237,15 @@ function createMessageRow(message) {
         offset = start + label.length;
     }
     body.append(text.slice(offset));
+    if (message.file && /^[a-f0-9]{32}$/.test(message.file.id)) {
+        const link = document.createElement("a");
+        link.className = "message-file";
+        link.href = "/message-file/" + message.file.id;
+        link.download = message.file.name;
+        link.textContent = "↓ " + messageFileLabel(message.file);
+        if (text) body.appendChild(document.createElement("br"));
+        body.appendChild(link);
+    }
     return row;
 }
 
@@ -8007,11 +8258,20 @@ function updateMessages( messagingBox ) {
     if ( !messagingBox ) return;
 
     var scrollToBottom = false;
-    if( messagingBox.scrollHeight - messagingBox.scrollTop === messagingBox.clientHeight) {
+    if( messagingBox.scrollHeight - messagingBox.scrollTop <= messagingBox.clientHeight + 1 ) {
         scrollToBottom = true;
     }
 
-    messagingBox.replaceChildren(...messages.map(createMessageRow));
+    const clear = messagingBox.parentElement && messagingBox.parentElement.querySelector("#clear-message-history");
+    if (clear) clear.disabled = !messages.length;
+    const rows = document.createDocumentFragment();
+    if (messagesHaveEarlier && messages.length) {
+        const earlier = createButton("Earlier Messages", () => earlierMessages(messagingBox, earlier));
+        earlier.id = "earlier-messages";
+        rows.appendChild(earlier);
+    }
+    for (const message of messages) rows.appendChild(createMessageRow(message));
+    messagingBox.replaceChildren(rows);
 
     if( scrollToBottom ) messagingBox.scrollTop = messagingBox.scrollHeight;
 }
@@ -8060,8 +8320,23 @@ function updateShadowGames(games) {
     renderShadowGame();
     updateShadowLaunchButton(document.querySelector(".system.selected .game.selected:not([data-status])"));
     if( !isBookshelfView() ) setMarquee();
+    refreshRunningGames();
+}
+
+function updateTVGame(response) {
+    if( !("tvGame" in response) ) return;
+    var previous = tvGame;
+    tvGame = response.tvGame;
+    if( !tvGame && !previous ) return;
+    if( previous && tvGame && previous.tvSessionId === tvGame.tvSessionId && previous.paused === tvGame.paused ) return;
+    refreshRunningGames();
+}
+
+function refreshRunningGames() {
     var form = document.querySelector(".modal #power-options-form");
-    if( form ) updatePowerShadowQuit(form);
+    if( form ) updatePowerRunningGames(form);
+    var manager = document.querySelector(".modal #shadow-games-form");
+    if( manager ) renderRunningGames(manager);
 }
 
 // A delayed Home hold or an old confirmation must never stop replacement games.
@@ -8106,16 +8381,122 @@ function confirmQuitAllShadows() {
     }, closeModal, list);
 }
 
-function updatePowerShadowQuit(form) {
-    var button = form.querySelector("#quit-shadow-game");
-    if( !shadowGames.length ) {
+function updatePowerRunningGames(form) {
+    var button = form.querySelector("#manage-shadows");
+    if( !tvGame && !shadowGames.length && !runningLocalGames().length ) {
         if( button ) button.remove();
         return;
     }
     if( button ) return;
-    button = createButton("Quit All Shadow Games", confirmQuitAllShadows);
-    button.id = "quit-shadow-game";
+    button = createButton("Running Management", displayRunningGames);
+    button.id = "manage-shadows";
     form.insertBefore(button, form.querySelector("#open-settings"));
+}
+
+function runningLocalGames() {
+    return window.deviceLaunch && window.deviceLaunch.running ? window.deviceLaunch.running() : [];
+}
+
+function canResumeManagedShadow(game) {
+    // A ready worker may still be waiting for its owner's first video frame.
+    // Only skip the takeover prompt after the owner explicitly left the game.
+    return game.sessionId && game.ready && game.paused && !game.playing;
+}
+
+function displayRunningGames() {
+    var form = document.createElement("div");
+    form.id = "shadow-games-form";
+    form.appendChild(createFormTitle("Running Management"));
+    var list = document.createElement("ul");
+    list.className = "shadow-quit-list";
+    form.appendChild(list);
+    var all = createButton("Quit All Shadow Games", confirmQuitAllShadows);
+    all.id = "quit-shadow-game";
+    form.appendChild(all);
+    launchModal(form);
+    renderRunningGames(form);
+    // Another screen may have launched a game since the last catalog poll.
+    var requestedHash = systemsDictHash;
+    makeRequest("GET", "/data", {nonessential: true}, function(text) {
+        if( form.closest(".modal") && !makingRequest ) refreshMenuCatalog(text, requestedHash);
+    });
+}
+
+function renderRunningGames(form) {
+    var list = form.querySelector("ul");
+    var focused = document.activeElement && document.activeElement.dataset;
+    list.replaceChildren();
+    form.querySelector("#quit-shadow-game").hidden = !shadowGames.length;
+    var games = [...shadowGames, ...runningLocalGames()];
+    if( tvGame ) games.unshift(tvGame);
+    if( !games.length ) list.textContent = "No games are running.";
+    for( let game of games ) {
+        let tv = !!game.tvSessionId;
+        let local = !!game.localId;
+        let id = game.tvSessionId || game.localId || game.quitId;
+        let title = tv ? menuGameTitle(game) || shelfNames[game.system] || game.system : menuGameTitle(shadowGameEntry(game));
+        var item = document.createElement("li");
+        var name = document.createElement("span");
+        name.textContent = title;
+        var detail = document.createElement("small");
+        var state = (tv || local ? !game.paused : game.playing) ? "Playing" : game.ready === false ? "Starting" : "Paused";
+        var system = game.game && (shelfNames[game.system] || game.system);
+        let device = tv ? "TV" : local ? game.deviceName : "Shadow";
+        detail.textContent = [device, system, ...game.parents, state].filter(Boolean).join(" › ");
+        name.appendChild(detail);
+        let action = canResumeManagedShadow(game) ? "Resume" : "Open";
+        var open = createButton(action, () => {
+            if( tv ) {
+                if( !tvGame || tvGame.tvSessionId !== id ) return alertError("The game on the TV changed.");
+                closeModal(true);
+                return launchGame(game.system, game.game, game.parents, null, !isServer, null, undefined, {tvSessionId: id});
+            }
+            // The list can change while the user clicks. Never fall back to
+            // the selected cover or the last session on this device.
+            const current = shadowGames.find(entry => entry.quitId === game.quitId && entry.sessionId === game.sessionId);
+            if( !current ) return alertError("This Shadow game changed. Choose it again.");
+            if( !socket || !socket.connected ) return alertError("Waiting for a connection to GuyStation");
+            closeModal(true);
+            openShadowLaunch(null, true, {managedGame: current});
+        });
+        open.dataset.openId = id;
+        open.setAttribute("aria-label", action + " " + title + (tv ? " on TV" : " in Shadow"));
+        open.hidden = !tv && !game.sessionId;
+        var quit = createButton("Quit", () => {
+            if( local ) return displayConfirm("Quit " + title + " on " + device + "?", async function() {
+                closeModal(true);
+                await window.deviceLaunch.quitLocal(game);
+                if( !makingRequest && !document.querySelector(".modal") ) displayRunningGames();
+            }, displayRunningGames);
+            if( !tv ) return confirmQuitShadow(game);
+            displayConfirm("Quit " + title + " on the TV for everyone?", function() {
+                displayRunningGames();
+                if( !tvGame || tvGame.tvSessionId !== id ) return alertError("The game on the TV changed.");
+                quitGame(false, id);
+            }, displayRunningGames);
+        });
+        quit.dataset.quitId = id;
+        quit.setAttribute("aria-label", "Quit " + title + (tv || local ? " on " + device : " in Shadow"));
+        item.append(name, open, quit);
+        list.appendChild(item);
+        if( focused && id === focused.openId ) open.focus({preventScroll: true});
+        if( focused && id === focused.quitId ) quit.focus({preventScroll: true});
+    }
+    if( window.padNavigation ) window.padNavigation.changed();
+}
+
+function confirmQuitShadow(game) {
+    var name = menuGameTitle(shadowGameEntry(game));
+    displayConfirm("Quit " + name + " for everyone?", function() {
+        displayRunningGames();
+        if( !socket || !socket.connected ) return alertError("Waiting for a connection to GuyStation");
+        if( !shadowGames.some(item => item.quitId === game.quitId) ) return alertError("That Shadow game ended.");
+        socket.timeout(20000).emit("shadow-quit", {quitId: game.quitId}, function(error, reply) {
+            if( error || !reply || !reply.ok ) return alertError(reply && reply.error || "Could not confirm quit.");
+            if( shadowSession && shadowSession.quitId === game.quitId ) rememberShadowSession(null);
+            createToast(name + " ended");
+        });
+    }, displayRunningGames);
 }
 
 async function toggleLocalFullscreen(form) {
@@ -8178,6 +8559,7 @@ function displayPowerOptions() {
     var form = document.createElement("div");
     form.appendChild( createFormTitle("Power Options") );
     form.setAttribute("id", "power-options-form");
+    if( window.screenMirror && screenMirror.identify ) form.appendChild(screenMirror.identify(document.createElement("small")));
     var fullscreenButton = createButton('<span class="enter-fullscreen">Enter Fullscreen</span><span class="exit-fullscreen">Exit Fullscreen</span>',
         () => toggleLocalFullscreen(form));
     fullscreenButton.id = "menu-fullscreen";
@@ -8252,7 +8634,7 @@ function displayPowerOptions() {
             }, closeModal);
         }
     }) );
-    updatePowerShadowQuit(form);
+    updatePowerRunningGames(form);
     var settingsButton = createButton("Settings", displaySettings);
     settingsButton.id = "open-settings";
     form.appendChild(settingsButton);
@@ -8269,7 +8651,7 @@ function syncSettingsCheckbox(id, saved) {
 
 function syncTvWakeSettings(form) {
     if( !window.tvRemotes ) return;
-    var all = window.tvRemotes.list();
+    var all = window.tvRemotes.list().filter(remote => remote.type !== "media");
     var remotes = all.filter(window.tvRemotes.canWake);
     var saved = window.localStorage.guystationWakeRemote;
     if( !remotes.some(remote => remote.id === saved) ) saved = "";
@@ -10054,22 +10436,61 @@ function remoteModeOpensItemLocally(row) {
 
 function localMenuItemLauncher(row, system) {
     if( !row ) return;
-    if( system === "browser" && !row.hasAttribute("data-is-folder") ) {
-        return function(fromRemoteMode) { openRemoteMediaBrowser(system, fromRemoteMode); };
-    }
-    if( system !== "media" ) return;
+    if( system !== "media" && system !== "browser" ) return;
     var game = decodeURIComponent(row.getAttribute("data-game"));
     var parents = parentsStringToArray(row.getAttribute("data-parents"));
+    if( system === "browser" ) {
+        if( !row.hasAttribute("data-is-folder") ) return function(fromRemoteMode) {
+            return openRemoteMediaBrowser(system, fromRemoteMode, {game, parents});
+        };
+        return;
+    }
     var playGroup = row.hasAttribute("data-is-folder") || row.hasAttribute("data-is-playlist");
     if( playGroup ) {
         parents.push(game);
         game = Object.keys(getMediaTracks(system, parents))[0];
     }
     if( game ) return function(fromRemoteMode) {
-        if( document.querySelector("#remote-media-form") ) return;
+        if( document.querySelector(".modal #remote-media-form") ) return false;
         autoplayMedia = playGroup;
         displayRemoteMedia(system, game, parents, false, fromRemoteMode);
+        return !!document.querySelector(".modal #remote-media-form");
     };
+}
+
+// Both a cover press and Launch On use the receiving menu's preferences.
+function menuLaunchMode(row, system) {
+    if( remoteModeOpensItemLocally(row) ) return "local";
+    if( shadowModeEnabled() && !row.hasAttribute("data-local-link") &&
+        (!shadowSystems || shadowSystems.has(system)) ) return "shadow";
+    return "tv";
+}
+
+async function launchOnThisDevice(target, row, reply, prepareSwitch) {
+    var mode = target.mode === "screencast" ? "tv" : target.mode === "shadow" ? "shadow" : menuLaunchMode(row, target.system);
+    var outcome;
+    async function prepare() {
+        if( prepareSwitch ) outcome = await prepareSwitch(mode);
+        return !outcome;
+    }
+    if( mode === "local" ) {
+        var launch = localMenuItemLauncher(row, target.system);
+        if( !launch ) return reply("unavailable");
+        if( target.system === "browser" && !/^https?:\/\//i.test(shadowGameEntry(target).siteUrl) ) return reply("unavailable");
+        if( !await prepare() ) return reply(outcome);
+        var opened = await launch(true);
+        return reply(opened ? "started" : target.system === "browser" && typeof gsExtensionRunScript === "undefined" ? "blocked" : "failed");
+    }
+    if( mode === "shadow" ) {
+        if( !await prepare() ) return reply(outcome);
+        return openShadowLaunch(row, true, {deviceReply: reply});
+    }
+    if( shadowLaunchLocks[target.system] ) return reply("locked");
+    var cast = target.mode === "screencast" && !isServer;
+    var started = await launchGame(target.system, target.game, target.parents, null, cast, null, undefined, {
+        beforeLaunch: prepare, onQuitRequired: () => { outcome = "requireQuit"; }
+    });
+    reply(started ? "started" : outcome || "failed");
 }
 
 function launchMenuGameOnServer(row) {
@@ -10112,7 +10533,8 @@ function activateMenuItem(source, element, selected, clickCount) {
         tap = { target: target, time: now };
         menuLaunchTaps.set(source, tap);
     }
-    if( game && remoteModeOpensItemLocally(element) ) {
+    var mode = game && menuLaunchMode(element, system);
+    if( mode === "local" ) {
         if( selected && !tap.openedLocally && !makingRequest ) {
             var openLocally = localMenuItemLauncher(element, system);
             if( openLocally ) {
@@ -10124,8 +10546,7 @@ function activateMenuItem(source, element, selected, clickCount) {
     }
     // Remote Mode gets first choice of local items. The rocket remains an
     // explicit TV launch. Never fall through to the TV if Shadow fails.
-    if( game && shadowModeEnabled() && !element.hasAttribute("data-local-link") &&
-        (!shadowSystems || shadowSystems.has(system)) ) {
+    if( mode === "shadow" ) {
         if( selected && !tap.openedShadow && !makingRequest ) {
             tap.openedShadow = true;
             openShadowLaunch(element, true);
@@ -10154,20 +10575,21 @@ function requestMenuScreencast(tap) {
  * @param {boolean} [withScreencast] - Open the viewer for an explicit server launch, including on touch clients.
  * @param {string} [previousMediaTrack] - The track the open media player is advancing from.
  * @param {string} [resumeToken] - Load the selected Quick Resume for this active save.
- * @param {object} [mediaOwner] - Keep a TV playlist associated with its launching player.
+ * @param {object} [launchContext] - Playback owner, TV session or local callbacks for switching viewers after a launch check.
  * @returns {Promise<boolean>} Whether the requested game launched successfully.
  */
-function launchGame( system, game, parents, callback, withScreencast, previousMediaTrack, resumeToken, mediaOwner ) {
+function launchGame( system, game, parents, callback, withScreencast, previousMediaTrack, resumeToken, launchContext ) {
     if( makingRequest ) return Promise.resolve(false);
     if( socket && socket.connected && shadowLaunchLocks[system] ) {
         alertError(shadowLaunchLocks[system]);
         return Promise.resolve(false);
     }
-    var target = {system, game, parents, ...mediaOwner};
+    var {beforeLaunch, onQuitRequired, ...context} = launchContext || {};
+    var target = {system, game, parents, ...context};
     // Connecting a screencast and loading controls can outlast a profile switch.
     if( !target.playerId && window.playerProfiles ) target.playerId = window.playerProfiles.id();
     if( resumeToken ) target.resumeToken = resumeToken;
-    if( requireManualQuitBeforeSwitching() ) {
+    if( target.tvSessionId || requireManualQuitBeforeSwitching() ) {
         target.requireManualQuit = true;
         if( previousMediaTrack ) target.previousMediaTrack = previousMediaTrack;
     }
@@ -10203,6 +10625,10 @@ function launchGame( system, game, parents, callback, withScreencast, previousMe
             }
         }
         function prepareLaunch() {
+            if( !beforeLaunch ) return connectAndLaunch();
+            beforeLaunch().then(ready => ready ? connectAndLaunch() : resolve(false)).catch(() => resolve(false));
+        }
+        function connectAndLaunch() {
             if( !isServer && (withScreencast || (window.localStorage.guystationRemoteMode === "true" && !isTouch())) ) {
                 var existingViewer = document.querySelector(".modal #remote-screencast-form");
                 displayPreferredScreencast(function() {
@@ -10219,6 +10645,7 @@ function launchGame( system, game, parents, callback, withScreencast, previousMe
                 prepareLaunch();
             }, function(responseText) {
                 standardFailure(responseText);
+                if( onQuitRequired ) onQuitRequired();
                 resolve(false);
             });
         }
@@ -10229,11 +10656,12 @@ function launchGame( system, game, parents, callback, withScreencast, previousMe
 /**
  * Quit a game.
  * @param {boolean} [quitModalOnCallback] - True if the modal should be quit after a successful request (used by the browser modal).
+ * @param {string} [tvSessionId] - Only quit this specific TV session.
  */
-function quitGame(quitModalOnCallback) {
+function quitGame(quitModalOnCallback, tvSessionId) {
     if( !makingRequest ) {
         startRequest(); // Most other functions do this prior since they need to do other things
-        makeRequest( "POST", "/quit", {},
+        makeRequest( "POST", "/quit", tvSessionId ? {tvSessionId} : {},
         function( responseText ) { standardSuccess(responseText, "Game quit", null, null, null, null, null, null, quitModalOnCallback ? false : true); },
         function( responseText ) { standardFailure( responseText ) } );
     }
@@ -10243,12 +10671,14 @@ function quitGame(quitModalOnCallback) {
  * Go home (suspend a game).
  */
 function goHome() {
-    if( !makingRequest ) {
+    if( makingRequest ) return Promise.resolve(false);
+    return new Promise(function(resolve) {
         startRequest(); // Most other functions do this prior since they need to do other things
         makeRequest( "POST", "/home", {},
         function( responseText ) { 
             try {
                 var message = JSON.parse(responseText);
+                updateTVGame(message);
                 systemsDict = message.systems;
                 if( fullscreenPip != message.fullscreenPip ) {
                     fullscreenPip = message.fullscreenPip;
@@ -10260,9 +10690,48 @@ function goHome() {
             }
             catch(err) {}
             endRequest();
+            resolve(true);
         },
-        function( responseText ) { standardFailure( responseText ) } );
+        function( responseText ) { standardFailure( responseText ); resolve(false); } );
+    });
+}
+
+function openHeldMenuAction(button) {
+    if( makingRequest || disableMenuControls || gameInputActive ) return;
+    if( button.id === "go-home" ) window.deviceLaunch.openHome();
+    else if( button.id === "quit-game" ) displayRunningGames();
+}
+
+// Home affects only the chosen screen. Closing a viewer releases its own
+// controllers. The TV's /home route is the only one that pauses the TV game.
+async function goHomeOnThisDevice(guard) {
+    if( makingRequest || pendingScreencastOpen ) return "busy";
+    if( window.guystationScreensaver ) window.guystationScreensaver.reset();
+    var modal = document.querySelector(".modal");
+    if( modal ) {
+        if( isServer && modal.querySelector("#remote-media-form[data-is-server-launched]") ) return goHome();
+        // Never dismiss an unsaved form, or cancel a Shadow launch in progress.
+        if( !modal.querySelector("#remote-media-form, #remote-screencast-form, #shadow-launch-form, #mirror-viewer, #browser-controls-form") ||
+            (shadowViewer && !shadowViewer.ready) ) return "busy";
+        var video = modal.querySelector("#remote-media-form video");
+        if( video ) {
+            video.pause();
+            if( document.pictureInPictureElement === video ) await document.exitPictureInPicture().catch(() => {});
+        }
+        if( modal !== document.querySelector(".modal") || (guard && !guard()) ) return "busy";
+        closeModal(true);
+        closeMenu();
+        return true;
     }
+    closeMenu();
+    if( isServer ) return goHome();
+    if( typeof gsExtensionHome === "function" ) return gsExtensionHome();
+    if( localBrowserPlayer && localBrowserPlayer.popup && !localBrowserPlayer.popup.closed ) {
+        localBrowserPlayer.popup.close();
+        window.focus();
+        return true;
+    }
+    return !document.hidden;
 }
 
 /**
@@ -10388,6 +10857,7 @@ function deleteSave( system, game, save, parents ) {
  */
 function standardSuccess( response, message, oldSystemName, newSystemName, oldGameName, newGameName, oldParents, newParents, preventModalClose ) {
     if( typeof response === "string" ) response = JSON.parse(response);
+    updateTVGame(response);
     if( response.systems ) {
         if( window.playerProfiles ) window.playerProfiles.sync(response.player);
         systemsDict = response.systems;
@@ -11232,12 +11702,7 @@ function manageGamepadInput() {
                 if( (menuMap.A && menuMap.A.some(el => gamepadButtonsPressed[i][el])) ||
                     (menuMap.Start && menuMap.Start.some(el => gamepadButtonsPressed[i][el])) ) {
                     var video = document.querySelector(".modal #remote-media-form video");
-                    if( video.paused ) {
-                        video.play();
-                    }
-                    else {
-                        video.pause();
-                    }
+                    if( video ) runLocalMediaAction(video, "playPause");
                 }
 
                 // Select will go full screen

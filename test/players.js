@@ -20,11 +20,11 @@ async function fixture(root, storagePort) {
     app.use(express.json());
     const state = vm.createContext({
         app, console, path, fsExtra: fs, readMetadataFile, updateMetadataFile, selectSaveLink,
-        Buffer, messages: [], MAX_MESSAGES_LENGTH: 3,
+        Buffer, chat: new (require("../src/lib/message-files"))(path.join(root, "messages")),
         Players, players: new Players(path.join(root, "players.json")), systemsDict: {},
         sambaOn: !!storagePort, sambaUrl: "127.0.0.1", HTTP: "http://", PORT: storagePort,
         axios: axios.create({proxy: false}), sambaSystemMetadata: null, sambaCatalogHash: null,
-        requestLocked: false, currentEmulator: null, pendingGameLaunches: 0,
+        requestLocked: false, currentEmulator: null, pendingGameLaunches: 0, tvSessionId: null, randomBytes: require("crypto").randomBytes,
         shadowLaunch: {running: () => false, protects: () => false, conflict: () => false},
         SYSTEM_PS1: "ps1", SYSTEM_N64: "n64", SYSTEM_PSP: "psp", STARTUP_ACTIVATE_TRIES: 1,
         syncMenuInput() {}, startLaunchCover() {}, stopLaunchCover() {}, toggleSoundCardProfile() {}, updateMute() {},
@@ -43,7 +43,7 @@ async function fixture(root, storagePort) {
         "getCurrentSave", "getTotalPlaytime", "generateSavesDir", "generateSaveDir", "generateScreenshotsDir",
         "generateSystemDir", "generateGameDir", "generateGamesDir", "generateMetaDataLocation", "generateGameMetaDataLocation",
         "isInvalidGame", "getGameDictEntry", "isBrowserOrClone", "updateGameMetaData", "recordPlaytime", "recordItemLaunch",
-        "writeActionResponse", "writeResponse", "launchGame", "openGame", "startBrowserSession", "isInvalidName", "newSave", "changeSave", "isBeingPlayed",
+        "writeActionResponse", "writeResponse", "runningTVGame", "changedTVSession", "launchGame", "openGame", "startBrowserSession", "isInvalidName", "newSave", "changeSave", "isBeingPlayed",
         "authorizeShadowPlayer", "updateWatchPosition", "updateTrackPosition", "startUpdatePlaytime", "stopUpdatePlaytime"]) {
         vm.runInContext(source.match(new RegExp("^ *(?:async )?function " + name + "\\([^]*?^\\}", "m"))[0], state);
     }
@@ -352,6 +352,9 @@ async function run() {
         assert.deepStrictEqual((await history())[2].user, {id: "device", name: "Guest"});
         await chat();
         await chat();
+        assert.strictEqual((await history()).length, 5);
+        assert.strictEqual((await api.get(avatar, {responseType: "arraybuffer"})).data.toString("base64"), jpeg);
+        await state.chat.clear();
         await assert.rejects(api.get(avatar), err => err.response.status === 404);
         assert(!guest.systems.browser);
         assert.match(await state.launchGame("browser", null), /blocked/);

@@ -3,7 +3,7 @@
 const WebSocket = require("ws");
 const {randomBytes} = require("crypto");
 const {request} = require("./http-remotes");
-const {pairPower, controlPower} = require("./samsung-power");
+const {pairPower, controlPower, resumeTV} = require("./samsung-power");
 
 // Samsung Tizen's local v2 remote channel. Only the TV's pairing prompt
 // grants control. Older models which require PIN pairing use a different API.
@@ -20,6 +20,8 @@ const pairAgain = "Edit this remote, choose Pair Again and allow GuyStation on t
 const offline = "Cannot reach the Samsung TV. Check its power, IP address and IP Remote setting.";
 const sessions = new Map();
 const poweringOff = new Set();
+const frameWakes = new Map();
+const artUnavailable = new Set();
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function isFrame(remote, info) {
@@ -48,13 +50,20 @@ function connect(ip, secure, token, pairing, art = false) {
             {rejectUnauthorized: false, perMessageDeflate: false, followRedirects: false,
                 maxPayload: 65536, handshakeTimeout: 2500});
         let opened = false, finished = false, key;
-        const timer = setTimeout(() => fail(pairAgain), pairing ? 45000 : 4500);
+        let timer = setTimeout(() => fail(pairAgain), pairing ? 45000 : 4500);
         function fail(message, fallback = false) {
             if( finished ) return;
             finished = true;
             clearTimeout(timer);
             socket.terminate();
             reject(Object.assign(new Error(message), {fallback}));
+        }
+        function connected(missingReady = false) {
+            if( finished ) return;
+            finished = true;
+            clearTimeout(timer);
+            socket.removeListener("message", receive);
+            resolve({socket, key, missingReady});
         }
         socket.once("open", () => { opened = true; });
         socket.on("error", () => fail(offline, !opened));
@@ -76,12 +85,15 @@ function connect(ip, secure, token, pairing, art = false) {
                     (typeof next !== "string" || !/^[!-~]{1,500}$/.test(next)) ) return fail(pairAgain);
                 // A saved token is never retried over the cleartext channel.
                 key = secure ? "8002:" + (next == null ? token : next) : "8001";
-                if( art ) return; // Art requests require the subsequent ready event.
+                if( art ) {
+                    // Some Frames authorize the channel without sending ready.
+                    // Give the caller a chance to read Art Mode before giving up.
+                    clearTimeout(timer);
+                    timer = setTimeout(() => connected(true), 1800);
+                    return;
+                }
             } else if( !art || !key || reply.event !== "ms.channel.ready" ) return;
-            finished = true;
-            clearTimeout(timer);
-            socket.removeListener("message", receive);
-            resolve({socket, key});
+            connected();
         }
         socket.on("message", receive);
     });
@@ -115,12 +127,12 @@ function authorized({ip, key}, art = false) {
 
 // The Frame's art app replies asynchronously, mixed with unsolicited status
 // broadcasts. Old firmware echoes id, newer firmware echoes request_id.
-function artRequest(socket, value) {
+function artRequest(socket, value, timeout = 3500) {
     return new Promise((resolve, reject) => {
         const id = randomBytes(16).toString("hex");
         const request = value ? "set_artmode_status" : "get_artmode_status";
         const params = {event: "art_app_request", to: "host", data: JSON.stringify({request, id, request_id: id, value})};
-        const timer = setTimeout(fail, 3500);
+        const timer = setTimeout(fail, timeout);
         function finish(reply) {
             clearTimeout(timer);
             socket.removeListener("message", receive);
@@ -148,43 +160,69 @@ function artRequest(socket, value) {
 }
 
 async function setArt(remote, value) {
-    const {socket, key} = await authorized(remote, true);
+    if( artUnavailable.has(remote.ip) ) {
+        throw Object.assign(new Error("Use TV / Art to switch modes on this Frame."), {noArt: true});
+    }
+    const {socket, key, missingReady} = await authorized(remote, true);
     try {
-        const status = await artRequest(socket);
+        const status = await artRequest(socket, undefined, missingReady ? 1200 : 3500).catch(err => {
+            if( !missingReady ) throw err;
+            artUnavailable.add(remote.ip);
+            setTimeout(() => artUnavailable.delete(remote.ip), 60000).unref();
+            throw Object.assign(new Error("Use TV / Art to switch modes on this Frame."), {noArt: true});
+        });
         if( status.value !== value ) await artRequest(socket, value);
         return {key, changed: status.value !== value};
     } finally { socket.close(); }
 }
 
+async function wakePanel({ip, powerKey, mac}) {
+    if( !powerKey ) return false;
+    try {
+        if( await controlPower(ip, powerKey) === "powerOff" ) await controlPower(ip, powerKey, "powerOn");
+        return true;
+    } catch(err) {
+        if( !err.offline || !mac ) throw err;
+        return false;
+    }
+}
+
 async function wakeSamsung(remote, wake) {
     const {ip, mac, powerKey} = remote;
-    let useWake = !powerKey;
-    if( powerKey ) {
-        try {
-            if( await controlPower(ip, powerKey) === "powerOff" ) await controlPower(ip, powerKey, "powerOn");
-        } catch(err) {
-            if( !err.offline || !mac ) throw err;
-            useWake = true;
-        }
-    }
-    if( useWake ) await wake(mac, ip);
+    let powered = await wakePanel(remote);
+    if( !powered ) await wake(mac, ip);
     for( let attempt = 0; attempt < 6; attempt++ ) {
         if( attempt ) await wait(1000);
         // A confirmed IP power state is more reliable than the public REST
         // status, which may be missing or stale on recent Frame firmware.
-        const info = useWake ? await deviceInfo(ip) : {PowerState: "on"};
+        let info = powered ? {PowerState: "on"} : await deviceInfo(ip);
+        // Waking the network interface need not wake the panel. Retry the
+        // paired service when the TV responds, even if REST already says on.
+        if( powerKey && !powered && (info || attempt === 1 || attempt === 5) ) {
+            powered = await wakePanel(remote);
+            if( powered ) info = {PowerState: "on"};
+        }
         if( info && isFrame(remote, info) ) {
+            if( powered ) {
+                try {
+                    await resumeTV(ip, powerKey);
+                    return {};
+                } catch(err) { /* Older Frames only support the Art app channel. */ }
+            }
             // Some Frames report standby while visibly displaying art.
             // Ask the art app directly, never send a power toggle to wake.
             try {
                 const result = await setArt(remote, "off");
                 if( result.changed || !info.PowerState || info.PowerState === "on" ) return result;
             } catch(err) {
+                // Controller wake must never guess which side of a power
+                // toggle the TV is on. The panel itself may already be awake.
+                if( err.noArt && info.PowerState === "on" ) return {};
                 // The art app can lag behind the network when booting.
-                if( attempt === 5 || (attempt && !err.fallback) ) throw err;
+                if( !err.noArt && (attempt === 5 || (attempt && !err.fallback)) ) throw err;
             }
         } else if( info && (!info.PowerState || info.PowerState === "on") ) return {};
-        if( !attempt && useWake ) await wake(mac, ip, "direct");
+        if( !attempt && !powered ) await wake(mac, ip, "direct");
     }
     throw new Error("The Samsung TV stayed offline. Enable Power On with Mobile and check its MAC address.");
 }
@@ -197,6 +235,8 @@ async function press(remote, button, hold = false) {
     if( !session || session.key !== key || session.socket.readyState !== WebSocket.OPEN ) {
         if( session ) session.socket.close();
         session = await authorized(remote);
+        // Tizen can acknowledge the handshake before its key handler is ready.
+        session.nextClick = Date.now() + 200;
         sessions.set(ip, session);
         session.socket.once("close", () => {
             clearTimeout(session.idle);
@@ -237,12 +277,34 @@ async function press(remote, button, hold = false) {
 }
 
 async function samsungCommand(remote, action, wake) {
+    // A widget configured before power pairing still labels Power On as TV.
+    if( remote.type === "frame" && action === "tv" && remote.powerKey ) action = "wake";
+    if( action === "wake" ) {
+        if( remote.type !== "frame" ) return wakeSamsung(remote, wake);
+        if( !frameWakes.has(remote.ip) ) {
+            frameWakes.set(remote.ip, wakeSamsung(remote, wake).finally(() => frameWakes.delete(remote.ip)));
+        }
+        return frameWakes.get(remote.ip);
+    }
     if( action === "pair" ) return pair(remote);
     if( remote.type === "frame" && action === "pairPower" ) return {powerKey: await pairPower(remote.ip)};
-    if( remote.type === "frame" && (action === "art" || action === "tv") ) {
-        return setArt(remote, action === "art" ? "on" : "off");
+    if( remote.type === "frame" && action === "toggleArt" ) {
+        // A short Power click on The Frame switches between TV and artwork.
+        // Only an explicit TV / Art press can do this, never a controller wake.
+        const info = remote.powerKey ? null : await deviceInfo(remote.ip);
+        const on = remote.powerKey ? await controlPower(remote.ip, remote.powerKey) === "powerOn" :
+            info && info.PowerState === "on";
+        if( !on || poweringOff.has(remote.ip) ) throw new Error("Turn on The Frame before switching TV / Art.");
+        return press(remote, "POWER");
     }
-    if( action === "wake" ) return wakeSamsung(remote, wake);
+    if( remote.type === "frame" && (action === "art" || action === "tv") ) {
+        try { return await setArt(remote, action === "art" ? "on" : "off"); }
+        catch(err) {
+            // Existing Android widgets send the manual Art button as "art".
+            if( err.noArt && action === "art" ) return samsungCommand(remote, "toggleArt");
+            throw err;
+        }
+    }
     if( action === "powerOff" ) {
         if( poweringOff.has(remote.ip) ) return {};
         poweringOff.add(remote.ip);

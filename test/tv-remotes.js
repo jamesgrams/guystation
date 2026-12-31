@@ -266,10 +266,10 @@ async function run() {
         assert.strictEqual(result.headers["cache-control"], "no-store");
         assert.deepStrictEqual(probes, [3001, 3000]);
         assert.deepStrictEqual(helpers, [], "no direct helper for an already responsive LG");
-        assert.strictEqual(packets.length, 6);
+        assert.strictEqual(packets.length, 12);
         packets.forEach((entry, i) => {
             assert.deepStrictEqual(entry, {
-                type: "udp4", bind: [0, "192.168.4.10"], enabled: true, port: 9,
+                type: "udp4", bind: [0, "192.168.4.10"], enabled: true, port: i % 4 < 2 ? 9 : 7,
                 address: i % 2 ? "255.255.255.255" : "192.168.5.255",
                 packet: Buffer.from("ff".repeat(6) + "02abcd0011ff".repeat(16), "hex")
             });
@@ -283,7 +283,7 @@ async function run() {
         bindError = new Error("mock bind failure");
         assert.strictEqual((await post(wake)).code, 502);
         assert.strictEqual(closed, 3);
-        assert.strictEqual(packets.length, 12);
+        assert.strictEqual(packets.length, 24);
         bindError = sendError = null;
 
         // The sleeping TV ignores both control ports after broadcast. An untrusted
@@ -296,13 +296,13 @@ async function run() {
             args: ["-I", path.resolve(__dirname, "../scripts/tv-wake.py"), "local", "192.168.4.10",
                 tv.ip, "02:AB:CD:00:11:FF"]
         }]);
-        assert.strictEqual(packets.length, 18);
+        assert.strictEqual(packets.length, 36);
         offlineProbes = 2;
         helperError = new Error("no raw socket permission");
         assert.strictEqual((await post(wake)).code, 200);
         assert.strictEqual(helpers.length, 2);
-        assert.strictEqual(packets.length, 27);
-        assert(packets.slice(-3).every(p => p.address === tv.ip && p.port === 9 &&
+        assert.strictEqual(packets.length, 54);
+        assert(packets.slice(-6).every((p, i) => p.address === tv.ip && p.port === (i % 2 ? 7 : 9) &&
             p.packet.equals(packets[0].packet)), "fall back to normal UDP unicast without raw socket access");
 
         assert.strictEqual((await post({id, action: "remove"})).code, 200);

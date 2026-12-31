@@ -55,10 +55,13 @@ final class GalleryShare {
 
     Intent picker(FileChooserParams params) {
         String accepts = String.join(",", params.getAcceptTypes());
-        if (accepts.contains("image/*") && accepts.contains("video/*")) {
-            return new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                    .setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/*", "video/*"})
+        boolean gallery = accepts.contains("image/*") && accepts.contains("video/*");
+        if (gallery || accepts.isEmpty() || accepts.equals("*/*")) {
+            Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("*/*")
                     .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE);
+            if (gallery) picker.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/*", "video/*"});
+            return picker;
         }
         return params.createIntent();
     }

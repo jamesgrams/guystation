@@ -67,7 +67,7 @@ final class WidgetApi {
             boolean needsWakeSetup = "webos".equals(type) || "samsung".equals(type) || "frame".equals(type);
             boolean wake = !needsWakeSetup || (!tv.isNull("mac") && !tv.getString("mac").isEmpty()) ||
                     tv.optBoolean("powerPaired");
-            choices.add(new Remote(tv.getString("id"), tv.getString("name"), type, wake));
+            choices.add(new Remote(tv.getString("id"), tv.getString("name"), type, wake && !MEDIA.type.equals(type)));
         }
         return choices;
     }
@@ -101,8 +101,9 @@ final class WidgetApi {
             conn.setInstanceFollowRedirects(false);
             conn.setUseCaches(false);
             conn.setConnectTimeout(2500);
-            // Sleeping TVs may need several Wake-on-LAN probes before the server can confirm power.
-            conn.setReadTimeout("wake".equals(body.optString("action")) ? 18000 : 4500);
+            // Allow for both LG wake rounds and The Frame's four-second Power hold.
+            String action = body.optString("action");
+            conn.setReadTimeout("wake".equals(action) ? 32000 : "powerOff".equals(action) ? 12000 : 4500);
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
             conn.setRequestProperty("Origin", origin);

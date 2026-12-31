@@ -13,6 +13,7 @@ const {rokuCommand, braviaCommand} = require("./http-remotes");
 const {webosCommand} = require("./webos-remote");
 const {samsungCommand} = require("./samsung-remote");
 const {findVideo} = require("./pip-video");
+const {deviceAddress, deviceRemotes} = require("./device-remote");
 
 const commands = new Map([["roku", rokuCommand], ["webos", webosCommand], ["samsung", samsungCommand],
     ["frame", samsungCommand], ["bravia", braviaCommand]]);
@@ -143,7 +144,8 @@ async function wakeTV(mac, ip, method = "broadcast") {
         const packet = Buffer.concat([Buffer.alloc(6, 255), ...Array(16).fill(bytes)]);
         return new Promise((resolve, reject) => {
             const socket = dgram.createSocket("udp4");
-            const targets = method === "direct" ? [ip] : [broadcast, "255.255.255.255"];
+            const addresses = method === "direct" ? [ip] : [broadcast, "255.255.255.255"];
+            const targets = [9, 7].flatMap(port => addresses.map(address => ({port, address})));
             let timer, attempts = 0, sent = false, finished = false;
             function finish(error) {
                 if( finished ) return;
@@ -158,7 +160,8 @@ async function wakeTV(mac, ip, method = "broadcast") {
             function transmit() {
                 if( finished ) return;
                 try {
-                    socket.send(packet, 9, targets[attempts % targets.length], error => {
+                    const {port, address} = targets[attempts % targets.length];
+                    socket.send(packet, port, address, error => {
                         if( finished ) return;
                         if( !error ) sent = true;
                         attempts++;
@@ -207,6 +210,12 @@ function invalid(message, status = 400) {
 }
 
 function profile({name, type, ip, mac = "", key = ""}) {
+    if( type === "media" ) {
+        if( typeof name !== "string" || !name.trim() || name.trim().length > 48 ) invalid("Enter a remote name.");
+        const address = deviceAddress(ip);
+        if( !address ) invalid("Enter the device’s IP address.");
+        return {name: name.trim(), type, ip: address};
+    }
     if( !commands.has(type) || typeof key !== "string" || key.length > 512 ) invalid("Invalid TV type or key.");
     if( typeof name !== "string" || !name.trim() || name.trim().length > 48 ) invalid("Enter a TV name.");
     if( !localTV(ip) ) invalid("Enter the TV’s local IPv4 address.");
@@ -219,8 +228,9 @@ function sendCommand(remote, action) {
     return commands.get(remote.type)(remote, action, wakeTV);
 }
 
-function createTvRemoteRouter(file, onChange = () => {}, send = sendCommand, sendMedia) {
+function createTvRemoteRouter(file, onChange = () => {}, send = sendCommand, sendMedia, io) {
     const router = express.Router();
+    const sendToDevice = io && deviceRemotes(io);
     let saved;
 
     function load() {
@@ -267,34 +277,37 @@ function createTvRemoteRouter(file, onChange = () => {}, send = sendCommand, sen
         const {id, action} = body;
         if( typeof action !== "string" || action === "pair" ) invalid("Invalid TV remote command.");
         // The station player is always available, independent of the saved TVs.
-        if( id === "guystation" ) {
-            if( !sendMedia ) invalid("The GuyStation player is unavailable.", 503);
+        if( id !== "guystation" ) load();
+        const device = id !== "guystation" && saved.find(r => r.id === id && r.type === "media");
+        if( id === "guystation" || (device && !["save", "remove", "list", "import"].includes(action)) ) {
+            const control = device ? sendToDevice && sendToDevice.bind(null, device.ip) : sendMedia;
+            if( !control ) invalid("The GuyStation player is unavailable.", 503);
+            if( device && body.target !== undefined && !["menu", "media"].includes(body.target) ) invalid("Invalid device target.");
             if( action === "pointer" ) {
                 const {target, dx, dy, click} = body;
                 if( typeof target !== "string" || !/^(?:menu|media|pip|browser:\d{1,16}|game:[a-z0-9]{1,24})$/.test(target) ||
                     !Number.isInteger(dx) || !Number.isInteger(dy) || Math.abs(dx) > 384 || Math.abs(dy) > 384 ||
                     (click !== undefined && click !== "left" && click !== "right") ) invalid("Invalid pointer input.");
-                return sendMedia(action, {dx, dy, click}, target, cancelled);
+                return control(action, {dx, dy, click}, target, cancelled);
             }
             if( action === "key" ) {
                 if( typeof body.key !== "string" || (!remoteKeys.has(body.key) && !/^[!-~]$/.test(body.key)) ) {
                     invalid("Invalid keyboard key.");
                 }
-                return sendMedia(action, body.key, body.target);
+                return control(action, body.key, body.target);
             }
             if( action === "text" ) {
                 if( typeof body.text !== "string" || !body.text.length || body.text.length > 512 ||
                     /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(body.text) ) {
                     invalid("Enter up to 512 characters on one line.");
                 }
-                return sendMedia(action, body.text, body.target);
+                return control(action, body.text, body.target);
             }
             if( !mediaCommands.has(action) ) invalid("Invalid media command.");
-            return sendMedia(action);
+            return control(action);
         }
         if( action === "pointer" ) invalid("Pointer input is only available on GuyStation Media.");
         if( action === "key" || action === "text" ) invalid("Keyboard input is only available on GuyStation Media.");
-        load();
         if( action === "list" ) return {remotes: list()};
         const importing = action === "import";
         const previous = !importing && saved.find(r => r.id === id);
@@ -324,11 +337,15 @@ function createTvRemoteRouter(file, onChange = () => {}, send = sendCommand, sen
 
         const remote = profile(body);
         if( importing && commands.get(remote.type) === samsungCommand ) invalid("Add this Samsung TV and accept the pairing request.");
-        const duplicate = () => saved.find(r => r.ip === remote.ip && r !== previous);
+        const duplicate = () => saved.find(r => r.ip === remote.ip && r !== previous && (r.type === "media") === (remote.type === "media"));
         const existing = duplicate();
         if( existing && importing ) return {id: existing.id, remotes: list()};
-        if( existing ) invalid("That TV address is already saved.", 409);
+        if( existing ) invalid(remote.type === "media" ? "That device address is already saved." : "That TV address is already saved.", 409);
         remote.id = previous ? previous.id : randomBytes(16).toString("hex");
+        if( remote.type === "media" ) {
+            commit(previous ? saved.map(r => r === previous ? remote : r) : [...saved, remote]);
+            return {id: remote.id, remotes: list()};
+        }
         const sameTV = previous && previous.ip === remote.ip && previous.type === remote.type;
         if( sameTV && previous.powerKey ) remote.powerKey = previous.powerKey;
         const newKey = remote.type === "bravia" && remote.key && (!sameTV || remote.key !== previous.key);

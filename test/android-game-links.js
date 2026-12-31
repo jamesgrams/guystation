@@ -145,6 +145,19 @@ async function run() {
         await page.evaluate(() => document.querySelector("#pin-game").click());
         await page.waitForFunction(() => messagesFromApp.some(m => m.type === "pin"));
         assert.deepStrictEqual(await page.evaluate(() => messagesFromApp.find(m => m.type === "pin").item.key),entries[0].key);
+        // The shared long-press menu must not fire the legacy shortcut timer
+        // underneath it. The explicit button pins the same source as Cocoa.
+        await page.evaluate(() => {
+            messagesFromApp.length = 0;
+            document.querySelector("#systems .system.selected .game.selected").dispatchEvent(new PointerEvent("pointerdown",
+                {bubbles:true, pointerId:17, pointerType:"touch", isPrimary:true, button:0}));
+        });
+        await page.waitForSelector(".modal-shown #launch-pin");
+        assert(!await page.evaluate(() => messagesFromApp.some(m => m.type === "pin")));
+        await page.tap("#launch-pin");
+        await page.waitForFunction(() => messagesFromApp.some(m => m.type === "pin") && !disableMenuControls);
+        assert.deepStrictEqual(await page.evaluate(() => messagesFromApp.filter(m => m.type === "pin").map(m => m.item.key)),
+            [entries[0].key]);
         await checkFavorites(page, systems, entries, folder, same);
         const launch = async (index, n) => {
             await page.evaluate(key => links.postMessage(JSON.stringify(key)), entries[index].key);
@@ -171,6 +184,30 @@ async function run() {
             messagesFromApp.some(m => m.type === "recent" && m.items.length === 1));
         assert.strictEqual(await page.evaluate(() => launches.length), 0);
         assert.strictEqual(external, 2, "Only the pin and the App widget should open the external site locally");
+        // A 1.3 APK can still connect to an older station with no device picker.
+        const legacy = await (await browser.createIncognitoBrowserContext()).newPage();
+        legacy.setDefaultTimeout(6500);
+        legacy.on("pageerror", error => errors.push(error.message));
+        await legacy.setRequestInterception(true);
+        legacy.on("request", req => req.url().endsWith("/assets/device-launch.js")
+            ? req.respond({status:200, contentType:"application/javascript", body:""}) : req.continue());
+        await legacy.goto("http://guystation.invalid/");
+        await legacy.waitForSelector("#systems .system.selected .game.selected");
+        await legacy.evaluate(source => {
+            const channel = new MessageChannel();
+            window.pins = [];
+            channel.port1.onmessage = event => {
+                const payload = JSON.parse(event.data);
+                if (payload.type === "pin") pins.push(payload.item.key);
+            };
+            eval(source + "('legacy-token')");
+            window.postMessage("legacy-token", location.origin, [channel.port2]);
+        }, sender);
+        await legacy.waitForSelector("#pin-game");
+        await legacy.evaluate(() => document.querySelector("#systems .system.selected .game.selected").dispatchEvent(
+            new PointerEvent("pointerdown", {bubbles:true, pointerId:5, pointerType:"touch", isPrimary:true, button:0})));
+        await legacy.waitForFunction(() => pins.length);
+        assert.deepStrictEqual(await legacy.evaluate(() => pins), [entries[0].key]);
         assert.deepStrictEqual(errors, []);
         console.log("Android game links passed Recent, Favorites, pinning, widget launch modes and player restrictions.");
     } finally {

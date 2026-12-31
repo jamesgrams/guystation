@@ -16,18 +16,25 @@ async function run() {
     const folder = await fs.mkdtemp(path.join(os.tmpdir(), "gs-samsung-"));
     const file = path.join(folder, "tv-remotes.json");
     const requests = [], presses = [], errors = [];
-    const artRequests = [], held = [], powerCalls = [];
-    let art = "off", panel = "powerOn", rejectArt = false;
+    const artRequests = [], held = [], powerCalls = [], pairedArt = [];
+    let art = "off", panel = "powerOn", rejectArt = false, artReady = true, artResponds = true, powerOffline = false;
     let browser, denied = false, legacy = false, token = "test-pairing", state = "on", wired = false;
     const info = http.createServer((req, res) => {
         const frame = req.headers["x-tv"] === frameIP;
         if( req.method === "POST" ) {
             assert(frame && req.url === "/");
+            if( powerOffline ) return req.socket.destroy();
             let raw = "";
             req.on("data", chunk => { raw += chunk; });
             req.on("end", () => {
                 const {method, params} = JSON.parse(raw);
                 if( method === "createAccessToken" ) return res.end(JSON.stringify({result: {AccessToken: "private-power-token"}}));
+                if( method === "artModeControl" ) {
+                    assert.strictEqual(params.AccessToken, "private-power-token");
+                    pairedArt.push(params.artMode || "read");
+                    if( params.artMode === "artModeOff" ) art = "off";
+                    return res.end(JSON.stringify({result: {artMode: art === "off" ? "artModeOff" : "artModeOn"}}));
+                }
                 assert.strictEqual(method, "powerControl");
                 assert.strictEqual(params.AccessToken, "private-power-token");
                 powerCalls.push(params.power || "read");
@@ -58,6 +65,7 @@ async function run() {
                 assert.strictEqual(params.event, "art_app_request");
                 const {id, request_id, request, value} = JSON.parse(params.data);
                 assert(id && request_id === id);
+                if( !artResponds ) return;
                 const reply = data => ws.send(JSON.stringify({event: "d2d_service_message", data: JSON.stringify(data)}));
                 reply({id: "unrelated", event: "artmode_status", value: "off"});
                 artRequests.push(value || "read");
@@ -75,11 +83,12 @@ async function run() {
             }
             assert.deepStrictEqual(params, {Cmd: "Click", TypeOfRemote: "SendRemoteKey", Option: "false", DataOfCmd: params.DataOfCmd});
             presses.push(params.DataOfCmd);
+            if( req.headers["x-frame"] === "true" && params.DataOfCmd === "KEY_POWER" ) art = art === "on" ? "off" : "on";
         });
         if( denied ) return ws.send(JSON.stringify({event: "ms.channel.unauthorized"}));
         ws.send(JSON.stringify({event: "ms.channel.clientConnect"}));
         ws.send(JSON.stringify({event: "ms.channel.connect", data: legacy ? {} : {token}}));
-        if( artChannel ) ws.send(JSON.stringify({event: "ms.channel.ready"}));
+        if( artChannel && artReady ) ws.send(JSON.stringify({event: "ms.channel.ready"}));
     });
 
     // Exercise the actual HTTP and WebSocket protocol on loopback only.
@@ -99,7 +108,9 @@ async function run() {
             assert.strictEqual(Buffer.from(url.searchParams.get("name"), "base64").toString(), "GuyStation");
             assert.strictEqual(options.followRedirects, false);
             requests.push(url);
-            super("ws://127.0.0.1:" + tv.address().port + url.pathname, {...options, headers: {"x-endpoint": url.protocol}});
+            super("ws://127.0.0.1:" + tv.address().port + url.pathname, {...options, headers: {
+                "x-endpoint": url.protocol, "x-frame": String(url.hostname === frameIP)
+            }});
         }
     };
     const {samsungCommand} = require("../src/lib/samsung-remote");
@@ -201,19 +212,36 @@ async function run() {
         await page.type("#tv-name", "The Frame");
         await page.type("#tv-ip", frameIP);
         await page.click('.tv-editor [type="submit"]');
-        await page.waitForSelector('[data-command="art"]');
-        await assertFits('[data-command="art"], .tv-power button');
+        await page.waitForSelector('[data-command="toggleArt"]');
+        await assertFits('[data-command="toggleArt"], .tv-power button');
         const id = frame().id;
         assert.strictEqual(frame().type, "frame", "Generic Tizen pairing should detect The Frame");
         assert((await post({id: remote.id, action: "pairPower"})).error);
         assert((await post({action: "import", type: "frame", name: "Unpaired", ip: frameIP})).error);
         assert(await page.$eval(".modal", el => el.scrollWidth <= el.clientWidth));
-        await page.click('[data-command="art"]');
+        await page.click('[data-command="toggleArt"]');
         for( let i = 0; i < 100 && art !== "on"; i++ ) await new Promise(resolve => setTimeout(resolve, 25));
         assert.strictEqual(art, "on");
         assert.strictEqual(requests[requests.length - 1].searchParams.get("token"), token);
+        assert.strictEqual(presses.pop(), "KEY_POWER", "An explicit TV / Art press uses the remote channel");
+        assert.deepStrictEqual(artRequests, []);
+        art = "off";
+        let broadcasts = 0;
+        const wakeTogether = () => samsungCommand(frame(), "wake", () => { broadcasts++; });
+        await Promise.all([wakeTogether(), wakeTogether(), wakeTogether()]);
+        assert.strictEqual(broadcasts, 1, "Overlapping wake commands should share one wake sequence");
+        assert.deepStrictEqual(artRequests.splice(0), ["read"]);
         await samsungCommand(frame(), "art");
-        assert.deepStrictEqual(artRequests.splice(0), ["read", "on", "read"], "Art Mode should not toggle on a second press");
+        await samsungCommand(frame(), "art");
+        assert.deepStrictEqual(artRequests.splice(0), ["read", "on", "read"], "An explicit Art Mode request should be idempotent");
+        artReady = false;
+        await samsungCommand(frame(), "wake", () => {});
+        assert.strictEqual(art, "off");
+        assert.deepStrictEqual(artRequests.splice(0), ["read", "off"], "Read Art Mode even if the ready event never arrives");
+        await samsungCommand(frame(), "wake", () => {});
+        assert.deepStrictEqual(artRequests.splice(0), ["read"], "A missing ready event must not lead to a blind toggle");
+        artReady = true;
+        art = "on";
         state = "standby"; // Some models report standby with the panel visibly in Art Mode.
         await samsungCommand(frame(), "wake", (...args) => wakes.push(args));
         assert.strictEqual(art, "off");
@@ -221,6 +249,7 @@ async function run() {
         assert.deepStrictEqual(wakes.pop(), [mac, frameIP]);
         art = "on"; // Other models keep stale Art Mode status when the panel is dark.
         await samsungCommand(frame(), "powerOff");
+        await assert.rejects(samsungCommand(frame(), "toggleArt"), /Turn on/);
         assert.strictEqual(held.length, 0, "A stale Art Mode status must never wake a sleeping Frame");
         state = "on";
         rejectArt = true;
@@ -245,17 +274,45 @@ async function run() {
         state = "standby"; // The private power endpoint has a more reliable status than REST.
         assert.deepStrictEqual(await post({id, action: "powerOff"}, "/reloaded"), {});
         assert.deepStrictEqual(powerCalls.splice(0), ["powerOff"]);
+        const beforeWake = requests.length;
         assert.deepStrictEqual(await post({id, action: "wake"}), {});
         assert.strictEqual(art, "off");
         assert.deepStrictEqual(powerCalls.splice(0), ["read", "powerOn"]);
         assert.deepStrictEqual(await post({id, action: "wake"}), {});
         assert.deepStrictEqual(powerCalls.splice(0), ["read"], "Leave an active TV alone");
+        assert.deepStrictEqual(pairedArt.splice(0), ["read", "artModeOff", "read"]);
+        assert.strictEqual(requests.length, beforeWake, "Paired wake should leave the gallery and navigation keys alone");
+        assert.deepStrictEqual(await post({id, action: "tv"}), {});
+        assert.deepStrictEqual(powerCalls.splice(0), ["read"], "A widget created before pairing can wake this TV");
         state = "on";
+        panel = "powerOff";
+        powerOffline = true;
+        await samsungCommand({...frame(), mac}, "wake", (...args) => {
+            assert.deepStrictEqual(args, [mac, frameIP]);
+            powerOffline = false;
+        });
+        assert.deepStrictEqual(powerCalls.splice(0), ["read", "powerOn"], "Wake the panel after the network comes back even if REST reports on");
+        assert.strictEqual(panel, "powerOn");
         const unpaired = {...frame(), powerKey: undefined};
         await Promise.all([samsungCommand(unpaired, "powerOff"), samsungCommand(unpaired, "powerOff")]);
         for( let i = 0; i < 100 && held.length < 41; i++ ) await new Promise(resolve => setTimeout(resolve, 25));
         assert.deepStrictEqual(held, [...Array(40).fill("Press"), "Release"], "One simulated hold, then release");
         assert.strictEqual(presses.filter(k => k === "KEY_POWER").length, 1, "No Frame operation should send a power click");
+        // 2023 LS03C: the remote channel is perfectly usable, but the Art
+        // channel only sends ms.channel.connect and never becomes ready.
+        artReady = artResponds = false;
+        const cooldown = new Promise(resolve => setTimeout(resolve, 3100));
+        await assert.rejects(samsungCommand(unpaired, "toggleArt"), /Turn on/, "Block power clicks during shutdown");
+        const attempts = requests.length;
+        assert.deepStrictEqual(await samsungCommand(unpaired, "wake", () => {}), {});
+        assert.deepStrictEqual(await samsungCommand(unpaired, "wake", () => {}), {});
+        assert.strictEqual(requests.length, attempts + 1, "Do not block every controller tap on a missing art service");
+        assert.strictEqual(presses.filter(k => k === "KEY_POWER").length, 1, "An automatic wake must never toggle Art Mode");
+        await cooldown;
+        await samsungCommand(unpaired, "home");
+        await samsungCommand(unpaired, "art");
+        for( let i = 0; i < 100 && presses.filter(k => k === "KEY_POWER").length < 2; i++ ) await new Promise(resolve => setTimeout(resolve, 25));
+        assert.deepStrictEqual(presses.slice(-2), ["KEY_HOME", "KEY_POWER"], "Manual keys and the legacy widget still work");
         const edited = await post({id, action: "save", name: "The Frame", ip: frameIP, type: "samsung", mac,
             powerKey: "untrusted-client-token"});
         assert.strictEqual(edited.remotes[1].type, "frame");

@@ -8,14 +8,16 @@ window.tvRemotes = (() => {
         webos: "LG webOS",
         samsung: "Samsung TV (Tizen)",
         frame: "Samsung The Frame",
-        bravia: "Sony BRAVIA"
+        bravia: "Sony BRAVIA",
+        media: "GuyStation Media"
     };
     const help = {
         roku: "Enable Control by mobile apps in Roku’s advanced system settings. For wake, turn on Fast TV Start under System → Power.",
         webos: "Accept the pairing prompt on your TV. For wake, enable Turn On via Wi-Fi under Mobile TV On or TV On With Mobile, or enable Wake on LAN.",
         samsung: "Turn on the TV and choose Allow when GuyStation connects. Under Network → Expert Settings, enable IP Remote if available and Power On with Mobile for wake.",
         frame: "Leave Art Mode, enable IP Remote in Network → Expert Settings and choose Allow on the TV. For full power control, use Edit Remote → Pair Power on supported models. For Wake-on-LAN, enable Power On with Mobile.",
-        bravia: "Enable IP control with a pre-shared key on the TV. Turn on Remote Start for wake."
+        bravia: "Enable IP control with a pre-shared key on the TV. Turn on Remote Start for wake.",
+        media: "Enter the IP address of the device running GuyStation. Every open GuyStation page at that address will respond."
     };
 
     let remotes = [], loading, stale, onListChanged;
@@ -25,6 +27,7 @@ window.tvRemotes = (() => {
     }
 
     function canWake(remote) {
+        if( remote.type === "media" ) return false;
         return !["webos", "samsung", "frame"].includes(remote.type) || !!remote.mac || !!remote.powerPaired;
     }
 
@@ -77,7 +80,7 @@ window.tvRemotes = (() => {
             if( !remotes.some(r => r.id === localStorage.guystationWakeRemote && canWake(r)) ) {
                 localStorage.removeItem("guystationWakeRemote");
             }
-            if( !remotes.some(r => r.id === localStorage.guystationPowerOffRemote) ) {
+            if( !remotes.some(r => r.type !== "media" && r.id === localStorage.guystationPowerOffRemote) ) {
                 localStorage.removeItem("guystationPowerOffRemote");
             }
         }
@@ -121,12 +124,12 @@ window.tvRemotes = (() => {
     }
 
     async function powerOff(id) {
-        if( remotes.some(remote => remote.id === id) ) await request({id, action: "powerOff"});
+        if( remotes.some(remote => remote.type !== "media" && remote.id === id) ) await request({id, action: "powerOff"});
     }
 
     // Motion is relative. Combine samples while a request is in flight, but
     // preserve the pointer position at the time of each tap.
-    function pointerSender(target, signal, fail) {
+    function pointerSender(target, signal, fail, id) {
         let x = 0, y = 0, frame = 0, busy = false;
         const clicks = [];
         const limit = n => Math.max(-384, Math.min(384, n));
@@ -134,7 +137,7 @@ window.tvRemotes = (() => {
             const dx = Math.trunc(x), dy = Math.trunc(y);
             x -= dx;
             y -= dy;
-            return {id: mediaRemote.id, action: "pointer", target, dx, dy, click};
+            return {id, action: "pointer", target, dx, dy, click};
         }
         function schedule() {
             if( !signal.aborted && !busy && !frame && (clicks.length || Math.abs(x) >= 1 || Math.abs(y) >= 1) ) {
@@ -168,7 +171,7 @@ window.tvRemotes = (() => {
         };
     }
 
-    function airMouse(padRow, buttonRow, signal, notify) {
+    function airMouse(padRow, buttonRow, signal, notify, id) {
         let target, session, send, contact, contactMoved, pressTime, quietUntil;
         const toggle = createButton("Air Mouse", () => session ? stop() : start());
         toggle.id = "air-mouse";
@@ -239,7 +242,7 @@ window.tvRemotes = (() => {
                 if( active.aborted ) return;
                 stop();
                 notify(message);
-            });
+            }, id);
             toggle.textContent = "Exit Air Mouse";
             toggle.setAttribute("aria-pressed", "true");
             controls.hidden = false;
@@ -320,7 +323,9 @@ window.tvRemotes = (() => {
         const status = document.createElement("div");
         status.className = "tv-status";
         status.setAttribute("role", "status");
-        form.append(title, close, panel, status);
+        form.append(title, close);
+        if (window.screenMirror && screenMirror.identify) form.appendChild(screenMirror.identify(document.createElement("small")));
+        form.append(panel, status);
         let pending = new AbortController();
 
         function notify(message) {
@@ -347,7 +352,7 @@ window.tvRemotes = (() => {
             type.id = "tv-type";
             for( const [value, label] of Object.entries(types) ) type.add(new Option(label, value));
             if( previous ) type.value = previous.type;
-            edit.appendChild(addLabel(type, "TV Type"));
+            edit.appendChild(addLabel(type, "Remote Type"));
             function field(id, label, placeholder, value, kind = "text") {
                 const wrapper = createInput(value, "tv-" + id, label, kind);
                 edit.appendChild(wrapper);
@@ -379,12 +384,19 @@ window.tvRemotes = (() => {
             mac.oninput = () => { editedMac = true; };
             function updateFields() {
                 const sony = type.value === "bravia";
+                const media = type.value === "media";
+                ip.parentElement.querySelector("span").textContent = media ? "Device IP Address" : "TV IP Address";
+                ip.inputMode = media ? "text" : "decimal";
+                mac.parentElement.hidden = media;
                 if( !editedMac ) mac.value = sameTV() && previous.mac || "";
                 key.parentElement.hidden = !sony;
                 key.required = sony && !sameTV();
                 key.placeholder = sameTV() ? "Keep saved key" : "Enter the key set on your TV";
                 hint.textContent = sameTV() && previous.powerPaired ?
                     "Power control is paired. Use Pair Power again if the TV has lost its authorization." : help[type.value];
+                if( media && window.deviceRemote && window.deviceRemote.ip ) {
+                    hint.textContent += " This page connects from " + window.deviceRemote.ip + ".";
+                }
             }
             type.onchange = updateFields;
             ip.oninput = updateFields;
@@ -401,7 +413,7 @@ window.tvRemotes = (() => {
                 if( remote.type === "bravia" && key.value ) remote.key = key.value;
                 submit.disabled = true;
                 try {
-                    if( pairAgain || !sameTV() || remote.key ) {
+                    if( remote.type !== "media" && (pairAgain || !sameTV() || remote.key) ) {
                         notify(remote.type === "webos" ? "Accept the pairing request on the LG TV…" :
                             ["samsung", "frame"].includes(remote.type) ? "Choose Allow on the Samsung TV…" : "Connecting to the TV…");
                     }
@@ -533,7 +545,7 @@ window.tvRemotes = (() => {
                 control(pad, "down", "Down", "chevron-down");
                 return pad;
             }
-            if( remote === mediaRemote ) {
+            if( remote === mediaRemote || remote.type === "media" ) {
                 // Keep unsent text only for the life of this remote. The regular
                 // keyboard editor can then retry a failed send without retyping.
                 draft = document.createElement("input");
@@ -572,7 +584,7 @@ window.tvRemotes = (() => {
                 const quieter = control(volume, "volumeDown", "Volume Down", "volume-low");
                 const mute = control(volume, "mute", "Mute", "volume-xmark");
                 const louder = control(volume, "volumeUp", "Volume Up", "volume-high");
-                const mouse = airMouse(pad.parentElement, row(), signal, notify);
+                const mouse = airMouse(pad.parentElement, row(), signal, notify, remote.id);
                 function setIcon(button, label, icon) {
                     button.title = label;
                     button.setAttribute("aria-label", label);
@@ -652,7 +664,7 @@ window.tvRemotes = (() => {
             if( remote.type !== "bravia" ) control(playback, "forward", "Fast Forward", "forward");
             const more = row();
             if( remote.type !== "roku" ) control(more, "input", "Input");
-            if( remote.type === "frame" ) control(more, "art", "Art Mode");
+            if( remote.type === "frame" ) control(more, "toggleArt", "TV / Art");
             if( remote.type === "roku" || remote.type === "bravia" ) {
                 const sources = document.createElement("select");
                 sources.setAttribute("aria-label", "Select Input");

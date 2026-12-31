@@ -1,5 +1,5 @@
 // The TV keeps its native PiP tab. Other destinations use the Cast device
-// directory and a separate, consent-bound player with no controller channel.
+// directory and a separate player with no controller channel.
 window.devicePip = (() => {
     "use strict";
     let connection, current, picker;
@@ -71,7 +71,7 @@ window.devicePip = (() => {
             const active = current && current.sender && current.target === target;
             status.textContent = target === "tv" ? "" : !target ? "That device disconnected. Choose a destination." :
                 active ? (current.accepted ? "Connected to " : "Waiting for ") + current.name + (current.accepted ? "" : "…") :
-                select.selectedOptions[0].dataset.self ? "" : "The other device will be asked to accept.";
+                "";
             for (const button of options) {
                 button.disabled = target !== "tv" && !(active && (current.accepted || !button.closest(".pip-controls")));
             }
@@ -141,7 +141,7 @@ window.devicePip = (() => {
         });
     }
 
-    function invite({session, name, kind, title, self, muteMode}) {
+    function invite({session, kind, self, muteMode}) {
         const modal = document.querySelector(".modal");
         const chat = modal && modal.querySelector("#messaging-form");
         const unavailable = !systemsDict || !systemsDict[kind === "video" ? "media" : "browser"] ||
@@ -152,50 +152,15 @@ window.devicePip = (() => {
             connection.emit("pip-stop", {session, reason: "busy"});
             return;
         }
-        if (self) {
-            current.receiver = true;
-            return connection.emit("pip-accept", {session});
-        }
-        const call = current = {receiver: true, session, muteMode};
-        const form = document.createElement("div");
-        form.id = "pip-invite";
-        const text = document.createElement("p");
-        text.textContent = name + " wants to play “" + title + "” in Picture in Picture.";
-        const actions = document.createElement("div");
-        actions.className = "mirror-actions";
-        const decline = createButton("Decline", () => end(call, "declined"));
-        decline.className = "pad-cancel";
-        const accept = createButton("Accept", () => {
-            if (current !== call || makingRequest) return;
-            call.dismiss();
-            connection.emit("pip-accept", {session});
-        });
-        actions.append(decline, accept);
-        form.append(createFormTitle("Incoming Picture in Picture"), text, actions);
-        const dismissed = () => { if (call.dismiss) end(call, "declined"); };
-        // Keep the conversation and unsent draft intact while inviting.
-        if (chat) {
-            chat.hidden = true;
-            modal.appendChild(form);
-            closeModalCallback = dismissed;
-            if (window.padNavigation) window.padNavigation.changed();
-        } else launchModal(form, dismissed);
-        call.dismiss = () => {
-            call.dismiss = null;
-            if (!form.closest(".modal")) return;
-            if (!chat) return closeModal(true);
-            form.remove();
-            chat.hidden = false;
-            closeModalCallback = null;
-            if (window.padNavigation) window.padNavigation.changed();
-        };
+        if (self) current.receiver = true;
+        else current = {receiver: true, session, muteMode};
+        connection.emit("pip-accept", {session});
     }
 
     function end(call, reason = "ended", notify = true) {
         if (call !== current) return;
         current = null;
         if (notify && call.session && connection.connected) connection.emit("pip-stop", {session: call.session, reason});
-        if (call.dismiss) call.dismiss();
         if (call.player) call.player.close();
         if (!notify || reason === "failed" || reason === "timeout") createToast(messages[reason] || messages.ended);
         refresh();

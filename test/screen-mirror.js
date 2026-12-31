@@ -67,13 +67,12 @@ async function run() {
         if (!sound) await page.click(".modal #mirror-picker input[type=checkbox]");
         await page.click(".modal #mirror-share-screen");
     }
-    async function accept(page) {
-        await page.waitForSelector(".modal #mirror-invite");
-        await page.click(".modal #mirror-invite button:last-child");
+    async function watch(page) {
         await page.waitForFunction(() => {
             const v = document.querySelector(".modal #mirror-viewer video");
             return v && v.videoWidth === 320 && !v.paused;
         });
+        assert(!await page.$("#mirror-invite"));
     }
     async function pixel(page, channel) {
         await page.waitForFunction(channel => {
@@ -150,20 +149,17 @@ async function run() {
             assert.strictEqual(acceptType, video ? "application/x-guystation-testgrant" : "image/*,video/*");
             assert.strictEqual(await sender.$eval(".modal #mirror-share-screen", el => el.hidden), video);
             await sender.click(".modal #mirror-gallery");
-            await receiver.waitForSelector(".modal #mirror-invite");
-            assert(!await receiver.$(".modal #mirror-viewer video"));
+            await receiver.waitForSelector(".modal #mirror-viewer video");
             assert(!await sender.evaluate(() => screenMirror.openGallery("another", false)));
         }
         await select(false);
-        assert.deepStrictEqual(await sender.evaluate(() => galleryEvents), []);
-        await accept(receiver);
+        await watch(receiver);
         await pixel(receiver, 2);
         assert.strictEqual(await receiver.$eval(".modal #mirror-viewer video", v => v.srcObject.getAudioTracks().length), 0);
         await sender.click("#mirror-stop");
         await receiver.waitForFunction(() => !screenMirror.active());
         await select(true);
-        assert.deepStrictEqual(await sender.evaluate(() => galleryEvents), ["gallery-start", "gallery-stop"]);
-        await accept(receiver);
+        await watch(receiver);
         await pixel(receiver, 1);
         assert.strictEqual(await receiver.$eval(".modal #mirror-viewer video", v => v.srcObject.getAudioTracks().length), 1);
         // A signaled audio track alone doesn't prove the file is audible.
@@ -251,11 +247,11 @@ async function run() {
         assert.notStrictEqual(second.id, first.id);
         await sender.evaluate(id => screenMirror.androidEvent({type: "ready", id}), first.id);
         assert(await sender.$eval(".modal #mirror-picker [role=status]", p => p.textContent.includes("screen selection")));
-        assert(!await receiver.$(".modal #mirror-invite"));
+        assert(!await receiver.$(".modal #mirror-viewer"));
         await sender.evaluate(id => screenMirror.androidEvent({type: "ready", id}), second.id);
-        await receiver.waitForSelector(".modal #mirror-invite");
-        assert.deepStrictEqual(await sender.evaluate(() => commands.map(c => c.type)), ["prepare", "stop", "prepare"]);
-        await accept(receiver);
+        await watch(receiver);
+        assert.deepStrictEqual(await sender.evaluate(() => commands.filter(c => c.type !== "signal").map(c => c.type)),
+            ["prepare", "stop", "prepare", "start"]);
         await pixel(receiver, 0);
         assert.strictEqual(await receiver.$eval(".modal #mirror-viewer video", v => v.srcObject.getAudioTracks().length), 0);
         await receiver.click(".modal #mirror-viewer .pad-cancel");
@@ -265,7 +261,7 @@ async function run() {
         const third = await sender.evaluate(() => commands[commands.length - 1]);
         assert.strictEqual(third.audio, true);
         await sender.evaluate(id => screenMirror.androidEvent({type: "ready", id}), third.id);
-        await accept(receiver);
+        await watch(receiver);
         await receiver.waitForFunction(() => {
             const video = document.querySelector(".modal #mirror-viewer video");
             return video && video.srcObject && video.srcObject.getAudioTracks().length === 1;
@@ -281,18 +277,19 @@ async function run() {
         await sender.evaluate(() => screenMirror.open());
         await sender.waitForFunction(() => document.querySelector("#mirror-destination").textContent === "No other devices");
         const receiver = await device(true);
-        await sender.waitForFunction(() => document.querySelector("#mirror-destination").textContent === "GuyStation TV");
+        const tvLabel = await receiver.evaluate(() => screenMirror.identify(document.createElement("small"))
+            .textContent.replace("This Device · ", ""));
+        assert.match(tvLabel, /^GuyStation TV · [0-9A-F]{4}$/);
+        await sender.waitForFunction(name => document.querySelector("#mirror-destination").textContent === name, {}, tvLabel);
         await sender.evaluate(() => {
             const field = document.querySelector("#mirror-picker input");
             field.value = "Office <Screen>";
             field.dispatchEvent(new Event("change"));
         });
         await sender.click("#mirror-share-screen");
-        await receiver.waitForSelector("#mirror-invite");
-        assert((await receiver.$eval("#mirror-invite p", el => el.textContent)).includes("Office <Screen>"));
-        assert(!await receiver.$("#mirror-viewer video"));
+        await watch(receiver);
         assert.strictEqual(await receiver.evaluate(() => requests), 0);
-        await receiver.click("#mirror-invite button:first-child");
+        await receiver.click(".modal #mirror-viewer .pad-cancel");
         await sender.waitForFunction(() => !screenMirror.active() && display.getTracks().every(t => t.readyState === "ended"));
         await sender.evaluate(() => cleanup());
         await receiver.evaluate(() => { gameInputActive = true; });
@@ -302,7 +299,7 @@ async function run() {
         await receiver.evaluate(() => { gameInputActive = false; });
         await sender.evaluate(() => cleanup());
         await choose(sender);
-        await accept(receiver);
+        await watch(receiver);
         await pixel(receiver, 0);
         await sender.evaluate(() => { paint = "#17d42f"; });
         await pixel(receiver, 1);
@@ -330,7 +327,7 @@ async function run() {
         assert(await sender.$(".modal #mirror-picker input[type=text]"));
         assert(!await sender.$(".modal #mirror-picker input[type=file], .modal #mirror-picker input[type=url]"));
         await choose(receiver, false);
-        await accept(sender);
+        await watch(sender);
         await pixel(sender, 0);
         assert.strictEqual(await sender.$eval(".modal #mirror-viewer video", v => v.srcObject.getAudioTracks().length), 0);
         await receiver.evaluate(() => socket.disconnect());
@@ -366,7 +363,7 @@ async function run() {
         await receiver.waitForFunction(() => localStorage.guystationYoutubeCast === "false");
         assert.strictEqual(await receiver.evaluate(() => dialActions.pop()), "disable");
         assert.deepStrictEqual(errors, []);
-        console.log("Messages casting, Android screen sharing, camera roll photo/video, sound, consent and cleanup passed.");
+        console.log("Messages casting, Android screen sharing, camera roll photo/video, sound, auto-play and cleanup passed.");
     } finally {
         if (browser) await browser.close();
         io.close();

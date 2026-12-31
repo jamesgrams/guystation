@@ -25,6 +25,7 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.webkit.CookieManager;
 import android.webkit.HttpAuthHandler;
+import android.webkit.PermissionRequest;
 import android.webkit.ServiceWorkerClient;
 import android.webkit.ServiceWorkerController;
 import android.webkit.SslErrorHandler;
@@ -67,6 +68,7 @@ public final class MainActivity extends Activity {
     private ValueCallback<Uri[]> fileResult;
     private WebMessagePort castPort;
     private MirrorController mirror;
+    private ChatMessages chat;
     private GameLinks gameLinks;
     private final GalleryShare gallery = new GalleryShare();
     private MediaMonitor media;
@@ -97,6 +99,7 @@ public final class MainActivity extends Activity {
         web.setBackgroundColor(BG);
         root.addView(web, new FrameLayout.LayoutParams(-1, -1));
         mirror = new MirrorController(this, web);
+        chat = new ChatMessages(this, web);
         gameLinks = new GameLinks(this, web);
         media = new MediaMonitor(this, web);
         updates = new AppUpdates(this);
@@ -255,6 +258,15 @@ public final class MainActivity extends Activity {
 
             @Override public void onHideCustomView() { leaveFullscreen(); }
 
+            @Override public void onPermissionRequest(PermissionRequest request) {
+                if (ready && castPort != null) chat.requestMicrophone(request);
+                else request.deny();
+            }
+
+            @Override public void onPermissionRequestCanceled(PermissionRequest request) {
+                chat.canceled(request);
+            }
+
             @Override public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
                 if (!Station.trusted(view.getUrl()) || fileResult != null) return false;
                 if (gallery.deliverFile(params, callback)) return true;
@@ -289,7 +301,8 @@ public final class MainActivity extends Activity {
                 + "removeEventListener('message',receive);window.GuyStationMirror=e.ports[0];"
                 + "window.GuyStationMirror.playbackAudio=" + (Build.VERSION.SDK_INT >= 29) + ";"
                 + "window.GuyStationMirror.touchHaptics=true;window.GuyStationMirror.testHaptics=true;"
-                + "const port=e.ports[0];new MutationObserver(()=>{const f=document.getElementById('power-options-form');"
+                + "const port=e.ports[0];" + chat.bridgeScript()
+                + "new MutationObserver(()=>{const f=document.getElementById('power-options-form');"
                 + "if(!f||f.querySelector('#android-app-settings'))return;"
                 + "const b=createButton('Android App',()=>port.postMessage('settings'));"
                 + "b.id='android-app-settings';f.appendChild(b)}).observe(document.body,{childList:true,subtree:true});}"
@@ -305,6 +318,9 @@ public final class MainActivity extends Activity {
                     else if ("test-haptics".equals(message.getData())) controllerHaptics(true);
                     else if ("gallery-start".equals(message.getData())) web.setKeepScreenOn(true);
                     else if ("gallery-stop".equals(message.getData())) web.setKeepScreenOn(false);
+                    else if (ChatMessages.PREPARE.equals(message.getData())) chat.prepareMicrophone(port);
+                    else if (message.getData() != null && message.getData().startsWith(ChatMessages.DOWNLOAD))
+                        chat.saveAs(message.getData().substring(ChatMessages.DOWNLOAD.length()));
                     else mirror.onMessage(message.getData());
                 }
             });
@@ -358,6 +374,7 @@ public final class MainActivity extends Activity {
     private void disconnectBridge() {
         web.setKeepScreenOn(false);
         if (castPort != null) { castPort.close(); castPort = null; }
+        chat.disconnect();
         gameLinks.disconnect();
         media.disconnected();
         mirror.stop();
@@ -543,12 +560,17 @@ public final class MainActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
+        chat.permissionResult(request, castPort);
         mirror.onPermissionResult(request);
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (mirror.onActivityResult(request, result, data)) return;
+        if (request == ChatMessages.SAVE_FILE) {
+            chat.saveResult(result, data);
+            return;
+        }
         if (request == PICK_FILE && fileResult != null) {
             ArrayList<Uri> files = new ArrayList<>();
             if (result == RESULT_OK && data != null) {
@@ -564,6 +586,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        if (ready) chat.syncPermission(castPort);
         media.visible(true);
         updates.resume();
         if (ready && Station.settings.getBoolean("automatic", false)) updates.check(false);
@@ -572,6 +595,11 @@ public final class MainActivity extends Activity {
     @Override protected void onPause() {
         media.visible(false);
         super.onPause();
+    }
+
+    @Override protected void onStop() {
+        chat.stop();
+        super.onStop();
     }
 
     @Override protected void onDestroy() {

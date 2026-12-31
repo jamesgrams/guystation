@@ -1,6 +1,6 @@
 # GuyStation for Android
 
-Version 1.2 runs on Android 8 or later. Keep Android System WebView up to date. The app keeps its own sign-in and browser preferences, separate from Chrome and the installed PWA.
+Version 1.4.2 runs on Android 8 or later. Keep Android System WebView up to date. The app keeps its own sign-in and browser preferences, separate from Chrome and the installed PWA.
 
 The Android package is `net.guystation`. If you installed the earlier 1.0 build, Android treats this version as a separate app. Connect again and recreate any widgets before removing the old app.
 
@@ -16,13 +16,13 @@ To change the address or remove a saved password, open **Cocoa → More → Powe
 
 ## Home screen shortcuts and widgets
 
-Long-press a game cover in Bookshelf view or a game row in Classic view. You can also select a game and tap the pin beside **Game** in Cocoa. Approve the shortcut if your launcher supports pinning. Shortcuts use the current player’s library and follow this device’s **Remote Mode**, **Shadow Mode** and **Require Quit** settings. If you move or rename a game, pin it again.
+Long-press a game cover in Bookshelf view, a game row in Classic view, **Launch** or **Shadow Launch**. Choose **Pin Shortcut** in **Launch On** to add the game to your home screen. Older stations open the shortcut prompt directly when you hold a cover or row. You can also select a game and tap the pin beside **Game** in Cocoa. Approve the shortcut if your launcher supports pinning. Shortcuts use the current player’s library and follow this device’s **Remote Mode**, **Shadow Mode** and **Require Quit** settings. If you move or rename a game, pin it again.
 
 Long-press an empty area of the Android home screen and choose **Widgets**.
 
 * **Recent Games** shows the current player’s last 20 items, newest first.
 * **Favorites** shows all the current player’s favorites alphabetically, including games they haven’t played yet.
-* **GuyStation Remote** lets you choose **GuyStation Media** or a saved TV. Add a widget for each remote. Tap its name to open the full remote or the settings icon to change the assignment. Pair TVs under **Cocoa → More → Remotes**. Your phone sends commands to GuyStation, which controls the TV.
+* **GuyStation Remote** lets you choose the built-in **GuyStation Media** remote, a saved media remote for another device’s IP address, or a saved TV. Add remotes under **Cocoa → More → Remotes** and add a widget for each one. Tap the widget’s name to open the full remote or its settings icon to change the assignment.
 
 Both game widgets show four covers per page. Tap a cover to launch it or the heading to open GuyStation. The widgets refresh when the app loads or updates the library.
 
@@ -44,15 +44,25 @@ Open the app while media is playing on the station or start a local **Media** it
 
 If Android pauses a local video when you lock the phone, tap **Play** on the lock screen to listen to its audio. When you return to the app, the video resumes at that position. This works with files in **Media** that Android can play.
 
+## Messages
+
+Open **Cocoa → More → Messages** and hold **Walkie Talkie** to speak to everyone connected. If Android asks for microphone access, allow it, then hold again. Start talking when the button turns red. Release to stop.
+
+If you previously denied access, open **Android Settings → Apps → GuyStation → Permissions → Microphone** and allow access while using the app. Check that **Microphone access** is also enabled in Android’s Quick Settings.
+
+Tap **Attach File**, choose a file and tap **Send**. Tap a shared filename to choose where to save it. Keep GuyStation open while transferring large files.
+
+Messages and attachments stay on the station across restarts. Anyone can use **Clear History** to remove them for everyone. Copies already saved on your phone stay there.
+
 ## Cast from your phone
 
-Leave GuyStation open at the menu or in Messages on the receiving device. On the phone, open **Cocoa → More → Messages → Cast** and select the receiver under **Cast To**. Accept the invitation on the receiver when it arrives. Screen and gallery casting use a direct WebRTC connection. If the devices can’t connect, try the same Wi-Fi network.
+Leave GuyStation open at the menu or in Messages on the receiving device. On the phone, open **Cocoa → More → Messages → Cast** and select the receiver under **Cast To**. The receiver starts automatically. Check **This Device** under **Remotes** or **Power Options** to match the four-character code. The app remembers its code across restarts for the same GuyStation address. Screen and gallery casting use a direct WebRTC connection. If the devices can’t connect, try the same Wi-Fi network.
 
 ### Screen and sound
 
 Tap **Share Screen** and approve Android’s capture prompt for each session. Choose one app or the entire screen if Android offers the choice. Use **Stop Casting** to finish. Allow notifications to get a Stop button in the notification shade.
 
-**Include Sound** is on by default on Android 10 and later. Android calls the required permission microphone access. GuyStation captures permitted app and game playback and never opens the microphone. Sound from other apps may be included even when you share a single app. Turn off **Include Sound** or decline the permission to share video only. Android 8 and 9 share video only. Apps can block audio capture, and protected video may appear black.
+**Include Sound** is on by default on Android 10 and later. Android calls the required permission microphone access. Screen casting captures permitted app and game playback without opening the microphone. Sound from other apps may be included even when you share a single app. Turn off **Include Sound** or decline the permission to share video only. Android 8 and 9 share video only. Apps can block audio capture, and protected video may appear black.
 
 ### Photos and videos
 

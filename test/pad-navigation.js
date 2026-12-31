@@ -66,8 +66,9 @@ async function fixture(page, server, errors, remotes = [], sent) {
             id: "viewer", connected: true,
             on() {},
             emit(name, data, reply) {
-                if (name === "mirror-register" || name === "pip-register") return;
+                if (["mirror-register", "pip-register", "launch-register", "device-remote-register", "walkie-listen"].includes(name)) return;
                 if (name === "menu-fullscreen") return reply(false);
+                if (name === "pip-list") return data([]);
                 if (name === "mirror-list") return data([{id: "other", name: "Other device"}, {id: "tv", name: "TV"}]);
                 const route = data.url && data.url.split("?")[0];
                 // Leave Browser Controls' video preview waiting for its peer.
@@ -603,6 +604,86 @@ async function check(page, server) {
     }
 }
 
+async function checkActionHolds(page) {
+    const errors = [];
+    await fixture(page, false, errors);
+    const events = () => page.evaluate(() => actions.splice(0));
+    await page.evaluate(() => {
+        window.actions = [];
+        for (const button of document.querySelectorAll("#go-home, #quit-game")) {
+            button.onclick = event => {
+                event.stopPropagation();
+                actions.push("tap " + button.id);
+            };
+        }
+        window.openHeldMenuAction = button => {
+            actions.push("held " + button.id);
+            const form = document.createElement("div");
+            form.id = "held-action";
+            const next = createButton("Next", () => actions.push("unexpected selection"));
+            form.appendChild(next);
+            launchModal(form);
+            next.focus();
+        };
+        press("X");
+        for (let i = 0; i < 3 && !document.querySelector("#quit-game.pad-focus"); i++) press("Right");
+    });
+    assert(await page.$("#quit-game.pad-focus"));
+    await page.evaluate(() => poll(["A"]));
+    assert.deepStrictEqual(await events(), [], "Stop must not quit anything on button-down");
+    await page.evaluate(() => {
+        poll();
+        let now = performance.now();
+        performance.now = () => now;
+        poll(["Start"]);
+        now += 499;
+        poll(["Start"], ["A"]);
+        now++;
+        poll(["Start"]);
+        poll(["Start"]);
+        poll();
+        delete performance.now;
+    });
+    assert.deepStrictEqual(await events(), ["tap quit-game", "held quit-game"]);
+    assert(await page.$("#held-action button.pad-focus"));
+    await page.evaluate(() => {
+        press("B");
+        press("Right");
+        press("Start");
+        poll(["A"]);
+        poll(["A", "Left"]); // Moving off Home cancels the pending action.
+        poll();
+        poll(["A"]);
+        pads[0].connected = false;
+        poll();
+        pads[0].connected = true;
+        poll();
+    });
+    assert.deepStrictEqual(await events(), ["tap go-home"], "Navigation and disconnect must cancel the press");
+    assert(await page.$("#functions.open"));
+    await page.focus("#go-home");
+    await page.keyboard.press("Space");
+    await page.keyboard.down("Enter");
+    await page.keyboard.down("Enter");
+    assert.deepStrictEqual(await events(), ["tap go-home"]);
+    await page.keyboard.up("Enter");
+    assert.deepStrictEqual(await events(), ["tap go-home"]);
+    await page.focus("#quit-game");
+    await page.keyboard.down("Space");
+    await page.focus("#go-home");
+    await page.focus("#quit-game");
+    await page.keyboard.up("Space");
+    assert.deepStrictEqual(await events(), [], "Refocusing Stop must not revive an abandoned press");
+    await page.keyboard.down("Enter");
+    await page.waitForSelector(".modal #held-action");
+    await page.keyboard.down("Enter");
+    await page.keyboard.up("Enter");
+    assert.deepStrictEqual(await events(), ["held quit-game"], "A hold must not activate the next dialog");
+    assert.deepStrictEqual(await page.evaluate(() => unexpected), []);
+    assert.deepStrictEqual(errors, []);
+    await page.close();
+}
+
 async function checkMessages(page) {
     const errors = [], sent = [];
     await fixture(page, false, errors, [], sent);
@@ -714,6 +795,7 @@ async function run() {
             assert.deepStrictEqual(errors, []);
             await page.close();
         }
+        await checkActionHolds(await browser.newPage());
         await checkMessages(await browser.newPage());
         await checkRemote(await browser.newPage());
     } finally {

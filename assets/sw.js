@@ -27,7 +27,8 @@ self.addEventListener('fetch', event => {
  * Display any new messages if needed.
  */
 function syncMessages(){
-    fetch( "//" + self.location.hostname + ":8080/message?omitSystems=true", {
+    const latest = messages.length ? messages[messages.length - 1].id : 0;
+    fetch( "//" + self.location.hostname + ":8080/message?omitSystems=true&latest=" + latest, {
         method: "get",
         credentials: "include"
     } )
@@ -35,7 +36,7 @@ function syncMessages(){
             if( response.status != 200 ) return;
             response.json().then(
                 function(response) {
-                    if( JSON.stringify(messages) != JSON.stringify(response.messages) ) {
+                    if( Array.isArray(response.messages) && JSON.stringify(messages) != JSON.stringify(response.messages) ) {
 
                         clients.matchAll({
                             type: 'window',
@@ -73,7 +74,7 @@ function syncMessages(){
                                     const avatar = /^\/message-icon\/[a-f0-9]{40}$/.test(icon) ? icon :
                                         icon && /^[a-z-]+$/.test(icon) ? "/assets/animals/" + icon + ".svg" : "/assets/icons/android-icon-192x192.png";
                                     self.registration.showNotification( "GuyStation", {
-                                        body: newMessages[i].user.name + ": " + newMessages[i].content,
+                                        body: newMessages[i].user.name + ": " + (newMessages[i].content || newMessages[i].file.name),
                                         badge: "./icons/android-icon-96x96.png",
                                         icon: avatar
                                     } );

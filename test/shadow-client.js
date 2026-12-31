@@ -155,7 +155,7 @@ async function checkShadowMode(page, ready, events) {
         return !row.dispatchEvent(new MouseEvent("click", {detail: 2, bubbles: true, cancelable: true}));
     });
     assert(prevented);
-    await checkDialog(page, "Train & Friends", ["Resume", "Quit Shadow"]);
+    await checkDialog(page, "Train & Friends", ["Resume", "Quit Shadow", "Running Management"]);
     assert.match(await page.$eval(".modal .shadow-notice", el => el.innerText), /quit the current shadow game/i);
     assert.strictEqual((await starts()).length, before + 1);
     await page.evaluate(() => {
@@ -393,11 +393,11 @@ async function checkGuest(page, ready, events) {
         launch();
     });
     assert.strictEqual(await page.$eval("#shadow-launch", button => button.title), "Shadow Launch · Party");
-    await checkDialog(page, "Party", ["Quit Shadow"]);
+    await checkDialog(page, "Party", ["Quit Shadow", "Running Management"]);
     await page.evaluate(() => updateShadowGames([{...shadowGames[0], ready: true}]));
-    await checkDialog(page, "Party", ["Resume", "Quit Shadow"]);
+    await checkDialog(page, "Party", ["Resume", "Quit Shadow", "Running Management"]);
     await page.evaluate(() => updateShadowGames([{...shadowGames[0], playing: true}]));
-    await checkDialog(page, "Party", ["Join", "Resume", "Quit Shadow"]);
+    await checkDialog(page, "Party", ["Join", "Resume", "Quit Shadow", "Running Management"]);
     assert.match(await page.$eval(".modal .shadow-notice", el => el.innerText), /takes over Player 1/);
     await page.evaluate(() => click(".modal #shadow-join"));
     await checkDialog(page, "Joining Party…", ["Cancel"]);
@@ -496,15 +496,19 @@ async function checkSharedQuit(page, events) {
         isServer = true;
         displayPowerOptions();
     });
-    assert(!await page.$(".modal #quit-shadow-game"));
+    assert(!await page.$(".modal #manage-shadows"));
     await snapshot(["first"]);
-    await page.evaluate(() => click(".modal #quit-shadow-game"));
+    await page.evaluate(() => {
+        click(".modal #manage-shadows");
+        click(".modal #quit-shadow-game");
+    });
     assert.match(await page.$eval(".modal #are-you-sure", form => form.innerText), /Quit Title first for everyone/);
     await snapshot(["second", "third"]);
     await page.evaluate(() => click(".modal #are-you-sure button:last-child"));
     assert.strictEqual((await events()).length, first, "do not quit a replacement game after confirmation");
     await page.evaluate(() => {
         displayPowerOptions();
+        click(".modal #manage-shadows");
         click(".modal #quit-shadow-game");
     });
     assert.deepStrictEqual(await page.$$eval(".modal .shadow-quit-list li", items =>
@@ -515,7 +519,7 @@ async function checkSharedQuit(page, events) {
         displayPowerOptions();
     });
     await snapshot([]);
-    assert(!await page.$(".modal #quit-shadow-game"));
+    assert(!await page.$(".modal #manage-shadows"));
     const quit = ["shadow-quit-all", {quitIds: ["second", "third"]}];
     assert.deepStrictEqual((await events()).slice(first), [quit]);
     await page.evaluate(() => {
@@ -542,11 +546,87 @@ async function checkSharedQuit(page, events) {
     assert(await page.evaluate(() => !!sessionStorage.guystationShadow));
     await snapshot([]);
     assert.strictEqual(await page.evaluate(() => sessionStorage.guystationShadow), undefined);
+    await snapshot(["one", "two"]);
+    await page.evaluate(() => {
+        makeRequest = () => {};
+        displayPowerOptions();
+        click(".modal #manage-shadows");
+    });
+    await snapshot(["one", "two", "three"]);
+    assert.strictEqual(await page.$$eval(".modal #shadow-games-form li", li => li.length), 3);
+    // The TV can be paused on a different game from every Shadow viewer.
+    // A stale confirmation must never stop the replacement game.
+    const setTV = (id, title) => page.evaluate(({id, title}) => updateTVGame({tvGame: id ? {
+        system: "steam", game: "98765", title, parents: [], tvSessionId: id, paused: true
+    } : null}), {id, title});
+    await setTV("tv-one", "Train & Friends");
+    assert.strictEqual(await page.$$eval(".modal #shadow-games-form li", rows => rows.length), 4);
+    assert.match(await page.$eval(".modal #shadow-games-form li", row => row.innerText), /Train & Friends.*TV.*Steam.*Paused/s);
+    await page.evaluate(() => click('.modal button[data-quit-id="tv-one"]'));
+    await setTV("tv-two", "Changed title");
+    await page.evaluate(() => {
+        window.tvRequests = [];
+        makeRequest = (method, path, payload) => { if (method === "POST") tvRequests.push([path, payload]); };
+        click(".modal #are-you-sure button:last-child");
+    });
+    assert.deepStrictEqual(await page.evaluate(() => tvRequests), []);
+    await page.evaluate(() => {
+        click(".modal #quit-shadow-game");
+        if (document.querySelector(".modal #are-you-sure").innerText.includes("Changed title"))
+            throw Error("Quit All Shadow Games also listed the TV game");
+        click(".modal #are-you-sure button:first-of-type");
+        displayRunningGames();
+        click('.modal button[data-quit-id="tv-two"]');
+        click(".modal #are-you-sure button:last-child");
+        endRequest();
+    });
+    assert.deepStrictEqual(await page.evaluate(() => tvRequests), [["/quit", {tvSessionId: "tv-two"}]]);
+    await page.evaluate(() => {
+        const originalLaunch = launchGame;
+        launchGame = (...args) => tvRequests.push(args);
+        click('.modal button[data-open-id="tv-two"]');
+        launchGame = originalLaunch;
+        displayRunningGames();
+    });
+    assert.deepStrictEqual(await page.evaluate(() => tvRequests.pop()),
+        ["steam", "98765", [], null, true, null, null, {tvSessionId: "tv-two"}]);
+    await setTV(null);
+    await page.evaluate(() => {
+        click('.modal [data-quit-id="two"]');
+        click(".modal #are-you-sure button:last-child");
+    });
+    assert.deepStrictEqual((await events()).pop(), ["shadow-quit", {quitId: "two"}]);
+    await snapshot(["one", "three"]);
+    assert.deepStrictEqual(await page.$$eval(".modal #shadow-games-form li button[data-quit-id]", items =>
+        items.map(item => item.dataset.quitId)), ["one", "three"]);
+    // The TV can also resume a specific paused Shadow directly. A held
+    // button from an earlier ownership cycle must not take over a new one.
+    const beforeResume = (await events()).length;
+    await page.evaluate(() => {
+        isServer = true;
+        const stale = document.querySelector('.modal button[data-open-id="three"]');
+        updateShadowGames([shadowGames[0], {...shadowGames[1], sessionId: "third-owner"}]);
+        stale.click();
+    });
+    assert.strictEqual((await events()).length, beforeResume);
+    const resume = '.modal button[data-open-id="three"]';
+    assert.strictEqual(await page.$eval(resume, button => button.getAttribute("aria-label")), "Resume Title three in Shadow");
+    await page.$eval(resume, button => button.click());
+    const [name, claim] = (await events()).pop();
+    assert.strictEqual(name, "shadow-start");
+    assert.deepStrictEqual([claim.game, claim.claim, claim.sessionId, claim.resumeOnly], ["Title three", true, "third-owner", true]);
+    await page.evaluate(() => {
+        click(".modal #shadow-cancel");
+        isServer = false;
+    });
+    await snapshot([]);
+    await page.evaluate(() => closeModal(true));
     // New assets can be served before an older station has restarted.
     await page.evaluate(() => {
         makeRequest = () => {};
         updateShadowLocks({}, "before-update");
         displayPowerOptions();
+        click(".modal #manage-shadows");
         click(".modal #quit-shadow-game");
         click(".modal #are-you-sure button:last-child");
         updateShadowLocks({}, null);
@@ -589,7 +669,7 @@ async function checkHandoff(page, ready, events) {
     }, item);
     const title = () => page.$eval("#shadow-launch", button => button.title);
     async function claim(item) {
-        await checkDialog(page, item.game, ["Resume", "Quit Shadow"]);
+        await checkDialog(page, item.game, ["Resume", "Quit Shadow", "Running Management"]);
         await page.evaluate(() => click(".modal #shadow-resume"));
         await checkDialog(page, "Resuming " + item.game + "…", ["Cancel"]);
         const [name, request] = (await events()).pop();
@@ -768,6 +848,9 @@ async function checkClient() {
             makeRequest = (method, route) => events.push(["unexpected", method, route]);
             socket = {
                 connected: true, id: "viewer",
+                timeout() {
+                    return {emit: (name, data, ack) => this.emit(name, data, value => ack(null, value))};
+                },
                 on(name, fn) {
                     if (!listeners.has(name)) listeners.set(name, new Set());
                     listeners.get(name).add(fn);
@@ -997,7 +1080,7 @@ async function checkClient() {
             updateShadowLaunchButton(row);
             launch();
         });
-        await checkDialog(page, "Example & Test", ["Resume", "Quit Shadow"]);
+        await checkDialog(page, "Example & Test", ["Resume", "Quit Shadow", "Running Management"]);
         await page.evaluate(() => {
             click(".modal #shadow-resume");
             started({ok: true});

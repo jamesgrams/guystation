@@ -30,10 +30,13 @@ class TvWakeTest(unittest.TestCase):
 
         create_socket.assert_called_once_with(socket.AF_PACKET, socket.SOCK_RAW)
         sock.bind.assert_called_once_with(("eth0", 0))
-        self.assertEqual(sock.send.call_count, 3)
+        self.assertEqual(sock.send.call_count, 9)
         for index, (args, _) in enumerate(sock.send.call_args_list):
             with self.subTest(frame=index):
                 frame, = args
+                if index % 3 == 2:
+                    self.assertEqual(frame, destination + source_mac + b"\x08\x42" + b"\xff" * 6 + destination * 16)
+                    continue
                 self.assertEqual(frame[:14], destination + source_mac + b"\x08\x00")
                 ip = frame[14:]
                 self.assertEqual(ip[0] >> 4, 4)
@@ -47,7 +50,7 @@ class TvWakeTest(unittest.TestCase):
 
                 udp = ip[header_size:]
                 _, port, length, checksum = struct.unpack_from("!HHHH", udp)
-                self.assertEqual(port, 9)
+                self.assertEqual(port, (9, 7)[index % 3])
                 self.assertEqual(length, len(udp))
                 self.assertNotEqual(checksum, 0)
                 pseudo_header = ip[12:20] + struct.pack("!BBH", 0, socket.IPPROTO_UDP, length)

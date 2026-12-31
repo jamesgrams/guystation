@@ -748,6 +748,46 @@ async function checkRemoteModeViewerClose(alreadyOpen) {
     assert.strictEqual(Boolean(viewer), alreadyOpen);
 }
 
+async function checkDestinationSettings() {
+    const client = makeClient("desktop", () => 0);
+    const select = mockMenuSelection(client);
+    client.window.localStorage.guystationRemoteMode = client.window.localStorage.guystationShadowMode = "true";
+    client.systemsDict = {
+        browser: {games: {Stream: {game: "Stream", siteUrl: "http://10.0.5.2/assets/stream.html"}}},
+        media: {games: {Folder: {game: "Folder", isFolder: true, games: {Clip: {game: "Clip", rom: "clip.mp4"}}}}},
+        nes: {games: {Title: {game: "Title"}}}
+    };
+    client.shadowSystems = new Set(["browser", "media", "nes"]);
+    const launches = [];
+    client.launchGame = async (system, game) => { launches.push(["tv", system, game]); return true; };
+    client.openShadowLaunch = (row, automatic, {deviceReply}) => {
+        assert(automatic);
+        launches.push(["shadow", row.getAttribute("data-game")]);
+        deviceReply("choice");
+    };
+    client.displayRemoteMedia = (system, game, parents, server, local) => {
+        launches.push(["media", game, ...parents, server, local]);
+        client.document.querySelector = selector => selector === ".modal #remote-media-form" ? {} : null;
+    };
+    const launch = async (system, game, parents = []) => {
+        const row = select(system, game, parents);
+        const replies = [];
+        await client.launchOnThisDevice({system, game, parents}, row, result => replies.push(result));
+        return replies;
+    };
+    assert.deepStrictEqual(await launch("media", "Clip", ["Folder"]), ["started"]);
+    assert.deepStrictEqual(await launch("browser", "Stream"), ["started"]);
+    assert.deepStrictEqual(await launch("nes", "Title"), ["choice"]);
+    client.window.localStorage.guystationShadowMode = "false";
+    assert.deepStrictEqual(await launch("nes", "Title"), ["started"]);
+    client.shadowLaunchLocks.nes = "In use";
+    assert.deepStrictEqual(await launch("nes", "Title"), ["locked"]);
+    assert.deepStrictEqual(launches, [
+        ["media", "Clip", "Folder", false, true], ["tv", "browser", "Stream"],
+        ["shadow", "Title"], ["tv", "nes", "Title"]
+    ]);
+}
+
 async function checkManualQuitLaunches() {
     const protectedMenu = makeClient("desktop", () => 0);
     protectedMenu.window.localStorage.guystationRequireManualQuit = "true";
@@ -1003,6 +1043,7 @@ async function checkBrowserLaunchCover() {
     await checkRemoteModeControls("desktop", true, true);
     await checkRemoteModeViewerClose(false);
     await checkRemoteModeViewerClose(true);
+    await checkDestinationSettings();
     await checkManualQuitLaunches();
     await checkMotionRestore();
     await checkRepeatedOpen();

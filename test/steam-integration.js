@@ -27,7 +27,7 @@ function loadServer(context) {
         "getData", "deleteKeyRecursive", "getTotalPlaytime", "updateGameMetaData", "recordItemLaunch",
         "writeResponse", "writeActionResponse", "writeLockedResponse", "manualQuitConflict", "isBeingPlayed",
         "isBrowserOrClone", "getGameDictEntry", "launchGame", "openGame", "launchSteam", "quitGame", "blankCurrentGame",
-        "gameHasInput", "syncMenuInput",
+        "gameHasInput", "syncMenuInput", "runningTVGame", "changedTVSession",
         "startUpdatePlaytime", "stopUpdatePlaytime", "recordPlaytime", "goHome", "pauseGame", "rejectProtectedEdit",
         "setMultipleControls", "setControls"
     ]) {
@@ -83,7 +83,7 @@ async function run() {
     const history = path.join(dir, "steam-history.json");
     const noop = () => {};
     const state = vm.createContext({
-        players: new (require("../src/lib/players"))(),
+        players: new (require("../src/lib/players"))(), tvSessionId: null, randomBytes: require("crypto").randomBytes,
         shadowLaunch: {conflict: () => false, protects: () => false},
         gameEz: {defaults: write => write(fs)},
         app, fs, fsExtra: fs, upload: multer({dest: uploads}), steamHistoryPath: history, SYSTEMS_DIR_FULL: systems,
@@ -150,6 +150,9 @@ async function run() {
         assert.strictEqual(blocked(), false, "failed launch returns controls");
 
         const started = await request("post", "/launch", first);
+        const tvSessionId = started.tvGame.tvSessionId;
+        assert(tvSessionId && !started.tvGame.paused);
+        assert.strictEqual(started.tvGame.title, "Title 10");
         assert.strictEqual(started.itemLaunched, true);
         assert.strictEqual(blocked(), true);
         const item = started.systems.steam.games["10"];
@@ -165,10 +168,13 @@ async function run() {
         assert(!covered, "Home releases the launch cover");
         assert.strictEqual(pauses, 1);
         assert.strictEqual(menuFocus, 1);
+        const paused = await request("get", "/data?nonessential=true&systemsDictHash=" + started.systemsDictHash);
+        assert(paused.tvGame.paused && paused.tvGame.tvSessionId === tvSessionId);
         assert.strictEqual(blocked(), false, "Home returns controls even when Chrome already reports focus");
         assert(windows.has("10"));
         await request("post", "/launch/check", first);
-        const resumed = await request("post", "/launch", {...first, requireManualQuit: true});
+        const resumed = await request("post", "/launch", {...first, tvSessionId, requireManualQuit: true});
+        assert(!resumed.tvGame.paused && resumed.tvGame.tvSessionId === tvSessionId);
         assert.strictEqual(resumed.systems.steam.games["10"].playtimeInfo.totalSessions, 2);
         assert.strictEqual(blocked(), true);
         assert.deepStrictEqual(dispatched, ["10"]);
@@ -189,6 +195,12 @@ async function run() {
         staleWindow = first.game;
         inputStates.length = 0;
         const switched = await request("post", "/launch", second);
+        assert.notStrictEqual(switched.tvGame.tvSessionId, tvSessionId);
+        for (const route of ["/launch/check", "/launch", "/quit"]) {
+            const stale = await request("post", route, {...first, tvSessionId}, 422);
+            assert.match(stale.message, /game on the TV changed/);
+            assert.strictEqual(state.currentGame, "20");
+        }
         assert(inputStates.length && inputStates.every(Boolean), "replacing a paused game never enables the menu mid-launch");
         assert.strictEqual(staleWindow, null);
         assert.deepStrictEqual(dispatched, ["10", "20"]);

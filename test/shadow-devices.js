@@ -292,7 +292,26 @@ async function run() {
         assert.strictEqual(workers.length, 2);
         assert(manager.games().every(game => game.playing));
 
-        await open(guest, "puzzle");
+        async function openManaged(page, id) {
+            const {system, game, parents} = games[id];
+            const session = manager.games().find(item => item.system === system && item.game === game &&
+                JSON.stringify(item.parents) === JSON.stringify(parents));
+            const count = workers.length;
+            await click(page, "#manage-shadows");
+            const button = '#shadow-games-form button[data-open-id="' + session.quitId + '"]';
+            assert.strictEqual(await page.$eval(".modal " + button, el => el.innerText), session.paused ? "Resume" : "Open");
+            await click(page, button);
+            if (session.paused) await ready(page);
+            else {
+                await page.waitForSelector(".modal #shadow-resume");
+                assert.match(await page.$eval(".modal .shadow-notice", el => el.innerText), /takes over Player 1/);
+            }
+            assert.strictEqual(await page.evaluate(() => shadowViewer.quitId), session.quitId,
+                "Open must select the exact session, even with duplicate titles");
+            assert.strictEqual(workers.length, count, "Open must not launch a replacement game");
+        }
+        await guest.evaluate(() => displayPowerOptions());
+        await openManaged(guest, "puzzle");
         await click(guest, "#shadow-join");
         await ready(guest);
         assert.strictEqual(workers.length, 2, "Join must attach to the existing game");
@@ -312,11 +331,7 @@ async function run() {
         await open(first, "website");
         await first.waitForSelector(".modal #shadow-keep");
         assert(await first.$(".modal #shadow-replace"));
-        await goHome(first);
-        assert.strictEqual(workers.length, 2);
-        await open(first, "puzzle");
-        await click(first, "#shadow-resume");
-        await ready(first);
+        await openManaged(first, "puzzle");
         assert.deepStrictEqual(app.rejoins, [token]);
         assert.strictEqual(workers.length, 2);
         await goHome(first);
@@ -341,17 +356,16 @@ async function run() {
         await markers(guest, ["puzzle", "website", "other"]);
         assert.strictEqual(workers.length, 4, "Equal titles in different folders need separate Browser sessions");
         assert(manager.protects("browser", "Local") && manager.protects("browser", "World"));
-        await open(guest, "other");
-        await guest.waitForSelector(".modal #shadow-resume");
+        await open(guest, "website");
+        await openManaged(guest, "other");
         assert.strictEqual(await guest.$(".modal #shadow-join"), null, "Browser only supports one controller");
         await goHome(guest);
         assert.strictEqual(workers.length, 4, "Selecting the exact same Browser item should open its controls");
 
         // Resuming the first device's earlier game must leave both browsers
         // alone, including when the old owner receives a delayed ended event.
-        await open(guest, "puzzle");
-        await click(guest, "#shadow-resume");
-        await ready(guest);
+        await guest.evaluate(() => displayPowerOptions());
+        await openManaged(guest, "puzzle");
         await press(guest, 69);
         assert.deepStrictEqual(inputs(workers.find(child => child.game === "Puzzles")).pop(), [0, 69]);
         assert.strictEqual(workers.length, 4);
@@ -369,6 +383,7 @@ async function run() {
         assert(await second.evaluate(() => shadowViewer.ready));
 
         await guest.evaluate(() => displayPowerOptions());
+        await click(guest, "#manage-shadows");
         await click(guest, "#quit-shadow-game");
         await click(guest, "#are-you-sure button:last-child");
         await Promise.all(pages.map(page => Promise.all([closed(page), markers(page, [])])));

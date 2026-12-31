@@ -10,7 +10,7 @@ const path = require("path");
 const {spawn, execFile} = require("child_process");
 const {promisify} = require("util");
 const puppeteer = require("puppeteer");
-const {startShadowBrowser, tabCaptureFlag, isShadowTarget, createStationPage} = require("../src/lib/shadow-browser");
+const {startShadowBrowser, tabCaptureArgs, isShadowTarget, createStationPage} = require("../src/lib/shadow-browser");
 const {timeout} = require("../src/lib/shadow-desktop");
 const run = promisify(execFile), wait = promisify(setTimeout);
 
@@ -66,6 +66,10 @@ function fixture(req, res) {
     </script></body>`);
 }
 
+// Puppeteer 9 can cache ":" from the first frame snapshot if the extension
+// page commits while it attaches. Chrome's target URL tracks the actual tab.
+const isRelay = page => page.target().url().startsWith("chrome-extension://");
+
 function inspectRelay() {
     const Peer = window.RTCPeerConnection;
     window.RTCPeerConnection = class extends Peer {
@@ -103,7 +107,7 @@ async function checkPip(browser, tv, origin, until) {
         }), 14000, "Remote PiP did not find the video");
         const pages = (await browser.pages()).filter(page => isShadowTarget(page.target()));
         const player = pages.find(page => page.url().endsWith("/pip"));
-        const relay = pages.find(page => page !== player);
+        const relay = pages.find(isRelay);
         const child = player.frames().find(frame => frame.url().endsWith("/player"));
         assert.deepStrictEqual(await player.evaluate(() => {
             const frame = document.querySelector("iframe");
@@ -159,7 +163,7 @@ async function checkParallel(browser, tv, origin, until) {
         }))), 15000, "Concurrent browser launch stalled");
         const pages = await shadows();
         assert.strictEqual(pages.length, 4);
-        const relays = pages.filter(p => p.url().startsWith("http://127.0.0.1/gs-shadow-"));
+        const relays = pages.filter(isRelay);
         assert.strictEqual(relays.length, 2);
         await Promise.all(relays.map(p => p.evaluate(inspectRelay)));
         const colors = () => Promise.all(relays.map(p => p.evaluate(relayColor)));
@@ -217,13 +221,13 @@ async function check(env, origin, app) {
     const args = ["--no-sandbox", "--disable-gpu", "--no-proxy-server", "--start-maximized",
         "--autoplay-policy=no-user-gesture-required", "--auto-select-desktop-capture-source=Entire screen",
         "--disable-features=WebRtcHideLocalIpsWithMdns",
-        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1", tabCaptureFlag];
+        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1", ...tabCaptureArgs];
     const menuUrl = origin + "/tv";
     if (app) args.push("--app=" + menuUrl, "--start-fullscreen");
     const browser = await puppeteer.launch({
         env, args, userDataDir: path.join(env.HOME, app ? "app" : "tab"),
         executablePath: process.env.CHROME_BIN || "/usr/bin/google-chrome", headless: false,
-        defaultViewport: null, pipe: true, ignoreDefaultArgs: app ? ["about:blank"] : []
+        defaultViewport: null, pipe: true, ignoreDefaultArgs: ["--disable-extensions", ...(app ? ["about:blank"] : [])]
     });
     let worker, stopped, monitor, failure, ready, ended;
     const send = (type, data) => worker.send({type, data});
@@ -245,7 +249,12 @@ async function check(env, origin, app) {
         await tv.waitForFunction(url => location.href === url && document.title === "Test TV" &&
             document.readyState === "complete" && document.hasFocus(), {}, menuUrl);
         const tvWindow = await active();
+        const viewport = () => tv.evaluate(() => [innerWidth, innerHeight]);
+        const beforeSharing = await viewport();
         await tv.evaluate(() => {
+            window.startingHeight = innerHeight;
+            window.minHeight = innerHeight;
+            addEventListener("resize", () => { window.minHeight = Math.min(window.minHeight, innerHeight); });
             localStorage.tv = "sample";
             document.cookie = "fixture=1; path=/";
             window.unwanted = [];
@@ -280,7 +289,7 @@ async function check(env, origin, app) {
         const shadow = (await browser.pages()).filter(page => isShadowTarget(page.target()));
         assert.strictEqual(shadow.length, 2);
         assert(!isShadowTarget(tv.target()));
-        const sender = shadow.find(page => page.url() !== origin + "/game");
+        const sender = shadow.find(isRelay);
         await sender.evaluate(() => {
             // No public ICE servers are needed for this loopback test.
             const Peer = window.RTCPeerConnection;
@@ -310,6 +319,8 @@ async function check(env, origin, app) {
                 "Shadow audio was silent");
         }
         await watch();
+        assert.deepStrictEqual(await viewport(), beforeSharing, "Chrome's tab-sharing bar covered part of the TV");
+        assert(await tv.evaluate(() => minHeight === startingHeight), "A sharing bar flashed on the TV");
         const game = shadow.find(page => page !== sender);
         for (const down of [true, false]) {
             input("buttons", {buttons: [65], down});
@@ -343,8 +354,8 @@ async function check(env, origin, app) {
         assert.strictEqual(await active(), tvWindow);
         assert.deepStrictEqual(await tv.evaluate(() => unwanted), []);
 
-        // Both autoselection flags are present. A normal screencast still
-        // has to choose the desktop while the shadow tab is streaming.
+        // A normal screencast still has to choose the desktop while the
+        // shadow tab is streaming.
         assert.strictEqual(await timeout(tv.evaluate(async () => {
             const stream = await navigator.mediaDevices.getDisplayMedia({video: {cursor: "always"}, audio: false});
             const [track] = stream.getVideoTracks();

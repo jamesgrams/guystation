@@ -191,18 +191,10 @@ async function run() {
         assert(await sender.$eval("#pip-form", el => el.scrollWidth <= el.clientWidth), "Mobile picker overflows");
         await button(sender, "Use Media");
         await button(sender, "Apply");
-        await receiver.waitForSelector(".modal-shown #pip-invite");
-        assert.deepStrictEqual(requests, [], "The receiver loaded a URL before acceptance");
+        await playing(receiver, 96);
+        assert(!await receiver.$("#pip-invite"));
         assert.deepStrictEqual(sources[0].parents, ["Shows"]);
         assert.strictEqual(sources[0].game, film.game);
-        await button(receiver, "Decline");
-        await sender.waitForFunction(() => events.some(e => e.type === "pip-ended" && e.data.reason === "declined"));
-        assert.deepStrictEqual(requests, []);
-        await receiver.waitForSelector(".dying-modal", {hidden: true});
-        await button(sender, "Apply");
-        await receiver.waitForSelector(".modal-shown #pip-invite");
-        await button(receiver, "Accept");
-        await playing(receiver, 96);
         assert(await floating(receiver));
         assert(requests.length && requests.every(url => url === "den.invalid" + mediaUrl),
             "Only the receiver should retrieve the clip using its own station URL");
@@ -225,7 +217,7 @@ async function run() {
         await button(sender, "Apply");
         await receiver.waitForFunction(() => !document.querySelector("#device-pip video").muted &&
             document.querySelector("#test-game audio").muted);
-        assert.strictEqual(sources.length, 2);
+        assert.strictEqual(sources.length, 1);
         await dismiss(sender);
         await open(sender);
         assert.strictEqual(await destination(sender), id, "Closing the controls should keep the target");
@@ -268,9 +260,6 @@ async function run() {
         await dismiss(receiver);
 
         await button(sender, "Use Browser");
-        await receiver.waitForSelector(".modal-shown #pip-invite");
-        assert.deepStrictEqual(commands, [], "Opening a Browser tab requires receiver consent");
-        await button(receiver, "Accept");
         await playing(receiver, 160);
         const launch = commands.find(command => command.type === "launch").data;
         assert.deepStrictEqual(launch.script, channel.script);
@@ -304,7 +293,7 @@ async function run() {
         await sender.waitForSelector("#device-pip", {hidden: true});
         assert.deepStrictEqual(tv, [], "Sending PiP to a browser should never change the TV");
         assert.deepStrictEqual(errors, []);
-        console.log("Device PiP passed consent, playback, controls, reconnect safety and destination isolation.");
+        console.log("Device PiP passed auto-play, playback, controls, reconnect safety and destination isolation.");
     } finally {
         if (browser) await browser.close();
         io.close();

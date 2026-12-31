@@ -69,7 +69,7 @@ function pipSource(source) {
         keys.every(key => ["system", "game", "parents"].includes(key));
 }
 
-function registerMirroring(io, {resolvePip, pipWorker}) {
+function registerMirroring(io, {resolvePip, pipWorker, isLocalGame}) {
     // Random addresses exist only while the page is connected. Never advertise
     // a Socket.IO ID, which is also used to address the TV's controller ports.
     const devices = new Map();
@@ -77,6 +77,13 @@ function registerMirroring(io, {resolvePip, pipWorker}) {
     function changed() {
         for (const peer of devices.values()) peer.socket.emit("mirror-changed");
     }
+    function publishLocalGames() {
+        const games = Array.from(devices.values()).filter(peer => peer.local)
+            .map(peer => ({...peer.local, deviceId: peer.id, deviceName: peer.name}));
+        for (const peer of devices.values()) if (peer.home) peer.socket.emit("local-games", games);
+    }
+    const valid = name => typeof name === "string" && name.length > 0 && name.length <= 1024 &&
+        name !== "." && name !== ".." && !name.includes("/") && !unsafeText.test(name);
     function peers(call) {
         return call.sender === call.receiver ? [call.sender] : [call.sender, call.receiver];
     }
@@ -144,11 +151,88 @@ function registerMirroring(io, {resolvePip, pipWorker}) {
             }
             self.name = name;
             changed();
+            if (self.local) publishLocalGames();
         });
         socket.on("mirror-list", ack => {
             if (typeof ack !== "function") return;
             ack(!self ? [] : Array.from(devices.values()).filter(peer => peer !== self)
                 .map(({id, name, call}) => ({id, name, busy: !!call})));
+        });
+        // Forward only a library path and launch mode. Each screen resolves
+        // the entry under its own player and applies its own controller setup.
+        socket.on("launch-register", capabilities => {
+            if (!self || self.launchable || self.tv === undefined) return;
+            self.launchable = true;
+            self.home = !!capabilities && capabilities.home === true;
+            changed();
+            if (self.home) publishLocalGames();
+        });
+        socket.on("local-game", item => {
+            if (!self || !self.home || self.tv) return;
+            if (item === null) {
+                if (!self.local) return;
+                self.local = null;
+            } else {
+                if (!item || typeof item !== "object") return;
+                const {system, game, parents, localId, paused} = item;
+                if (!["browser", "media"].includes(system) ||
+                    !valid(game) || !Array.isArray(parents) || parents.length > 128 || !parents.every(valid) ||
+                    typeof localId !== "string" || !/^[0-9a-f]{24}$/.test(localId) || typeof paused !== "boolean") return;
+                try { if (isLocalGame && !isLocalGame({system, game, parents})) return; }
+                catch (_) { return; }
+                self.local = {system, game, parents, localId, paused};
+            }
+            publishLocalGames();
+        });
+        socket.on("launch-list", ack => {
+            if (typeof ack !== "function") return;
+            ack(!self ? [] : Array.from(devices.values()).filter(peer => peer.launchable && peer !== self)
+                .map(peer => ({id: peer.id, name: peer.name, tv: peer.tv, home: peer.home,
+                    busy: !!(peer.launching || peer.goingHome)})));
+        });
+        // The destination decides how to leave its own viewer. A screen with an
+        // active cast can still go Home, and the sender cannot supply commands.
+        function routeHome(id, localId, ack) {
+            if (typeof ack !== "function") return;
+            const peer = devices.get(id);
+            if (!self || !self.home || !peer || !peer.home) return ack("unavailable");
+            if (localId === null ? peer === self : !peer.local || peer.local.localId !== localId) return ack("unavailable");
+            if (peer.launching || peer.goingHome) return ack("busy");
+            peer.goingHome = true;
+            changed();
+            peer.socket.timeout(15000).emit("home-on", localId, (error, result) => {
+                peer.goingHome = false;
+                changed();
+                if (error) return ack("unconfirmed");
+                ack(["home", "busy", "unavailable"].includes(result) ? result : "failed");
+            });
+        }
+        socket.on("home-on", (id, ack) => routeHome(id, null, ack));
+        socket.on("local-quit", (item, ack) => {
+            if (typeof ack !== "function") return;
+            if (!item || typeof item.localId !== "string") return ack("unavailable");
+            routeHome(item.deviceId, item.localId, ack);
+        });
+        socket.on("launch-on", (request, ack) => {
+            if (typeof ack !== "function") return;
+            const peer = request && devices.get(request.id);
+            if (!self || !peer || !peer.launchable || peer === self) return ack("unavailable");
+            const {system, game, parents, mode} = request;
+            if (!valid(system) || !valid(game) || !Array.isArray(parents) || parents.length > 128 ||
+                !parents.every(valid) || !["default", "shadow", "screencast"].includes(mode) || (peer.tv && mode !== "screencast")) {
+                return ack("unavailable");
+            }
+            // Playing a game, watching a cast or using PiP doesn't reserve the
+            // menu. Only serialize actual transitions on the same screen.
+            if (peer.launching || peer.goingHome) return ack("busy");
+            peer.launching = true;
+            changed();
+            peer.socket.timeout(60000).emit("launch-on", {system, game, parents, mode}, (error, result) => {
+                peer.launching = false;
+                changed();
+                if (error) return ack("unconfirmed");
+                ack(["started", "choice", "busy", "unavailable", "locked", "blocked", "requireQuit", "form"].includes(result) ? result : "failed");
+            });
         });
         socket.on("mirror-invite", (data, ack) => {
             if (typeof ack !== "function") return;
@@ -279,6 +363,7 @@ function registerMirroring(io, {resolvePip, pipWorker}) {
         socket.on("disconnect", () => {
             if (!self) return;
             devices.delete(self.id);
+            if (self.local) publishLocalGames();
             if (self.call) end(self.call, "disconnected");
             else changed();
         });
@@ -299,5 +384,6 @@ module.exports = function createSocketServer(server, options = {}) {
         }
     });
     registerMirroring(io, options);
+    require("./walkie")(io);
     return io;
 };

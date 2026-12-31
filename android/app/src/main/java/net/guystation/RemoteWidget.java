@@ -141,7 +141,7 @@ public final class RemoteWidget extends AppWidgetProvider {
         buttons.bind(R.id.widget_mute, "mute");
         buttons.bind(R.id.widget_louder, "volumeUp");
         buttons.bind(R.id.widget_quieter, "volumeDown");
-        boolean media = remote.id.equals(WidgetApi.MEDIA.id);
+        boolean media = WidgetApi.MEDIA.type.equals(remote.type);
         boolean roku = "roku".equals(remote.type);
         boolean frame = "frame".equals(remote.type);
         views.setViewVisibility(R.id.widget_on, media ? View.GONE : View.VISIBLE);
@@ -177,7 +177,7 @@ public final class RemoteWidget extends AppWidgetProvider {
         } else {
             buttons.icon(R.id.widget_bottom_left, "play", R.drawable.widget_play, "Play");
             buttons.icon(R.id.widget_bottom_right, "pause", R.drawable.widget_pause, "Pause");
-            if (frame) buttons.icon(R.id.widget_mode, "art", R.drawable.widget_art, "Art mode");
+            if (frame) buttons.icon(R.id.widget_mode, "toggleArt", R.drawable.widget_art, "Switch TV / Art");
             else buttons.icon(R.id.widget_mode, "menu", R.drawable.widget_menu, "Menu");
         }
         manager.updateAppWidget(id, views);

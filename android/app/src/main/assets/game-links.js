@@ -184,6 +184,12 @@
             button.onclick = () => pin(selected());
             heading.appendChild(button);
         }
+        // Current menus put pinning beside the device launch choices. Only
+        // older stations need their own long-press listener in the app.
+        if (window.deviceLaunch) {
+            window.deviceLaunch.pin = pin;
+            return;
+        }
         // Long-press in either menu view. Scrolling cancels the hold and a
         // synthetic click on release must never start the game as well.
         let held, suppressClick = false;

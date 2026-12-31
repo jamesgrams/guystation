@@ -16,7 +16,7 @@ const { createShadowSession } = require("./lib/shadow-session");
 const {createSpeedControl, configureSpeed, citraSpeedAvailable} = require("./lib/emulator-speed");
 const saveHistory = require("./lib/save-history");
 const quickResume = require("./lib/quick-resume");
-const {startShadowBrowser, isShadowTarget, tabCaptureFlag, createStationPage} = require("./lib/shadow-browser");
+const {startShadowBrowser, isShadowTarget, tabCaptureArgs, createStationPage} = require("./lib/shadow-browser");
 const {createMediaPreviews} = require("./lib/media-previews");
 const {preparePcInstaller} = require("./lib/pc-installer");
 const {createPipVideo} = require("./lib/pip-video");
@@ -48,6 +48,10 @@ const upload = multer({ dest: '/tmp/', defParamCharset: 'utf8' });
 // IO Sockets server for screen
 const server = require('http').createServer();
 const io = require('./lib/socket-server')(server, {
+    isLocalGame: ({system, game, parents}) => {
+        const entry = getGameDictEntry(system, game, parents);
+        return !!entry && entry.game === game && !entry.status && !entry.isFolder;
+    },
     resolvePip: resolveDevicePip,
     pipWorker: () => startShadowBrowser(browser)
 });
@@ -206,7 +210,6 @@ const TWITCH_API_HOST = "api.twitch.tv";
 const COVER_FILENAME = "cover.jpg";
 const USER_DATA_DIR = "../chrome";
 const STATUS_FILE = USER_DATA_DIR + SEPARATOR + "Default" + SEPARATOR + "Preferences";
-const MAX_MESSAGES_LENGTH = 100;
 // sharing prompt either starts with http://localhost or GuyStation on older chrome
 const SHARING_PROMPT = "is sharing your screen.";
 const HEADLESS_SHARING_PROMPT_TITLE = "^(http://localhost(:[0-9]+)?|localhost(:[0-9]+)?|GuyStation) is sharing your screen[.]$";
@@ -452,6 +455,7 @@ let currentSystem = null;
 let currentGame = null;
 let currentParentsString = null;
 let currentEmulator = null;
+let tvSessionId = null;
 let currentGameStart = null;
 let pendingGameLaunches = 0;
 let launchCover = null;
@@ -542,7 +546,8 @@ if( sambaIndex != -1 ) {
 const WINE_PREFIX = path.resolve(process.env.WINEPREFIX || path.join(desktopHome, ".wine"));
 const VOICE_KEYWORD_PATHS = [path.join(desktopHome, "guystation/helper/bumblebee.ppn")];
 
-let messages = [];
+const MessageHistory = require("./lib/message-files");
+const chat = new MessageHistory(path.join(desktopHome, ".local/share/guystation/messages"));
 
 let ppssppControllersMap;
 
@@ -556,11 +561,31 @@ const youtubeDial = require("./lib/youtube-dial")({
 app.use("/dial", youtubeDial.router);
 const switch2Stream = createSwitch2Stream(active => io.emit("switch2-controller-active", active), undefined, goHome);
 const tvRemoteRouter = createTvRemoteRouter(path.join(WORKING_DIR, "tv-remotes.json"),
-    () => io.emit("tv-remotes-changed"), undefined, sendMediaCommand);
+    () => io.emit("tv-remotes-changed"), undefined, sendMediaCommand, io);
 const androidRelease = require("./lib/android-release")(path.join(WORKING_DIR, "android", "build"));
 for( const router of [app, staticApp] ) router.get("/app/android", androidRelease);
 for( const router of [app, staticApp] ) router.use("/stream/switch2", switch2Stream.router);
 for( const router of [app, staticApp] ) router.use("/tv-remote", tvRemoteRouter);
+const messageFiles = chat.router(async (body, file, active) => {
+    const view = await playerView(body.playerDevice, false);
+    const player = view ? view.player : players.current;
+    if( body.playerId !== player.id ) return "The active player changed. Refresh GuyStation and try again.";
+    if( !active() ) return "Chat was cleared during the upload.";
+    return sendMessage({user: {id: body.userId, name: body.name}, content: body.content}, player, file);
+});
+for( const router of [app, staticApp] ) router.use("/message-file", messageFiles);
+for( const router of [app, staticApp] ) router.delete("/message", async (req, res) => {
+    if( req.get("X-GuyStation-Clear") !== "history" || !req.socket ) return res.sendStatus(403);
+    try {
+        const through = chat.lastId;
+        const removal = chat.clear();
+        io.emit("message-history-cleared", through);
+        await removal;
+        res.json({through});
+    } catch (err) {
+        res.status(500).json({message: "Couldn’t clear the chat history."});
+    }
+});
 
 // Middleware to allow cors from any origin
 app.use(function(req, res, next) {
@@ -740,7 +765,8 @@ app.get("/data-quick", async function(request, response) {
 
 // Check before the client opens a screencast or applies controller profiles.
 app.post("/launch/check", function(request, response) {
-    writeActionResponse(request, response, manualQuitConflict(request.body, request.view));
+    const changed = request.body.tvSessionId !== undefined && changedTVSession(request);
+    writeActionResponse(request, response, changed || manualQuitConflict(request.body, request.view));
 });
 
 // Launch a game
@@ -757,7 +783,8 @@ app.post("/launch", async function(request, response) {
             }
             const player = view ? view.player : players.current;
             // Another client may have launched a game since this browser checked.
-            let errorMessage = request.body.requireManualQuit === true && manualQuitConflict(request.body, request.view);
+            let errorMessage = request.body.tvSessionId !== undefined && changedTVSession(request);
+            if( !errorMessage && request.body.requireManualQuit === true ) errorMessage = manualQuitConflict(request.body, request.view);
             if( request.body.playerId && request.body.playerId !== player.id ) {
                 errorMessage = "The active player changed. Refresh GuyStation and try again.";
             }
@@ -830,7 +857,8 @@ app.post("/quit", async function(request, response) {
     if( ! requestLocked ) {
         requestLocked = true;
         try {
-            let errorMessage = await quitGame();
+            const changed = request.body.tvSessionId !== undefined && changedTVSession(request);
+            let errorMessage = changed || await quitGame();
             await getData(false, false, false, request.view);
             requestLocked = false;
             writeActionResponse( request, response, errorMessage );
@@ -1065,10 +1093,14 @@ app.post("/message", function(request, response) {
     writeActionResponse( request, response, errorMessage );
 });
 
-// Get all messages
+// Poll only for changes and page back through older messages on demand.
 app.get("/message", function(request, response) {
-    console.log("app serving /message (GET)");
-    writeResponse(request, response, SUCCESS, {messages: messages.map(({id, user, content}) => ({id, user, content}))});
+    response.set("Cache-Control", "private, no-store");
+    try {
+        writeResponse(request, response, SUCCESS, chat.page(request.query));
+    } catch (err) {
+        writeResponse(request, response, FAILURE, {message: "Couldn’t load chat history."}, 500);
+    }
 });
 
 // Get input for the a browser
@@ -1837,6 +1869,10 @@ function writeResponse( request, response, status, object, code, contentType ) {
     const responseObject = Object.assign({status, systems: responseSystemsDict, systemsDictHash: revision,
         systemsDictHashNoPlaytimeInfo: view ? view.menuHash : systemsDictHashNoPlaytimeInfo, fullscreenPip, ip: IP}, object);
     if( responseSystemsDict ) responseObject.player = view ? view.player : players.published || players.current;
+    // Home and Resume can change the TV's state without changing any covers.
+    if( !omitSystems && !structure.noPlaying && ["/data", "/data-quick", "/launch", "/home", "/quit", "/quick-resume", "/players"].includes(request.path) ) {
+        responseObject.tvGame = runningTVGame(view);
+    }
     response.end(JSON.stringify(responseObject));
 }
 
@@ -1879,6 +1915,7 @@ async function launchBrowser() {
     let options = {
         headless: false,
         handleSIGTERM: false,
+        pipe: true,
         defaultViewport: null,
         args: [
             '--enable-remote-extensions',
@@ -1886,7 +1923,7 @@ async function launchBrowser() {
             '--disable-infobars',
             '--start-maximized',
             '--disable-blink-features=AutomationControlled',
-            tabCaptureFlag,
+            ...tabCaptureArgs,
             // Request immediate playout for screencast viewers that support it.
             '--force-fieldtrials=WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/',
             `--auto-select-desktop-capture-source=${numMonitors > 1 ? SCREEN_ONE : ENTIRE_SCREEN}` // this has to be like this otherwise the launcher will not read the argument. It has to do with node.js processes and how they handle quotes with shell=true. 
@@ -4283,6 +4320,7 @@ async function quitGame(keepMediaPlayer = false) {
         }
         players.playing = undefined;
         currentEmulator = null;
+        tvSessionId = null;
         currentGame = null;
         currentParentsString = null;
         currentSystem = null;
@@ -4318,6 +4356,7 @@ async function blankCurrentGame() {
     currentParentsString = null;
     players.playing = undefined;
     currentEmulator = null;
+    tvSessionId = null;
     currentGameStart = null;
     needToRefocusGame = false;
     await stopUpdatePlaytime();
@@ -4423,6 +4462,34 @@ async function updateTrackPosition( system, game, parents, track, view ) {
  */
 function isBeingPlayed(system, game, parents) {
     return (currentSystem == system && currentGame == game && parents.join(SEPARATOR) == currentParentsString && currentEmulator);
+}
+
+// Track one TV session across Home/Resume, even for Browser and Media where
+// currentEmulator is a boolean. Never expose a title hidden by this profile.
+function runningTVGame(view) {
+    const catalog = view ? view.systems : systemsDict;
+    if( !currentEmulator || !currentSystem || !catalog[currentSystem] ) return null;
+    const parents = currentParentsString ? currentParentsString.split(SEPARATOR) : [];
+    let game = currentGame;
+    if( game && currentSystem === MEDIA && parents.length ) {
+        const parent = getGameDictEntry(currentSystem, parents[parents.length - 1], parents.slice(0, -1), catalog);
+        if( parent && parent.isPlaylist ) game = parents.pop();
+    }
+    const entry = game && getGameDictEntry(currentSystem, game, parents, catalog);
+    if( game && !entry ) return null;
+    if( !tvSessionId ) tvSessionId = randomBytes(16).toString("hex");
+    return {system: currentSystem, game, parents, title: entry && entry.title,
+        tvSessionId, paused: currentGameStart === null && currentEmulator.menuRequested !== false};
+}
+
+function changedTVSession(request) {
+    const current = runningTVGame(request.view);
+    const {tvSessionId, system, game, parents} = request.body;
+    if( !current || current.tvSessionId !== tvSessionId || (request.path !== "/quit" &&
+        (system !== current.system || game !== current.game || JSON.stringify(parents) !== JSON.stringify(current.parents))) ) {
+        return "The game on the TV changed. Check Running Management.";
+    }
+    return false;
 }
 
 function manualQuitConflict({system, game, parents = [], previousMediaTrack}, view) {
@@ -6596,9 +6663,7 @@ function rebootGuystation() {
 // Chat is polled every second. Serve each uploaded thumbnail separately
 // while it's referenced by the current chat history.
 function serveMessageIcon(req, res) {
-    const entry = messages.find(item => item.photo && item.user.icon === "/message-icon/" + req.params.key);
-    if( !entry ) return res.sendStatus(404);
-    res.set("Cache-Control", "private, max-age=3600").type("image/jpeg").send(Buffer.from(entry.photo, "base64"));
+    chat.icon(req.params.key, res);
 }
 
 /**
@@ -6609,25 +6674,26 @@ function serveMessageIcon(req, res) {
  * @param {string} message.user.id - The sending browser's notification ID.
  * @param {string} message.content - The content of the message.
  * @param {Object} player - The active profile on the sending device.
+ * @param {Object} [file] - A completed upload owned by the server.
  * @returns {boolean|string} An error message if there is an error, false if not.
  */
-function sendMessage(message, player) {
-    if( !message || typeof message.content !== "string" || !message.content || !message.user ||
+function sendMessage(message, player, file) {
+    if( !message || typeof message.content !== "string" || (!message.content && !file) || !message.user ||
         typeof message.user.id !== "string" || !message.user.id ) {
         return ERROR_MESSAGES.invalidMessage;
     }
     const alias = typeof message.user.name === "string" ? message.user.name.trim().slice(0, 32) : "";
     const user = {id: message.user.id, name: alias || player.name};
-    const id = messages.length ? messages[messages.length - 1].id + 1 : 0;
-    const entry = {id, user, content: message.content};
+    const entry = {user, content: message.content};
+    let photo;
     // Snapshot the sender at send time. A profile edit must not relabel earlier messages.
     if( player.icon && player.icon.startsWith("data:image/jpeg;base64,") ) {
-        entry.photo = player.icon.slice("data:image/jpeg;base64,".length);
+        photo = Buffer.from(player.icon.slice("data:image/jpeg;base64,".length), "base64");
         user.icon = "/message-icon/" + hash(player.icon);
     }
     else if( player.icon ) user.icon = player.icon;
-    messages.push(entry);
-    messages = messages.slice( -MAX_MESSAGES_LENGTH );
+    try { chat.append(entry, photo, file); }
+    catch (err) { return "Couldn’t save the message. Check the station’s free space."; }
     return false;
 }
 

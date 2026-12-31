@@ -2,7 +2,44 @@
 // allocates a controller or handles keyboard/mouse messages from a peer.
 window.screenMirror = (() => {
     "use strict";
-    let connection, call, picker;
+    let connection, call, picker, registeredName;
+    // This is a display label, never a routing address or a credential.
+    let code;
+    const newCode = () => crypto.getRandomValues(new Uint16Array(1))[0].toString(16).toUpperCase().padStart(4, "0");
+    const codeKey = () => isServer ? "guystationCastTVCode" : "guystationCastCode";
+    const validCode = value => typeof value === "string" && /^[0-9A-F]{4}$/.test(value);
+
+    function savedCode() {
+        let primary, tab;
+        try {
+            primary = localStorage.getItem(codeKey());
+            if (!validCode(primary)) {
+                primary = newCode();
+                localStorage.setItem(codeKey(), primary);
+            }
+        } catch (_) { /* Private browsing may disable persistent storage. */ }
+        try { tab = sessionStorage.getItem(codeKey()); } catch (_) {}
+        return validCode(tab) ? tab : primary || newCode();
+    }
+
+    function distinguishWindows(socket, id) {
+        if (!socket.connected || socket.id !== id) return;
+        // The directory lists connected pages in registration order. Keep
+        // the first window's code, even if another tab cloned its storage.
+        socket.emit("pip-list", screens => {
+            if (!socket.connected || socket.id !== id) return;
+            const index = screens.findIndex(screen => screen.self);
+            if (index < 1 || !screens.slice(0, index).some(screen => screen.name.endsWith(" · " + code))) return;
+            const taken = new Set(screens.map(screen => screen.name.slice(-4)));
+            do { code = newCode(); } while (taken.has(code));
+            // Reload this window with its own code without changing the
+            // default that other windows will use when the browser restarts.
+            try { sessionStorage.setItem(codeKey(), code); } catch (_) {}
+            registerName(registeredName);
+            const label = document.querySelector("#mirror-picker .device-code");
+            if (label) label.textContent = "This Device · " + code;
+        });
+    }
     const reasons = {
         busy: "That device is busy. Leave its GuyStation menu open and try again.",
         declined: "Cast declined.",
@@ -58,13 +95,30 @@ window.screenMirror = (() => {
             const saved = localStorage.getItem(isServer ? "guystationCastTVName" : "guystationCastName");
             if (saved) return saved;
         } catch (_) { /* Private browsing can disable storage. */ }
-        return isServer ? platform : platform + " · " + connection.id.slice(-4);
+        return platform;
+    }
+
+    function identify(node) {
+        node.classList.add("device-identity");
+        node.textContent = "This Device · " + (registeredName || deviceName()) + " · " + code;
+        return node;
+    }
+
+    function registerName(name) {
+        registeredName = name.slice(0, 41).trim();
+        connection.emit("mirror-register", {name: registeredName + " · " + code});
+        document.querySelectorAll(".device-identity").forEach(identify);
     }
 
     function attach(socket) {
         connection = socket;
+        if (!code) code = savedCode();
         function register() {
-            socket.emit("mirror-register", {name: deviceName()});
+            registerName(deviceName());
+            // Wait for the other connect listeners to register PiP before
+            // asking for the directory, which includes this page's position.
+            const id = socket.id;
+            Promise.resolve().then(() => distinguishWindows(socket, id));
             if (picker) picker.refresh();
             if (isServer && window.guystationYoutubeCast) {
                 try {
@@ -191,7 +245,7 @@ window.screenMirror = (() => {
         return !!picker;
     }
 
-    // Send decoded frames over the existing, consent-gated WebRTC call.
+    // Send decoded frames over the existing one-way WebRTC call.
     // The media file stays on this device. No URL, upload or file channel.
     async function prepareGallery(current, file, sound) {
         const video = file.type.startsWith("video/");
@@ -282,18 +336,19 @@ window.screenMirror = (() => {
         const form = document.createElement("div");
         form.id = "mirror-picker";
         form.appendChild(createFormTitle("Cast"));
-        const name = element(form, "label", "This Device");
+        const name = element(form, "label");
+        element(name, "span", "This Device · " + code, "device-code");
         const input = element(name, "input");
         input.type = "text";
-        input.maxLength = 48;
-        input.value = deviceName();
+        input.maxLength = 41;
+        input.value = registeredName || deviceName();
         input.onchange = () => {
             const value = input.value.trim().replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "");
-            if (!value) { input.value = deviceName(); return; }
+            if (!value) { input.value = registeredName || deviceName(); return; }
             input.value = value;
             try { localStorage.setItem(isServer ? "guystationCastTVName" : "guystationCastName", value); }
             catch (_) { /* The name still works for this connection. */ }
-            connection.emit("mirror-register", {name: value});
+            registerName(value);
         };
         const android = window.GuyStationMirror && typeof window.GuyStationMirror.postMessage === "function"
             ? window.GuyStationMirror : null;
@@ -410,9 +465,9 @@ window.screenMirror = (() => {
                 select.disabled ? "All other screens are busy." :
                 selectedFile || (gallery && gallery.token) ? "Only this file will be shared. Keep GuyStation open while casting." :
                 android && audio.checked ? "Screen sharing can include media and games from other apps. Android asks for microphone permission, but the microphone stays off. Some apps block sound." :
-                android ? "Choose what to share in Android. The other device must accept. Screen only, without sound." :
-                isServer ? "Share the TV display, including anything you open next. The other device must accept." :
-                "The other device must accept. Audio is shared when the browser supports it.";
+                android ? "Choose what to share in Android. Screen only, without sound." :
+                isServer ? "Share the TV display, including anything you open next." :
+                "Audio is shared when the browser supports it.";
         }
         share.id = "mirror-share-screen";
         target.hidden = share.hidden = !canMirror;
@@ -457,7 +512,7 @@ window.screenMirror = (() => {
     }
 
     function requestCast(current, data) {
-        current.note.textContent = "Waiting for " + current.name + " to accept…";
+        current.note.textContent = "Connecting to " + current.name + "…";
         current.timer = setTimeout(() => stop(current, "timeout"), 50000);
         connection.emit("mirror-invite", data, reply => {
             if (call !== current) {
@@ -469,7 +524,7 @@ window.screenMirror = (() => {
         });
     }
 
-    function invite({session, name}) {
+    function invite({session}) {
         // Both people may have opened Cast to check their device names.
         // Never replace an unrelated dialog or a video being watched.
         const modal = document.querySelector(".modal");
@@ -483,51 +538,39 @@ window.screenMirror = (() => {
         if (picker) picker.close();
         const current = call = {session};
         const form = current.form = document.createElement("div");
-        form.id = "mirror-invite";
-        form.appendChild(createFormTitle("Incoming Cast"));
-        element(form, "p", name + " wants to share a live video with you.");
-        const actions = element(form, "div", null, "mirror-actions");
-        button(actions, "Decline", () => stop(current, "declined")).className = "pad-cancel";
-        const accept = button(actions, "Accept", () => {
-            if (call !== current || accept.disabled) return;
-            if (gameInputActive || makingRequest) return stop(current, "busy");
-            accept.disabled = true;
-            form.textContent = "";
-            form.id = "mirror-viewer";
-            const modal = form.closest(".modal");
-            modal.classList.add("mirror-expanded");
-            const video = current.video = element(form, "video");
-            video.playsInline = video.autoplay = true;
-            const status = current.status = element(form, "p", "Connecting…");
-            const controls = element(form, "div", null, "mirror-actions");
-            const audio = current.audio = button(controls, "Mute", () => {
-                video.muted = !video.muted;
-                audio.textContent = video.muted ? "Unmute" : "Mute";
-                video.play().catch(() => {});
-            });
-            audio.hidden = true;
-            const showControls = () => {
-                form.classList.remove("idle");
-                clearTimeout(current.fade);
-                current.fade = setTimeout(() => form.classList.add("idle"), 3000);
-            };
-            form.onpointermove = form.onpointerdown = showControls;
-            video.onplaying = () => { status.hidden = true; showControls(); };
-            if (form.requestFullscreen && !document.fullscreenElement) {
-                const expand = button(controls, "Fullscreen", () => {
-                    if (document.fullscreenElement === form) document.exitFullscreen().catch(() => {});
-                    else form.requestFullscreen().catch(() => {});
-                });
-                form.onfullscreenchange = () => {
-                    expand.textContent = document.fullscreenElement === form ? "Exit Fullscreen" : "Fullscreen";
-                    showControls();
-                };
-            }
-            button(controls, "Stop", () => stop(current)).className = "pad-cancel";
-            current.timer = setTimeout(() => stop(current, "failed"), 25000);
-            connection.emit("mirror-accept", {session});
+        form.id = "mirror-viewer";
+        current.closePanel = showPanel(form, () => stop(current));
+        form.closest(".modal").classList.add("mirror-expanded");
+        const video = current.video = element(form, "video");
+        video.playsInline = video.autoplay = true;
+        const status = current.status = element(form, "p", "Connecting…");
+        const controls = element(form, "div", null, "mirror-actions");
+        const audio = current.audio = button(controls, "Mute", () => {
+            video.muted = !video.muted;
+            audio.textContent = video.muted ? "Unmute" : "Mute";
+            video.play().catch(() => {});
         });
-        current.closePanel = showPanel(form, () => stop(current, current.video ? "ended" : "declined"));
+        audio.hidden = true;
+        const showControls = () => {
+            form.classList.remove("idle");
+            clearTimeout(current.fade);
+            current.fade = setTimeout(() => form.classList.add("idle"), 3000);
+        };
+        form.onpointermove = form.onpointerdown = showControls;
+        video.onplaying = () => { status.hidden = true; showControls(); };
+        if (form.requestFullscreen && !document.fullscreenElement) {
+            const expand = button(controls, "Fullscreen", () => {
+                if (document.fullscreenElement === form) document.exitFullscreen().catch(() => {});
+                else form.requestFullscreen().catch(() => {});
+            });
+            form.onfullscreenchange = () => {
+                expand.textContent = document.fullscreenElement === form ? "Exit Fullscreen" : "Fullscreen";
+                showControls();
+            };
+        }
+        button(controls, "Stop", () => stop(current)).className = "pad-cancel";
+        current.timer = setTimeout(() => stop(current, "failed"), 25000);
+        connection.emit("mirror-accept", {session});
     }
 
     async function connect(current) {
@@ -634,5 +677,5 @@ window.screenMirror = (() => {
         if (reason && (!notify || reason === "failed" || reason === "timeout")) createToast(reasons[reason]);
     }
 
-    return {attach, open, openGallery, updateButtons, androidEvent, active: () => !!call};
+    return {attach, open, openGallery, updateButtons, androidEvent, identify, active: () => !!call};
 })();

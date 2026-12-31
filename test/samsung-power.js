@@ -24,6 +24,7 @@ async function run() {
             assert.strictEqual(req.method, "POST");
             assert.strictEqual(req.url, "/");
             assert.strictEqual(req.headers["content-type"], "application/json");
+            assert.strictEqual(req.headers.accept, "application/json");
             let body = "";
             req.on("data", chunk => { body += chunk; });
             req.on("end", () => {

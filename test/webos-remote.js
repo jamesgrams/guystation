@@ -56,8 +56,13 @@ async function run() {
     try {
         const sent = [];
         const createConnection = net.createConnection;
+        const delay = global.setTimeout;
         let attempts = 0;
         try {
+            global.setTimeout = (callback, ms) => {
+                assert.strictEqual(ms, 1000);
+                return setImmediate(callback);
+            };
             net.createConnection = ({host, port}) => {
                 assert.strictEqual(host, remote.ip);
                 const probe = new EventEmitter();
@@ -68,10 +73,16 @@ async function run() {
             };
             await webosCommand({...remote, mac: "AA:BB:CC:DD:EE:FF"}, "wake", (...args) => sent.push(args));
             assert.strictEqual(attempts, 4, "wake waits for the legacy-only TV to come online");
+            const requests = [], tryAgain = () => webosCommand({...remote, mac: "AA:BB:CC:DD:EE:FF"}, "wake",
+                (...args) => requests.push(args));
+            attempts = -8;
+            await Promise.all([tryAgain(), tryAgain()]);
+            assert.deepStrictEqual(requests, [...sent, ...sent], "Concurrent callers share both rounds for a slow TV");
             attempts = -100;
             await assert.rejects(webosCommand(remote, "wake", () => {}), /stayed offline/);
         } finally {
             net.createConnection = createConnection;
+            global.setTimeout = delay;
         }
         assert.deepStrictEqual(sent, [
             ["AA:BB:CC:DD:EE:FF", remote.ip],

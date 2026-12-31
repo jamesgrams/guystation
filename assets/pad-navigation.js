@@ -24,7 +24,14 @@ window.padNavigation = (() => {
     let owner = null, available = false, transitioning = false;
     let panel, selected, trayItem, hints, hintTimer, repeat = {};
     let editing, recording, recordTimer;
+    const holdTime = 500;
+    let padPress, keyPress;
     const keyboard = () => window.padKeyboard && padKeyboard.active();
+
+    function canHold(button) {
+        return button && button.matches && button.matches("#go-home, #quit-game") && button.closest("#functions.open") &&
+            !button.matches(":disabled, .inactive") && !makingRequest && !disableMenuControls && !gameInputActive;
+    }
 
     // EZ Config may have saved only part of a profile, or an empty one.
     // Fill unused controls per device without modifying the stored profile.
@@ -105,6 +112,7 @@ window.padNavigation = (() => {
         if( !panel ) keys = [["A", "Launch"], ["B", "Back"], ["X", "Menu"], ["Y", "Search"]];
         else if( recording ) keys = [];
         else if( editing ) keys = [["↔", "Change"], ["A", "Apply"], ["B", "Cancel"]];
+        else if( tray && canHold(selected) ) keys.push(["Hold A", selected.id === "go-home" ? "Choose Device" : "Running Management"]);
         else if( tray ) keys.push(["L/R", "Section"], ["Y", "Library"]);
         else if( adjust ) keys.push(["↔", "Change"]);
         else if( selected && selected.matches("[data-ez-button] input") ) keys.push(["X", "Clear"], ["Y", "Key"]);
@@ -161,6 +169,7 @@ window.padNavigation = (() => {
 
     function clearPanel() {
         observer.disconnect();
+        padPress = null;
         if( resize ) resize.disconnect();
         stopEditing(true);
         if( selected ) selected.classList.remove("pad-focus");
@@ -491,10 +500,26 @@ window.padNavigation = (() => {
                 return false;
             }
         }
+        // Home and Stop cannot fire on button-down. In particular, tapping
+        // Stop quits the game that a hold is meant to manage.
+        if( padPress ) {
+            const {button, key, time} = padPress;
+            if( action || selected !== button || !canHold(button) ) padPress = null;
+            else if( !down[key] || now - time >= holdTime ) {
+                padPress = null;
+                if( now - time >= holdTime ) openHeldMenuAction(button);
+                else button.click();
+                return true;
+            }
+        }
         if( !action || makingRequest ) return !!exclusive;
         owner = index;
         syncPanel();
         if( !hints ) showHints();
+        if( (action === "A" || action === "Start") && !keyboard() && canHold(selected) ) {
+            padPress = {button: selected, key: map[action].find(key => pressed[key]), time: now};
+            return true;
+        }
         navigate(action);
         return true;
     }
@@ -505,12 +530,48 @@ window.padNavigation = (() => {
     document.addEventListener("pointerdown", pointer, true);
     document.addEventListener("pointermove", pointer, true);
     document.addEventListener("wheel", pointer, true);
+    // Suppress native Enter clicks and key repeat even if a hold moves
+    // focus into a dialog before the user releases the key.
+    function cancelKeyPress() {
+        if( !keyPress ) return;
+        clearTimeout(keyPress.timer);
+        keyPress.timer = null;
+    }
+    document.addEventListener("focusout", cancelKeyPress);
+    window.addEventListener("blur", () => {
+        cancelKeyPress();
+        padPress = null;
+    });
     document.addEventListener("keydown", event => {
+        if( (event.key === "Enter" || event.key === " ") &&
+            ((event.repeat && keyPress && keyPress.key === event.key) || canHold(event.target)) ) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            if( event.repeat ) return;
+            pointer();
+            cancelKeyPress();
+            const button = event.target;
+            keyPress = {key: event.key, button, timer: setTimeout(() => {
+                keyPress.timer = null;
+                if( document.activeElement === button && canHold(button) ) openHeldMenuAction(button);
+            }, holdTime)};
+            return;
+        }
+        cancelKeyPress();
         if( event.key === "Escape" && panel && !recording && !keyboard() ) {
             event.preventDefault();
             event.stopImmediatePropagation();
             if( !event.repeat && !makingRequest ) navigate("B");
         } else pointer();
+    }, true);
+    document.addEventListener("keyup", event => {
+        if( !keyPress || event.key !== keyPress.key ) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        const {button, timer} = keyPress;
+        clearTimeout(timer);
+        keyPress = null;
+        if( timer && document.activeElement === button && canHold(button) ) button.click();
     }, true);
     window.addEventListener("resize", () => { if( panel ) highlight(selected); });
     return {bindings, poll, handle, changed, rememberParent, confirmAction, consumed: (index, key) => activators.get(index) === key};

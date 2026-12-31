@@ -20,6 +20,7 @@ const manifest = {
 const unavailable = "Cannot reach the LG TV. Check its power, IP address and LG Connect Apps setting.";
 const pairAgain = "Pair this remote again and accept the prompt on the LG TV.";
 const inputs = new Map();
+const waking = new Map();
 
 function openSocket(url) {
     return new Promise((resolve, reject) => {
@@ -144,19 +145,31 @@ function lgPortReady(ip, port) {
     });
 }
 
+async function wakeWebOS(ip, mac, wake) {
+    await wake(mac, ip);
+    for( let attempt = 0; attempt < 12; attempt++ ) {
+        if( attempt ) await new Promise(resolve => setTimeout(resolve, 1000));
+        const ready = await Promise.all([3001, 3000].map(port => lgPortReady(ip, port)));
+        if( ready.some(Boolean) ) return {};
+        // A late round covers sleeping Wi-Fi adapters and TVs that are
+        // still entering standby when the first few packets arrive.
+        if( attempt === 0 || attempt === 4 ) {
+            if( attempt ) await wake(mac, ip);
+            await wake(mac, ip, "direct");
+        }
+    }
+    throw new Error("The LG TV stayed offline. Check Turn On via Wi-Fi under Mobile TV On or TV On With Mobile, and verify the TV’s MAC address.");
+}
+
 async function webosCommand(remote, action, wake) {
     const {ip, key, mac} = remote;
     if( action === "wake" ) {
-        await wake(mac, ip);
-        for( let attempt = 0; attempt < 7; attempt++ ) {
-            if( attempt ) await new Promise(resolve => setTimeout(resolve, 1000));
-            const ready = await Promise.all([3001, 3000].map(port => lgPortReady(ip, port)));
-            if( ready.some(Boolean) ) return {};
-            // Some Wi-Fi access points or sleeping TVs drop broadcasts. Only
-            // run the direct wake helper when webOS is actually unreachable.
-            if( !attempt ) await wake(mac, ip, "direct");
+        // A controller and a phone can request wake at the same time.
+        const target = ip + ":" + mac;
+        if( !waking.has(target) ) {
+            waking.set(target, wakeWebOS(ip, mac, wake).finally(() => waking.delete(target)));
         }
-        throw new Error("The LG TV stayed offline. Check Turn On via Wi-Fi under Mobile TV On or TV On With Mobile, and verify the TV’s MAC address.");
+        return waking.get(target);
     }
     const pairing = action === "pair";
     if( !pairing && !key ) throw new Error(pairAgain);

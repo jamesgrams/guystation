@@ -13,7 +13,7 @@ async function call(ip, method, params) {
     const body = JSON.stringify({jsonrpc: "2.0", id: 1, method, params});
     let reply;
     try {
-        const data = await request(ip, 1516, "/", body, {"Content-Type": "application/json"}, pairing ? 55000 : 3000);
+        const data = await request(ip, 1516, "/", body, {Accept: "application/json", "Content-Type": "application/json"}, pairing ? 55000 : 3000);
         reply = JSON.parse(data);
     } catch(err) {
         if( pairing ) throw new Error(pairHelp);
@@ -50,4 +50,15 @@ async function controlPower(ip, token, power) {
     return result.power;
 }
 
-module.exports = {pairPower, controlPower};
+// On supported Frames use the same paired service for both power and
+// Art Mode. Connecting to the Art app during startup can open its gallery.
+async function resumeTV(ip, token) {
+    const params = {AccessToken: token};
+    const result = await call(ip, "artModeControl", params);
+    if( result && result.artMode === "artModeOff" ) return;
+    if( !result || result.artMode !== "artModeOn" ) throw new Error(invalidReply);
+    const updated = await call(ip, "artModeControl", {...params, artMode: "artModeOff"});
+    if( !updated || updated.artMode !== "artModeOff" ) throw new Error(invalidReply);
+}
+
+module.exports = {pairPower, controlPower, resumeTV};

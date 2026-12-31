@@ -16,20 +16,21 @@ function timeout(task, ms, message) {
 
 // Run on the capture page only. A Browser shadow shares the station's Chrome
 // process, so it must verify its exact tab before it can offer any tracks.
-async function captureShadow(tabHandle) {
+async function captureShadow(tabId) {
     const video = {frameRate: {ideal: 60}, cursor: "always"};
     let stream;
-    if (tabHandle) {
-        const controller = new CaptureController();
-        controller.setFocusBehavior("no-focus-change");
-        stream = await navigator.mediaDevices.getDisplayMedia({
-            controller, video: {...video, displaySurface: "browser"}, audio: {suppressLocalAudioPlayback: true},
-            monitorTypeSurfaces: "exclude", selfBrowserSurface: "exclude", surfaceSwitching: "exclude"
+    if (tabId !== undefined) {
+        if (!Number.isInteger(tabId) || tabId < 0) throw new Error("Missing Shadow Browser tab.");
+        // tabCapture routes the tab's sound to the stream instead of the TV.
+        // Never fall back to capturing the TV when this request fails.
+        const streamId = await chrome.tabCapture.getMediaStreamId({targetTabId: tabId});
+        const source = {chromeMediaSource: "tab", chromeMediaSourceId: streamId};
+        stream = await navigator.mediaDevices.getUserMedia({
+            video: {mandatory: {...source, minWidth: 1280, maxWidth: 1280,
+                minHeight: 720, maxHeight: 720, maxFrameRate: 60}},
+            audio: {mandatory: source}
         });
-        const [track] = stream.getVideoTracks(), [audio] = stream.getAudioTracks();
-        const handle = track.getCaptureHandle && track.getCaptureHandle();
-        if (track.getSettings().displaySurface !== "browser" || !handle || handle.handle !== tabHandle ||
-            !audio || !audio.getSettings().suppressLocalAudioPlayback) {
+        if (!stream.getVideoTracks().length || !stream.getAudioTracks().length) {
             stream.getTracks().forEach(t => t.stop());
             throw new Error("Could not isolate the Shadow Launch tab and its sound.");
         }
