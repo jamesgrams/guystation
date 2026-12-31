@@ -271,13 +271,13 @@ window.deviceLaunch = (() => {
             }
             const item = select.selectedOptions[0];
             const tv = !!(item && item.dataset.tv);
-            regular.textContent = tv ? "Launch on TV" : "Screencast";
+            regular.textContent = tv ? "Launch on GuyStation" : "Screencast";
             normal.hidden = tv;
             normal.disabled = !select.value;
             shadow.hidden = tv || !canShadow(target.system, entry);
             shadow.disabled = !select.value;
             note.textContent = !select.value ? "Open GuyStation on another screen and choose it here." :
-                tv ? "Uses the player and controls set on the TV." :
+                tv ? "Uses the player and controls set on GuyStation." :
                 "Uses that screen’s player and controls. “Use Device Launch” honors Remote Mode and Shadow Mode on that screen.";
         }
         function update(devices) {

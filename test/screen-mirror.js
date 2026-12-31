@@ -29,6 +29,7 @@ async function run() {
         }
         await page.evaluate(tv => {
             isServer = tv;
+            if (tv) localStorage.guystationCastTVName = "GuyStation TV";
             socket = io.connect();
             screenMirror.attach(socket);
             document.querySelector("#cast-screen").onclick = () => screenMirror.open();
@@ -279,7 +280,7 @@ async function run() {
         const receiver = await device(true);
         const tvLabel = await receiver.evaluate(() => screenMirror.identify(document.createElement("small"))
             .textContent.replace("This Device · ", ""));
-        assert.match(tvLabel, /^GuyStation TV · [0-9A-F]{4}$/);
+        assert.match(tvLabel, /^GuyStation · [0-9A-F]{4}$/);
         await sender.waitForFunction(name => document.querySelector("#mirror-destination").textContent === name, {}, tvLabel);
         await sender.evaluate(() => {
             const field = document.querySelector("#mirror-picker input");

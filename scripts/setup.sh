@@ -141,7 +141,7 @@ fi
 
 
 # Install window management and virtual desktop dependencies
-sudo apt-get -y install wmctrl xvfb xauth x11-utils x11-xserver-utils libxext-dev libxcomposite-dev openbox libgl1-mesa-dri dbus pulseaudio pulseaudio-utils bubblewrap
+sudo apt-get -y install wmctrl xvfb xserver-xephyr xauth x11-utils x11-xserver-utils libxext-dev libxcomposite-dev openbox libgl1-mesa-dri dbus pulseaudio pulseaudio-utils bubblewrap
 
 # Return to the home directory
 cd ~
@@ -259,6 +259,7 @@ rm ./libfaudio0_19.07-0~bionic_amd64.deb
 rm ./libfaudio0_19.07-0~bionic_i386.deb
 sudo apt install -y --install-recommends winehq-stable
 sudo apt install -y --no-install-recommends fluidsynth timgm6mb-soundfont
+sudo apt install -y --no-install-recommends libsdl2-dev libxtst-dev libxfixes-dev gcc-mingw-w64-i686 patch xz-utils
 # Keep existing games, saves and Wine settings when re-running setup.
 sudo mkdir -p "$HOME/.wine"
 
@@ -274,7 +275,8 @@ sudo npm install -g npm@6.14.18
 # install the necessary modules for guystation
 cd guystation
 npm install
-sh scripts/install-shadow-graphics.sh || echo "VirtualGL unavailable. Shadow Launch will use software rendering." >&2
+sh scripts/install-shadow-graphics.sh || echo "VirtualGL installation incomplete. Private displays can still use software rendering." >&2
+sh scripts/install-wine-legacy.sh || echo "Some Win16 games need the optional Wine display and audio modules." >&2
 cd ..
 
 # install google chrome so we can watch video in the browser

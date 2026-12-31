@@ -244,6 +244,7 @@ async function run() {
         };
         await open(sender);
         assert.strictEqual(await destination(sender), "tv");
+        assert.strictEqual(await sender.$eval("#pip-destination", el => el.selectedOptions[0].text), "GuyStation");
         const id = await choose(sender, "Den");
         assert(await sender.$eval("#pip-destination", el => [...el.options].some(o => o.textContent.includes("This Device"))));
         assert(await sender.$eval("#pip-form", el => el.scrollWidth <= el.clientWidth), "Mobile picker overflows");

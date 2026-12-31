@@ -13,6 +13,7 @@ const fsExtra = require('fs-extra');
 const { findLaunchRom, selectSaveLink, readMetadataFile, updateMetadataFile, emulatorArguments,
     restoreCitraMetadata, ensureVbamSaveOverrides } = require("./lib/game-files");
 const { createShadowSession } = require("./lib/shadow-session");
+const {graphicsCommand} = require("./lib/shadow-desktop");
 const {createSpeedControl, configureSpeed, citraSpeedAvailable} = require("./lib/emulator-speed");
 const saveHistory = require("./lib/save-history");
 const quickResume = require("./lib/quick-resume");
@@ -20,8 +21,8 @@ const {startShadowBrowser, isShadowTarget, tabCaptureArgs, createStationPage} = 
 const {createMediaPreviews} = require("./lib/media-previews");
 const {preparePcInstaller, signalWineGames, wineDisplayArgs} = require("./lib/pc-installer");
 const {startWineMidi} = require("./lib/pc-audio");
-const {createDiscImporter, interrupted: interruptedDisc, message: discMessage} = require("./lib/disc-import");
-const {attachWindowsDisc, installerEnvironment} = require("./lib/disc-windows");
+const {createDiscImporter, rollbackDisc, interrupted: interruptedDisc, message: discMessage} = require("./lib/disc-import");
+const {prepareWindowsDisc, startDiscDesktop, installerEnvironment} = require("./lib/disc-windows");
 const {createPipVideo} = require("./lib/pip-video");
 const {createSwitch2Stream} = require("./lib/switch2-stream");
 const {createTvRemoteRouter, controlBrowserMedia, navigationKeys, remoteGameKeyArgs, remotePointerWindow} = require("./lib/tv-remotes");
@@ -660,7 +661,7 @@ app.use(async (req, res, next) => {
             if( device || !players.playing || !currentEmulator || currentSystem !== MEDIA ||
                 body.playerId !== players.playing.player.id || body.system !== MEDIA ||
                 !["/launch", "/launch/check", "/media/track", "/media/timestamp"].includes(req.path) ) {
-                return writeActionResponse(req, res, "The TV playback session changed.");
+                return writeActionResponse(req, res, "The playback session on GuyStation changed.");
             }
             req.view = players.playing;
             req.tvPlayback = true;
@@ -690,7 +691,7 @@ app.post("/players", async (req, res) => {
     if( requestLocked ) return writeLockedResponse(req, res);
     const device = req.query.playerDevice;
     if( !device && (currentEmulator || pendingGameLaunches) && ["switch", "create"].includes(req.body.action) ) {
-        return writeActionResponse(req, res, "Quit the TV game before changing the TV player.");
+        return writeActionResponse(req, res, "Quit the game on GuyStation before switching players.");
     }
     requestLocked = true;
     try {
@@ -1080,30 +1081,46 @@ app.get("/disc", async (req, res) => {
 });
 
 async function addDiscGame(request) {
-    const {system, game, parents, disc, isFolder, isPlaylist, file} = request.body;
+    const {system, game, parents, disc, isFolder, isPlaylist, file, romCandidate, oldSystem, oldGame, oldParents} = request.body;
+    const replace = request.method === "PUT";
+    const title = replace ? oldGame : game;
     const catalog = request.view ? request.view.systems : systemsDict;
-    if( request.method !== "POST" || request.file || file || isFolder || isPlaylist ||
-        ![SYSTEM_PC, MEDIA].includes(system) || !catalog[system] ) return "Choose a disc in Add Game under Windows or Media.";
+    if( (!replace && request.method !== "POST") || request.file || file || romCandidate || isFolder || isPlaylist ||
+        ![SYSTEM_PC, MEDIA].includes(system) || !catalog[system] ) return "Choose a disc for a Windows game or Media item.";
     let selection, folders;
     try {
         selection = JSON.parse(disc);
         folders = JSON.parse(parents);
+        if( replace && (oldSystem !== system || (game && game !== oldGame) ||
+            JSON.stringify(JSON.parse(oldParents)) !== JSON.stringify(folders)) ) {
+            return "Rename or move the game separately from replacing its disc.";
+        }
     } catch(err) { return "Choose a valid disc and folder."; }
     const validName = name => typeof name === "string" && name.trim() && !/[\\/\0]/.test(name) &&
         name !== "." && name !== ".." && !Object.prototype.hasOwnProperty.call(Object.prototype, name);
-    if( !validName(game) ) return "Enter a valid game or track name.";
+    if( !validName(title) ) return "Enter a valid game or track name.";
     if( !Array.isArray(folders) || !folders.every(validName) ) return ERROR_MESSAGES.invalidParents;
-    if( sambaOn ) return (await storageDiscRequest(request, {system, game, parents, disc})).error;
     for( let i = 0; i < folders.length; i++ ) {
         const parent = getGameDictEntry(system, folders[i], folders.slice(0, i), catalog);
         if( !parent || !parent.isFolder ) return ERROR_MESSAGES.invalidParents;
     }
-    if( getGameDictEntry(system, game, folders, catalog) ) return ERROR_MESSAGES.gameAlreadyExists;
-    const directory = generateGameDir(system, game, folders);
+    const entry = getGameDictEntry(system, title, folders, catalog);
+    if( replace ) {
+        if( !entry || entry.isFolder || entry.isPlaylist ) return "Select an existing game or track to update.";
+        if( hasPendingDownload(entry) ) return ERROR_MESSAGES.romNotYetDownloaded;
+        if( isBeingPlayed(system, title, folders) ) return ERROR_MESSAGES.gameBeingPlayed;
+        if( system === MEDIA && hasSymlinksBeingPlayed(system, title, folders, catalog) ) return ERROR_MESSAGES.symlinkToItemBeingPlayed;
+    } else if( entry ) return ERROR_MESSAGES.gameAlreadyExists;
+    if( sambaOn ) {
+        const fields = {system, game, parents, disc};
+        if( replace ) Object.assign(fields, {oldSystem, oldGame, oldParents});
+        return (await storageDiscRequest(request, fields)).error;
+    }
+    const directory = generateGameDir(system, title, folders);
     try {
         const root = await fsExtra.realpath(generateGamesDir(system));
         if( await fsExtra.realpath(path.dirname(directory)) !== path.join(root, ...folders) ) return ERROR_MESSAGES.invalidParents;
-        await discImports.start(system, selection, directory);
+        await discImports.start(system, selection, directory, {replace});
         return false;
     } catch(err) { return err.code === "EEXIST" ? ERROR_MESSAGES.gameAlreadyExists : discMessage(err); }
 }
@@ -2073,7 +2090,9 @@ async function launchBrowser() {
     });
 
     if( !dedicatedMenuWindow ) await menuPage.goto(menuUrl.href);
-    await menuPage.keyboard.press("Tab");
+    // Chrome needs an initial user gesture. F13 has no menu action and,
+    // unlike Tab, leaves Enter free to launch the highlighted game.
+    await menuPage.keyboard.press("F13");
 
     browser.on("targetdestroyed", async target => {
         if( stoppingGuystation || isShadowTarget(target) || (target.type() !== "page" && target.type() !== "other") ) return;
@@ -3031,8 +3050,18 @@ async function getData( startup, noPlaying, nonessential, view ) {
             return null;
         });
     }
+    // Only the storage station receives progress callbacks. Keep polling
+    // a shared transfer through completion, even during a screencast.
+    function pendingTransfer(folder) {
+        for( const name in folder.games ) {
+            const item = folder.games[name];
+            if( item.status === "downloading" || (item.games && pendingTransfer(item)) ) return true;
+        }
+        return false;
+    }
     if( nonessential && clientSocketIds.length && !catalogPreviewsChanged && !(view && view.stale) &&
-        (view ? view.steamRevision : steamCatalogRevision) !== undefined ) {
+        (view ? view.steamRevision : steamCatalogRevision) !== undefined &&
+        !(sambaOn && Object.values(view ? view.systems : systemsDict).some(pendingTransfer)) ) {
         const installedSteam = await scanSteam();
         const previous = view ? view.systems : systemsDict;
         if( JSON.stringify(installedSteam) === (view ? view.steamRevision : steamCatalogRevision) ) return previous;
@@ -3084,6 +3113,8 @@ async function getData( startup, noPlaying, nonessential, view ) {
             deleteKeyRecursive(systemsDictNoPlaytimeInfo[system].games, "lastLaunched");
             deleteKeyRecursive(systemsDictNoPlaytimeInfo[system].games, "seconds");
             deleteKeyRecursive(systemsDictNoPlaytimeInfo[system].games, "track");
+            // Redraw the wheel without a “Changes detected” toast at each step.
+            deleteKeyRecursive(systemsDictNoPlaytimeInfo[system].games, "percent");
         }
         const menuHash = hash([profile, systemsDictNoPlaytimeInfo]);
         const snapshot = {player: profile, systems: newSystemsDict, hash: revision, menuHash, stale: false,
@@ -3272,16 +3303,16 @@ async function generateGames(system, games, parents=[], startup, noPlaying, view
                 }
             }
             gameData.rom = metadataFileContents.rom;
-            if( system === SYSTEM_PC && metadataFileContents.wineUseDesktopSize === true ) gameData.wineUseDesktopSize = true;
+            if( system === SYSTEM_PC && typeof metadataFileContents.wineUseDesktopSize === "boolean" ) {
+                gameData.wineUseDesktopSize = metadataFileContents.wineUseDesktopSize;
+            }
             if( system === SYSTEM_PC && Number.isInteger(metadataFileContents.wineAudioLatencyMs) &&
                 metadataFileContents.wineAudioLatencyMs >= 10 && metadataFileContents.wineAudioLatencyMs <= 200 ) {
                 gameData.wineAudioLatencyMs = metadataFileContents.wineAudioLatencyMs;
             }
             if( metadataFileContents.disc ) gameData.disc = metadataFileContents.disc;
-            if( metadataFileContents.discImport ) {
-                gameData.discImport = true;
-                if( metadataFileContents.discError ) gameData.discError = metadataFileContents.discError;
-            }
+            if( metadataFileContents.discImport ) gameData.discImport = true;
+            if( metadataFileContents.discError ) gameData.discError = metadataFileContents.discError;
             gameData.installer = metadataFileContents.installer;
             gameData.romCandidates = metadataFileContents.romCandidates;
             gameData.isPlaylist = metadataFileContents.isPlaylist;
@@ -3328,15 +3359,23 @@ async function generateGames(system, games, parents=[], startup, noPlaying, view
             // this will only ever be for a real game - only things we want to save will be at this point
             if( startup && !sambaOn && gameData.status == STATUS_DOWNLOADING ) {
                 // A replacement leaves the old ROM in place until the new file is complete.
-                const restored = gameData.rom && await fsExtra.pathExists(generateRomLocation(system, game, gameData.rom, curParents));
+                let restored;
+                try {
+                    if( gameData.discImport ) await rollbackDisc(gameDir, metadataFileContents.discImport);
+                    restored = await findLaunchRom(gameData, name => launchRomLocation(system, game, name, curParents));
+                } catch(err) {
+                    console.warn("Could not recover the interrupted transfer in", gameDir, err.message);
+                }
                 if( restored ) delete gameData.status;
                 else gameData.status = STATUS_ROM_FAILED;
                 delete gameData.percent;
                 const recovery = {status: gameData.status || null, percent: null};
                 if( gameData.discImport ) {
                     recovery.discError = gameData.discError = interruptedDisc;
-                    const token = metadataFileContents.discImport;
-                    if( /^[a-f0-9]{32}$/.test(token) ) await fsExtra.remove(path.join(gameDir, ".guystation-disc-" + token));
+                    if( restored ) {
+                        recovery.discImport = null;
+                        delete gameData.discImport;
+                    }
                 }
                 await updateGameMetaData(system, game, curParents, recovery);
             }
@@ -3913,7 +3952,7 @@ async function launchGame(system, game, restart, parents = [], dontSaveResolutio
     if( player.blocked.includes(system) ) return "This system is blocked for the current player.";
     if( currentEmulator && (players.playing || view) && isBeingPlayed(system, game, parents) &&
         (players.playing ? players.playing.player : players.current).id !== player.id ) {
-        return "Another player has this game open on the TV. Quit it before starting your own save.";
+        return "Another player has this game open on GuyStation. Quit it before starting your own save.";
     }
     const unavailable = shadowLaunch.conflict(system);
     if( unavailable ) return unavailable;
@@ -4035,10 +4074,11 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
         }
         properEmulatorResolution = null;
 
+        let discLaunch;
         if( gameDictEntry && gameDictEntry.disc && system === SYSTEM_PC ) {
             try {
-                await attachWindowsDisc({prefix: WINE_PREFIX, directory: generateGameDir(system, game, parents),
-                    disc: gameDictEntry.disc});
+                discLaunch = await prepareWindowsDisc({prefix: WINE_PREFIX, directory: generateGameDir(system, game, parents),
+                    entry: gameDictEntry, rom: launchRom});
             } catch(err) { return err.userMessage || "Could not attach the saved CD in Wine. Check the game files and Wine settings."; }
         }
 
@@ -4093,10 +4133,10 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
             generateScreenshotsDir(system, game, CURRENT_SAVE_DIR, parents, view));
 
         let env = process.env;
+        if( system === SYSTEM_PC ) env = discLaunch ? discLaunch.env : {...env, WINEPREFIX: WINE_PREFIX};
         if( system === SYSTEM_DOS || (system === SYSTEM_PC && !noGame) ) {
             env = { ...env, GUYSTATION_GAME_WINDOW: process.pid + "-" + Date.now() };
         }
-        if( system === SYSTEM_PC ) env = {...env, WINEPREFIX: WINE_PREFIX};
         if( system === SYSTEM_DOS ) {
             // Let the window manager fullscreen DOSBox. SDL 1.2's native fullscreen takes
             // an exclusive keyboard and mouse grab, including when the game regains focus.
@@ -4141,7 +4181,7 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
         }
         // Stage controls after quitting the previous game, including its final
         // config writes. A refocus never touches the running game's bindings.
-        let restoreControls, resumeSession, speedPlan, midi;
+        let restoreControls, resumeSession, speedPlan, midi, discDesktop;
         try {
             if( !noGame && system === SYSTEM_DOS && path.basename(command) === "dosbox" ) speedPlan = configureSpeed(system, "").plan;
             if( catalog[system].config ) {
@@ -4180,11 +4220,29 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
             }
             const options = {detached: true, stdio: 'ignore', env};
             if( system === SYSTEM_PC ) {
-                if( launchRom ) arguments.push(...wineDisplayArgs(gameDictEntry, launchRom, properResolution));
-                if( gameDictEntry && gameDictEntry.wineAudioLatencyMs && !env.PULSE_LATENCY_MSEC ) {
-                    options.env = {...env, PULSE_LATENCY_MSEC: String(gameDictEntry.wineAudioLatencyMs)};
+                if( discLaunch && discLaunch.dataPath ) arguments.push(discLaunch.dataPath);
+                const settings = discLaunch ? discLaunch.settings : gameDictEntry;
+                if( launchRom ) arguments.push(...wineDisplayArgs(settings, launchRom, properResolution));
+                if( settings && settings.wineAudioLatencyMs && !env.PULSE_LATENCY_MSEC ) {
+                    options.env = {...env, PULSE_LATENCY_MSEC: String(settings.wineAudioLatencyMs)};
                 }
                 if( gameDictEntry && gameDictEntry.disc ) options.env = await installerEnvironment(launchRom, options.env);
+                if( discLaunch && discLaunch.desktop ) {
+                    // Older installations may not yet have Xephyr. Wine can
+                    // still run directly on displays that accept the mode.
+                    discDesktop = await startDiscDesktop(options.env, pulseMuteOptions().env, discLaunch.indexed).catch(err =>
+                        console.warn("PC compatibility display unavailable:", err.message));
+                    if( !discDesktop && discLaunch.indexed ) {
+                        stopLaunchCover();
+                        if( restoreControls ) await restoreControls();
+                        return "Couldn't open a 256-color display. Check that Xvfb and Openbox are installed on GuyStation.";
+                    }
+                    if( discDesktop ) {
+                        options.env = discDesktop.env;
+                        if( !discLaunch.indexed ) command = await graphicsCommand(system, command, arguments, options.env,
+                            path.resolve("node_modules/.guystation/virtualgl"));
+                    }
+                }
                 if( pcInstaller ) pcInstaller.stop();
                 pcInstaller = null;
                 // Installers often open additional files relative to their working directory.
@@ -4196,13 +4254,14 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
                 if( gameDictEntry && (!gameDictEntry.installer || launchRom.name === gameDictEntry.installer) ) {
                     // Take the snapshot before spawning. A fast installer may finish before the first poll.
                     pcInstaller = await preparePcInstaller({
-                        prefix: WINE_PREFIX, game, entry: gameDictEntry,
+                        prefix: env.WINEPREFIX, game, entry: gameDictEntry,
                         filename: generateGameMetaDataLocation(system, game, parents),
                         interval: WATCH_FOLDERS_INTERVAL, refresh: () => getData()
                     }).catch(err => console.warn("Couldn't monitor this Wine installation:", err.message));
                 }
             }
             currentEmulator = proc.spawn(command, arguments, options);
+            if( discDesktop ) currentEmulator.once("close", discDesktop.stop);
             if( system === SYSTEM_PC && !noGame ) {
                 // Wine's /wait launcher and the actual game have separate PIDs.
                 currentEmulator.signalWine = signal => {
@@ -4233,6 +4292,7 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
                 currentEmulator.once("close", () => resumeSession.close().catch(console.error));
             }
         } catch(err) {
+            if( discDesktop ) discDesktop.stop();
             if( midi ) midi.stop();
             if( resumeSession ) await resumeSession.close();
             if( restoreControls ) await restoreControls();
@@ -4633,7 +4693,7 @@ function changedTVSession(request) {
     const {tvSessionId, system, game, parents} = request.body;
     if( !current || current.tvSessionId !== tvSessionId || (request.path !== "/quit" &&
         (system !== current.system || game !== current.game || JSON.stringify(parents) !== JSON.stringify(current.parents))) ) {
-        return "The game on the TV changed. Check Running Management.";
+        return "The game on GuyStation changed. Check Running Management.";
     }
     return false;
 }

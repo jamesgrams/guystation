@@ -1550,6 +1550,15 @@ async function run() {
         await page.keyboard.press("ArrowUp");
         await checkFocusedShelf("browser");
         assert.deepStrictEqual(await shelfAppearance("browser", "Bookmark"), browserFocus);
+        // Both games fit on one shelf. A fresh swipe can still select the
+        // opposite end, without requiring any browser scroll events.
+        const shortTrack = scope("browser") + " .bookshelf-track";
+        assert(await page.$eval(shortTrack, el => el.scrollWidth === el.clientWidth));
+        const shortPoint = await centerPoint(shortTrack);
+        await wheel(shortPoint, -90, 0);
+        await checkCoverSnap(card("browser", encodeURIComponent(longTitle)));
+        await wheel(shortPoint, 90, 0);
+        await checkCoverSnap(bookmark);
         // A sideways flick over an empty shelf cannot displace it vertically.
         await page.keyboard.press("ArrowDown");
         await checkFocusedShelf("gba");
@@ -1597,6 +1606,14 @@ async function run() {
         await wheel(trackPoint, 1200, 20);
         await checkCoverSnap(card("nes", "Paper"));
         await wheel(trackPoint, -1200, 20);
+        await checkCoverSnap(card("nes", "Atlas"));
+        // Overshoot from an ordinary fling stops at the edge. A fresh outward
+        // trackpad gesture wraps once, including when its tail is diagonal.
+        await page.waitForFunction(selector => !document.querySelector(selector).shelfScroll, {}, nesTrack);
+        for (const dx of [-14, -18, -17, -12, -7, -3, -1]) await wheel(trackPoint, dx, 2);
+        await checkCoverSnap(card("nes", "Paper"));
+        await page.waitForFunction(selector => !document.querySelector(selector).shelfScroll, {}, nesTrack);
+        await wheel(trackPoint, 110, 0);
         await checkCoverSnap(card("nes", "Atlas"));
         await checkFocusedShelf("nes");
         assert.strictEqual(await page.$eval("#systems", root => root.scrollTop), beforeOverscroll);
@@ -2169,8 +2186,22 @@ async function run() {
         const horizontalStart = await centerPoint(nesTrack);
         for (let i = swipeGames.indexOf((await selected())[1]); i > 0; i--) await page.keyboard.press("ArrowLeft");
         await checkCoverSnap(card("nes", encodeURIComponent(swipeGames[0])));
-        // The row follows a held finger while the selection stays on the original cover.
         const start = {x: 350, y: horizontalStart.y};
+        const back = {x: 40, y: horizontalStart.y};
+        await page.waitForFunction(selector => !document.querySelector(selector).shelfScroll, {}, nesTrack);
+        await swipe(back, 35, 1);
+        assert.deepStrictEqual(await selected(), ["nes", swipeGames[0]], "An edge nudge must not wrap");
+        await input.send("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [back]});
+        await input.send("Input.dispatchTouchEvent", {type: "touchMove", touchPoints: [horizontalStart]});
+        await input.send("Input.dispatchTouchEvent", {type: "touchCancel", touchPoints: []});
+        assert.deepStrictEqual(await selected(), ["nes", swipeGames[0]], "A cancelled gesture must not wrap");
+        await swipe(back, 290, -2);
+        await checkCoverSnap(card("nes", encodeURIComponent(swipeGames[swipeGames.length - 1])));
+        await page.waitForFunction(selector => !document.querySelector(selector).shelfScroll, {}, nesTrack);
+        await swipe(start, -280, 1);
+        await checkCoverSnap(card("nes", encodeURIComponent(swipeGames[0])));
+        assert.strictEqual(launches.length, checkedLaunches);
+        // The row follows a held finger while the selection stays on the original cover.
         await input.send("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [start]});
         for (const distance of [45, 95, 150, 210]) {
             await input.send("Input.dispatchTouchEvent", {type: "touchMove", touchPoints: [{x: start.x - distance, y: start.y}]});

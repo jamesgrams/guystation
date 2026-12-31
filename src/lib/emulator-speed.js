@@ -153,15 +153,18 @@ function classicSpeed(system, values, shadow, aux = {}) {
         const previous = pad.Speed === undefined ? (player === 1 ? "SPACE" : "") : pad.Speed;
         if (!usesF12(previous)) pad.Speed = previous ? previous + ",F12" : "F12";
         values["Joypad/" + player] = pad;
-        // VBA-M's SDL output still waits on its audio queue when turbo just
-        // skips frames. Use the emulator's speed throttle so the game advances.
-        if (values.Sound && values.Sound.AudioAPI === "sdl_audio") {
+        // Frame-skip-only turbo can stall on SDL or run unbounded on OpenAL.
+        // Use the emulator clock and render one frame per two at 2x speed.
+        if (values.Sound && ["sdl_audio", "openal"].includes(values.Sound.AudioAPI)) {
             const prefs = values.preferences || (values.preferences = {});
             prefs.speedupFrameSkip = "0";
             if (!prefs.speedupThrottle || (Number(prefs.speedupThrottle) > 0 && Number(prefs.speedupThrottle) <= 100)) {
                 prefs.speedupThrottle = "200";
             }
-            if (Number(prefs.speedupThrottle) === 200) return {hold: "F12", label: "2×"};
+            if (Number(prefs.speedupThrottle) === 200) {
+                prefs.speedupThrottleFrameSkip = "1";
+                return {hold: "F12", label: "2×"};
+            }
         }
         return fast("F12");
     }

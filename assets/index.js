@@ -1261,6 +1261,10 @@ function closeMenu() {
 }
 
 function moveMenuDirection(direction) {
+    // Once the library moves, Enter belongs to the selection. The bookshelf
+    // already moves focus from its own buttons to the newly selected cover.
+    var focused = document.activeElement;
+    if( focused && focused.tagName === "BUTTON" && !focused.closest(".bookshelf") ) focused.blur();
     if( isBookshelfView() ) moveBookshelf(direction, 1);
     else if( direction === "Left" || direction === "Right" ) moveMenu(direction === "Left" ? 1 : -1);
     else moveSubMenu(direction === "Up" ? -1 : 1);
@@ -2044,6 +2048,13 @@ function showBookshelfSelection(shelf) {
         if( card.hasAttribute("data-is-folder") ) title.classList.add("folder-title");
         title.textContent = card.querySelector(".game-title").textContent;
         name.appendChild(title);
+        // The shelf hides the Classic title. Keep the wheel outside the
+        // line-clamped button so a long name can't push it out of view.
+        var wheel = card.querySelector(".game-progress");
+        if( wheel ) {
+            name.classList.add("with-progress");
+            name.appendChild(wheel.cloneNode(true));
+        }
         var source = card.getAttribute("data-source-system");
         var parents = parentsStringToArray(card.dataset.parents);
         if( source || parents.length ) {
@@ -2320,11 +2331,30 @@ function draw( startSystem ) {
 }
 
 function enableBookshelfScrolling(root) {
+    var edgeStep;
     function interruptScroll(element) {
+        edgeStep = null;
         root.pannedTrack = null;
         root.shelfFocusTap = null;
         menuLaunchTaps.delete("pointer");
         stopBookshelfScroll(element);
+    }
+    function beginPan(track, delta) {
+        interruptScroll(track);
+        if( !track ) return;
+        var overflow = track.scrollWidth - track.clientWidth;
+        // Decide once, before the native pan. Momentum arriving at the end of
+        // a row must settle on the last cover, never wrap in the same gesture.
+        if( delta && (delta < 0 ? track.scrollLeft : overflow - track.scrollLeft) <= 1 ) {
+            var cards = track.querySelectorAll(".bookshelf-game:not(.hidden)");
+            var current = Array.prototype.indexOf.call(cards, track.querySelector(".bookshelf-game.selected"));
+            var direction = Math.sign(delta);
+            // If all covers fit, swipes can step through them without scrolling.
+            if( cards.length > 1 && current >= 0 && (overflow <= 1 || current === (delta < 0 ? 0 : cards.length - 1)) ) {
+                edgeStep = {card: cards[getIndex(current, cards, direction)], direction: direction, distance: 0};
+            }
+        }
+        if( overflow > 1 || edgeStep ) root.pannedTrack = track;
     }
     root.onpointerdown = function(event) {
         var scroller = event.target;
@@ -2347,19 +2377,25 @@ function enableBookshelfScrolling(root) {
         var tail = wheelPan && track && root.pannedTrack === track && !event.deltaMode && Math.abs(event.deltaY) < 8;
         if( sideways || tail ) {
             if( event.target.closest(".bookshelf-context") ) return;
-            interruptScroll(track);
+            var side = event.shiftKey && Math.abs(event.deltaY) > Math.abs(event.deltaX) ? event.deltaY : event.deltaX;
+            if( event.deltaMode === 1 ) side *= 16;
+            if( event.deltaMode === 2 && track ) side *= track.clientWidth;
+            if( !wheelPan || !track || root.pannedTrack !== track ) beginPan(track, side);
             wheelDistance = lastDelta = 0;
-            if( track && track.scrollWidth > track.clientWidth ) {
-                root.pannedTrack = track;
+            if( root.pannedTrack ) {
                 wheelPan = true;
                 waitForPan();
+                // An initial outward jitter shouldn't block an inward scroll.
+                if( edgeStep && edgeStep.distance + side * edgeStep.direction < 0 ) beginPan(track, side);
+                if( edgeStep ) {
+                    edgeStep.distance += side * edgeStep.direction;
+                    event.preventDefault();
+                    return;
+                }
             }
             // At a row boundary a diagonal wheel can pass its Y delta to the library.
             // Keep native horizontal scrolling when the row has room for the gesture.
             if( event.deltaY ) {
-                var side = event.shiftKey && Math.abs(event.deltaY) > Math.abs(event.deltaX) ? event.deltaY : event.deltaX;
-                if( event.deltaMode === 1 ) side *= 16;
-                if( event.deltaMode === 2 && track ) side *= track.clientWidth;
                 var room = track && (side < 0 ? track.scrollLeft : track.scrollWidth - track.clientWidth - track.scrollLeft);
                 if( !sideways || !track || Math.abs(side) >= room ) {
                     event.preventDefault();
@@ -2391,9 +2427,13 @@ function enableBookshelfScrolling(root) {
         if( !track || swipe ) return;
         clearTimeout(settleTimer);
         root.pannedTrack = null;
+        var step = edgeStep;
+        edgeStep = null;
         if( disableMenuControls || !track.isConnected ) return;
-        var card = nearestBookshelfCover(track, true);
-        if( card ) selectBookshelfItem(track.parentElement, card, root.contains(document.activeElement),
+        if( step && step.distance < (wheelPan ? SCROLL_NEEDED : TOUCH_NEEDED) ) return;
+        var card = step ? step.card : nearestBookshelfCover(track, true);
+        if( !card || card.parentElement !== track || card.classList.contains("hidden") ) return;
+        selectBookshelfItem(track.parentElement, card, root.contains(document.activeElement),
             {centerShelf: true, centerCover: true, smooth: !window.matchMedia("(prefers-reduced-motion: reduce)").matches});
     }
     // Momentum continues after touchend. Wheel input can fire scrollend between
@@ -2414,7 +2454,8 @@ function enableBookshelfScrolling(root) {
         wheelPan = false;
         clearTimeout(settleTimer);
         var track = event.target.closest(".bookshelf-track");
-        if( event.touches.length !== 1 || root.pannedTrack !== track ) root.pannedTrack = null;
+        if( edgeStep || event.touches.length !== 1 || root.pannedTrack !== track ) root.pannedTrack = null;
+        edgeStep = null;
         swipe = event.touches.length === 1 ? {x: event.touches[0].clientX, y: event.touches[0].clientY, track: track} : null;
     }, {passive: true});
     root.addEventListener("touchmove", function(event) {
@@ -2425,12 +2466,12 @@ function enableBookshelfScrolling(root) {
         if( !swipe.axis ) {
             if( Math.max(Math.abs(dx), Math.abs(dy)) < 8 ) return;
             swipe.axis = Math.abs(dx) > Math.abs(dy) ? "x" : "y";
-            if( swipe.axis === "x" && swipe.track && swipe.track.scrollWidth > swipe.track.clientWidth ) {
-                interruptScroll(swipe.track);
-                root.pannedTrack = swipe.track;
-            } else interruptScroll();
+            if( swipe.axis === "x" ) beginPan(swipe.track, -dx);
+            else interruptScroll();
         }
-        if( swipe.axis === "x" && (root.pannedTrack || event.target.closest(".bookshelf-context")) ) return; // Native pan, including fling velocity.
+        if( swipe.axis === "x" && edgeStep ) {
+            edgeStep.distance = Math.abs(dx) > Math.abs(dy) ? -dx * edgeStep.direction : 0;
+        } else if( swipe.axis === "x" && (root.pannedTrack || event.target.closest(".bookshelf-context")) ) return; // Native pan, including fling velocity.
         if( event.cancelable ) event.preventDefault();
         if( swipe.axis === "y" && !swipe.moved && Math.abs(dy) >= TOUCH_NEEDED ) {
             swipe.moved = true;
@@ -2439,10 +2480,12 @@ function enableBookshelfScrolling(root) {
     }, {passive: false});
     root.addEventListener("touchend", function() {
         swipe = null;
-        if( root.pannedTrack ) waitForPan();
+        if( edgeStep ) snapAfterPan();
+        else if( root.pannedTrack ) waitForPan();
     }, {passive: true});
     root.addEventListener("touchcancel", function() {
         swipe = null;
+        edgeStep = null;
         root.pannedTrack = null;
         clearTimeout(settleTimer);
     }, {passive: true});
@@ -2700,26 +2743,25 @@ function createGameElement(system, game, parents, sourceLabel) {
     gameTitleDiv.textContent = menuGameTitle(game);
     gameElement.appendChild(gameTitleDiv);
 
-    if( game.discImport && game.status ) {
-        var importing = game.status === "downloading";
-        var progress = importing ? "Importing disc " + Math.floor(game.percent || 0) + "%" : "Disc import failed";
-        gameTitleDiv.textContent = progress + " · " + gameTitleDiv.textContent;
-        if( !importing ) gameElement.dataset.discError = game.discError || progress;
-    }
-    else if(game.percent) {
-        var gamePercentage = document.createElement("canvas");
-        gamePercentage.setAttribute("width", 20);
-        gamePercentage.setAttribute("height", 20);
-        var context = gamePercentage.getContext("2d");
-        context.fillStyle = "#FFFFFF";
-        gameTitleDiv.appendChild(gamePercentage);
-        context.beginPath();
-        var radius = 10;
-        var x = radius;
-        var y = radius;
-        context.moveTo(x, y);
-        context.arc(x, y, radius, 0, 2 * Math.PI * game.percent /100);
-        context.fill();
+    if( game.status === "downloading" ) {
+        var percent = Math.min(100, Math.max(0, Math.floor(game.percent || 0)));
+        var wheel = document.createElement("span");
+        wheel.className = "game-progress";
+        wheel.setAttribute("role", "progressbar");
+        wheel.setAttribute("aria-label", game.discImport ? "Importing disc" : "Downloading");
+        wheel.setAttribute("aria-valuenow", percent);
+        wheel.style.setProperty("--game-progress", percent + "%");
+        var label = document.createElement("span");
+        label.textContent = gameTitleDiv.textContent;
+        gameTitleDiv.textContent = "";
+        gameTitleDiv.appendChild(label);
+        gameTitleDiv.appendChild(wheel);
+        gameElement.dataset.percent = percent;
+    } else if( game.discImport && game.status ) {
+        gameTitleDiv.textContent = "Disc import failed · " + gameTitleDiv.textContent;
+        gameElement.dataset.discError = game.discError || "Disc import failed";
+    } else if( game.discError ) {
+        gameTitleDiv.textContent += " · Disc update failed";
     }
 
     if( game.playing ) {
@@ -2749,9 +2791,6 @@ function createGameElement(system, game, parents, sourceLabel) {
     }
     if( game.status ) {
         gameElement.setAttribute("data-status", game.status);
-    }
-    if( game.percent ) {
-        gameElement.setAttribute("data-percent", game.percent);
     }
     return gameElement;
 }
@@ -3157,7 +3196,7 @@ function toggleButtons() {
     var sourceSystem = selectedGame ? gameSourceSystem(selectedGame) : selectedSystem.getAttribute("data-system");
     if( window.playerProfiles ) window.playerProfiles.selection(selectedGame, sourceSystem);
     var launchGameButton = document.getElementById("launch-game");
-    launchGameButton.title = selectedGame && selectedGame.hasAttribute("data-is-folder") ? "Toggle Folder" : "Launch on TV";
+    launchGameButton.title = selectedGame && selectedGame.hasAttribute("data-is-folder") ? "Toggle Folder" : "Launch on GuyStation";
     // Only allow a game to be launched if one is selected
     if( !selectedGame ) {
         launchGameButton.classList.add("inactive");
@@ -8486,13 +8525,13 @@ function renderRunningGames(form) {
         var detail = document.createElement("small");
         var state = (tv || local ? !game.paused : game.playing) ? "Playing" : game.ready === false ? "Starting" : "Paused";
         var system = game.game && (shelfNames[game.system] || game.system);
-        let device = tv ? "TV" : local ? game.deviceName : "Shadow";
+        let device = tv ? "GuyStation" : local ? game.deviceName : "Shadow";
         detail.textContent = [device, system, ...game.parents, state].filter(Boolean).join(" › ");
         name.appendChild(detail);
         let action = canResumeManagedShadow(game) ? "Resume" : "Open";
         var open = createButton(action, () => {
             if( tv ) {
-                if( !tvGame || tvGame.tvSessionId !== id ) return alertError("The game on the TV changed.");
+                if( !tvGame || tvGame.tvSessionId !== id ) return alertError("The game on GuyStation changed.");
                 closeModal(true);
                 return launchGame(game.system, game.game, game.parents, null, !isServer, null, undefined, {tvSessionId: id});
             }
@@ -8505,7 +8544,7 @@ function renderRunningGames(form) {
             openShadowLaunch(null, true, {managedGame: current});
         });
         open.dataset.openId = id;
-        open.setAttribute("aria-label", action + " " + title + (tv ? " on TV" : " in Shadow"));
+        open.setAttribute("aria-label", action + " " + title + (tv ? " on " + device : " in Shadow"));
         open.hidden = !tv && !game.sessionId;
         var quit = createButton("Quit", () => {
             if( local ) return displayConfirm("Quit " + title + " on " + device + "?", async function() {
@@ -8514,9 +8553,9 @@ function renderRunningGames(form) {
                 if( !makingRequest && !document.querySelector(".modal") ) displayRunningGames();
             }, displayRunningGames);
             if( !tv ) return confirmQuitShadow(game);
-            displayConfirm("Quit " + title + " on the TV for everyone?", function() {
+            displayConfirm("Quit " + title + " on GuyStation for everyone?", function() {
                 displayRunningGames();
-                if( !tvGame || tvGame.tvSessionId !== id ) return alertError("The game on the TV changed.");
+                if( !tvGame || tvGame.tvSessionId !== id ) return alertError("The game on GuyStation changed.");
                 quitGame(false, id);
             }, displayRunningGames);
         });
@@ -8569,7 +8608,7 @@ async function toggleLocalFullscreen(form) {
 }
 
 function tvFullscreenButton(form) {
-    const button = createButton("TV Fullscreen", () => request(fullscreen === null ? null : !fullscreen));
+    const button = createButton("GuyStation Fullscreen", () => request(fullscreen === null ? null : !fullscreen));
     button.id = "tv-menu-fullscreen";
     let fullscreen = null;
     function request(value) {
@@ -8582,11 +8621,11 @@ function tvFullscreenButton(form) {
             clearTimeout(timer);
             button.disabled = false;
             fullscreen = typeof state === "boolean" ? state : null;
-            button.textContent = fullscreen === null ? "Retry TV Fullscreen" :
-                fullscreen ? "Exit Fullscreen on TV" : "Enter Fullscreen on TV";
+            button.textContent = fullscreen === null ? "Retry GuyStation Fullscreen" :
+                fullscreen ? "Exit Fullscreen on GuyStation" : "Enter Fullscreen on GuyStation";
             if( value !== null && form.closest(".modal") ) {
                 if( fullscreen === value ) closeModal();
-                else createToast("Couldn’t change fullscreen on the TV.");
+                else createToast("Couldn’t change fullscreen on GuyStation.");
             }
         };
         const timer = setTimeout(() => done(null), 5000);
@@ -8964,7 +9003,7 @@ function displayPictureInPicture() {
     form.appendChild(createFormTitle("Picture in Picture"));
     const target = createMenu("tv", [], "pip-destination", "PiP To");
     const destination = target.querySelector("select");
-    destination.add(new Option("GuyStation TV", "tv"));
+    destination.add(new Option("GuyStation", "tv"));
     form.appendChild(target);
 
     const field = createInput(null, "pip-url-input", "URL");
@@ -9071,7 +9110,7 @@ function displayQuickResume() {
                 createButton("Suspend Game", () => send("suspend", running.id, "Game suspended")));
         } else {
             form.appendChild(createWarning(playing ? "Quick Resume is unavailable for the running game or emulator settings." :
-                "Start a GBA, SNES or N64 game on the TV to suspend it."));
+                "Start a GBA, SNES or N64 game on GuyStation to suspend it."));
         }
         if( items.length ) {
             const games = document.createElement("select");
@@ -9345,7 +9384,8 @@ function displayUpdateGame() {
     form.appendChild( createSystemMenu( selected.system, true, true, true, false, false ) );
     form.appendChild( createFolderMenu( selected.parents, selected.system, true, false, true, false) );
     form.appendChild( createGameMenu( selected.game, selected.system, true, true, selected.parents, false ) );
-    form.appendChild( createWarning("If you do not wish to change a field, you may leave it blank.") );
+    form.appendChild( createDiscButton(form) );
+    form.appendChild( createWarning("") );
     form.appendChild( createSystemMenu( selected.system, false, false, false, false, false, false, mediaOnly ) );
     form.appendChild( createFolderMenu( selected.parents, selected.system, false, false, false, false, form) );
     var gameInput = createGameInput();
@@ -9358,8 +9398,10 @@ function displayUpdateGame() {
     form.appendChild( createRomCandidateMenu( selectedGame.rom, selectedGame.romCandidates ) );
     // Do this here 
     ensureRomInputAndPlaylistSelectIsDisplayedOrHidden( form, true );
-    form.appendChild( createButton( "Update Game", function(event) {
+    var submit = createButton( "Update Game", function(event) {
         if( (!event.detail || event.detail == 1) && !makingRequest ) {
+            var disc = form.querySelector("#disc-inputs");
+            if( disc && !disc.value ) return;
             startRequest();
             var oldSystemSelect = document.querySelector(".modal #update-game-form #old-system-select");
             var oldGameSelect = document.querySelector(".modal #update-game-form #old-game-select");
@@ -9369,6 +9411,12 @@ function displayUpdateGame() {
             var romDownloadInput = document.querySelector(".modal #update-game-form #rom-download-input");
             var parents = extractParentsFromFolderMenu();
             var oldParents = extractParentsFromFolderMenu(true);
+            if( disc ) {
+                // A disc replaces the current copy in place. Never send a
+                // file, candidate or move left in the alternate editor.
+                return updateGame(oldSystemSelect.value, oldGameSelect.value, oldParents,
+                    oldSystemSelect.value, "", null, oldParents, false, false, [], null, null, disc.value);
+            }
             var isFolder = getGamesInFolder(oldParents, oldSystemSelect.options[oldSystemSelect.selectedIndex].value)[oldGameSelect.options[oldGameSelect.selectedIndex].value].isFolder;
             var isPlaylist = getGamesInFolder(oldParents, oldSystemSelect.options[oldSystemSelect.selectedIndex].value)[oldGameSelect.options[oldGameSelect.selectedIndex].value].isPlaylist;
             var playlistItems = extractItemsfromPlaylistContainer();
@@ -9377,7 +9425,9 @@ function displayUpdateGame() {
             var file = romFileInput.files[0];
             updateGame( oldSystemSelect.options[oldSystemSelect.selectedIndex].value, oldGameSelect.options[oldGameSelect.selectedIndex].value, oldParents, systemSelect.options[systemSelect.selectedIndex].value, gameInput.value, file || romDownloadInput.value, parents, isFolder, isPlaylist, playlistItems, romCandidateSelect[romCandidateSelect.selectedIndex] ? romCandidateSelect[romCandidateSelect.selectedIndex].value : "", file && event.currentTarget );
         }
-    } ) );
+    } );
+    submit.id = "update-game-submit";
+    form.appendChild(submit);
     launchModal( form );
 }
 
@@ -9425,6 +9475,7 @@ function displayAddGame() {
     var gameInput = createGameInput(null, true);
     form.appendChild( gameInput );
     form.appendChild( createTypeMenu(null, getTypeOptions( selectedSystem ), true) );
+    form.appendChild( createDiscButton(form) );
     var romFileInput = createRomFileInput(false);
     form.appendChild( romFileInput );
     var romDownloadInput = createRomDownloadInput(false);
@@ -9437,10 +9488,10 @@ function displayAddGame() {
         if( (!event.detail || event.detail == 1) && !makingRequest ) {
             var type = form.querySelector("#type-select").value;
             var disc = form.querySelector("#disc-inputs");
-            if( type === "Take From Disc" && (!disc || !disc.value) ) return;
+            if( disc && !disc.value ) return;
             startRequest();
-            var file = type === "Game" && form.querySelector("#rom-file-input").files[0];
-            var url = type === "Game" && form.querySelector("#rom-download-input").value;
+            var file = !disc && type === "Game" && form.querySelector("#rom-file-input").files[0];
+            var url = !disc && type === "Game" && form.querySelector("#rom-download-input").value;
             addGame( form.querySelector("#system-select").value, form.querySelector("#game-input").value,
                 file || url, extractParentsFromFolderMenu(), type === "Folder", type === "Playlist",
                 type === "Playlist" ? extractItemsfromPlaylistContainer() : [], file && event.currentTarget, disc && disc.value );
@@ -9448,6 +9499,7 @@ function displayAddGame() {
     }, [ gameInput.querySelector("input") ] );
     submit.id = "add-game-submit";
     form.appendChild(submit);
+    updateAddGameInputs(form, false);
     launchModal( form );
 }
 
@@ -9458,7 +9510,6 @@ function displayAddGame() {
 function getTypeOptions(system) {
     var types = ["Game", "Folder"];
     if( system === "media" ) types.push("Playlist");
-    if( system === "pc" || system === "media" ) types.push("Take From Disc");
     return types;
 }
 
@@ -9737,6 +9788,13 @@ function ensureRomInputAndPlaylistSelectIsDisplayedOrHidden( modal, old ) {
         var isPlaylist = getGamesInFolder(oldParents, oldSystem)[oldGame].isPlaylist;
         var romCandidates = getGamesInFolder(oldParents, oldSystem)[oldGame].romCandidates;
         var rom = getGamesInFolder(oldParents, oldSystem)[oldGame].rom;
+        var form = oldGameSelect.closest("#update-game-form");
+        if( form ) {
+            var error = getGamesInFolder(oldParents, oldSystem)[oldGame].discError;
+            form.querySelector(".warning").textContent = error || "If you do not wish to change a field, you may leave it blank.";
+            form.classList.toggle("disc-available", !isFolder && !isPlaylist && ["pc", "media"].includes(oldSystem));
+            setDiscInput(form, false);
+        }
         if( isFolder ) {
             romFileInput.parentNode.classList.add("hidden");
             romDownloadInput.parentNode.classList.add("hidden");
@@ -10216,10 +10274,10 @@ function createSaveMenu( selected, system, game, required, parents, displaySaveO
 
 // The picker lives only as long as this system and type are selected. A late
 // response for a removed picker must never change a different import.
-function showDiscPicker(form) {
-    var system = form.querySelector("#system-select").value;
-    var name = form.querySelector("#game-input");
-    var submit = form.querySelector("#add-game-submit");
+function showDiscPicker(form, submit) {
+    var updating = form.id === "update-game-form";
+    var system = form.querySelector(updating ? "#old-system-select" : "#system-select").value;
+    var name = !updating && form.querySelector("#game-input");
     var picker = document.createElement("div");
     picker.id = "disc-inputs";
     var drives = createMenu(null, [], "disc-select", "Disc: ", selectDisc, true);
@@ -10239,7 +10297,7 @@ function showDiscPicker(form) {
         var disc = discs[drive.selectedIndex];
         var item = disc.tracks[track.selectedIndex];
         picker.value = {id: disc.id, track: item.number};
-        if( !name.value || name.value === picker.suggestion ) {
+        if( name && (!name.value || name.value === picker.suggestion) ) {
             var title = disc.kind === "windows" ? disc.label || item.title : disc.label + " - " + item.title;
             picker.suggestion = name.value = title.replace(/[_/]+/g, " ").trim();
             name.oninput();
@@ -10271,7 +10329,7 @@ function showDiscPicker(form) {
         drives.classList.add("hidden");
         tracks.classList.add("hidden");
         status.textContent = "Reading the disc on GuyStation…";
-        // Use the same storage station as the Add Game request in Samba mode.
+        // Use the same storage station as the game request in Samba mode.
         makeRequest("GET", "/disc", {system: system, omitSystems: true}, scanned, scanned, false, true);
     }
 
@@ -10292,7 +10350,8 @@ function showDiscPicker(form) {
         drive.length = 0;
         for( var disc of discs ) drive.add(new Option((disc.label || disc.tracks[0].title) + " · " + disc.drive, disc.id));
         drives.classList.remove("hidden");
-        status.textContent = "Leave the disc in the drive until the import finishes.";
+        status.textContent = updating ? "This replaces the current copy. Leave the disc in until the update finishes." :
+            "Leave the disc in the drive until the import finishes.";
         selectDisc();
     }
     scan();
@@ -10301,21 +10360,50 @@ function showDiscPicker(form) {
 function createTypeMenu( selected, options, required ) {
     return createMenu( selected, options, "type-select", "Type: ", function() {
         var form = this.closest("#add-game-form");
-        form.querySelector("#rom-file-input").parentNode.classList.toggle("hidden", this.value !== "Game");
-        form.querySelector("#rom-download-input").parentNode.classList.toggle("hidden", this.value !== "Game");
-        form.querySelector("#playlist-container").parentNode.classList.toggle("hidden", this.value !== "Playlist");
-        var picker = form.querySelector("#disc-inputs");
-        if( picker ) {
-            var name = form.querySelector("#game-input");
-            if( name.value === picker.suggestion ) {
-                name.value = "";
-                name.oninput();
-            }
-            picker.remove();
-            form.querySelector("#add-game-submit").disabled = false;
-        }
-        if( this.value === "Take From Disc" ) showDiscPicker(form);
+        updateAddGameInputs(form, !!form.querySelector("#disc-inputs"));
     }, required );
+}
+
+function updateAddGameInputs(form, useDisc) {
+    var type = form.querySelector("#type-select").value;
+    var system = form.querySelector("#system-select").value;
+    var canImport = type === "Game" && (system === "pc" || system === "media");
+    useDisc = canImport && useDisc;
+    form.classList.toggle("disc-available", canImport);
+    form.querySelector("#rom-file-input").parentNode.classList.toggle("hidden", type !== "Game" || useDisc);
+    form.querySelector("#rom-download-input").parentNode.classList.toggle("hidden", type !== "Game" || useDisc);
+    form.querySelector("#playlist-container").parentNode.classList.toggle("hidden", type !== "Playlist");
+    setDiscInput(form, useDisc);
+}
+
+function createDiscButton(form) {
+    var button = createButton("", function() {
+        if( makingRequest ) return;
+        var useDisc = !form.querySelector("#disc-inputs");
+        if( form.id === "add-game-form" ) updateAddGameInputs(form, useDisc);
+        else setDiscInput(form, useDisc);
+    });
+    button.id = "take-from-disc";
+    return button;
+}
+
+function setDiscInput(form, useDisc) {
+    var discButton = form.querySelector("#take-from-disc");
+    var submit = form.querySelector("#add-game-submit, #update-game-submit");
+    form.classList.toggle("disc-active", useDisc);
+    discButton.setAttribute("aria-expanded", String(useDisc));
+    discButton.innerHTML = useDisc ? "Use File or URL" : '<i class="fas fa-compact-disc" aria-hidden="true"></i> Take From Disc';
+    var picker = form.querySelector("#disc-inputs");
+    if( picker ) {
+        var name = form.querySelector("#game-input");
+        if( name.value === picker.suggestion ) {
+            name.value = "";
+            name.oninput();
+        }
+        picker.remove();
+        submit.disabled = false;
+    }
+    if( useDisc ) showDiscPicker(form, submit);
 }
 
 /**
@@ -10986,15 +11074,21 @@ function addGame( system, game, file, parents, isFolder, isPlaylist, playlistIte
  * @param {Array<Array<string>>} playlistItems - The items in the playlist.
  * @param {string} [romCandidate] - The ROM candidate for PC games.
  * @param {HTMLButtonElement} [uploadButton] - The button that shows progress for a local file upload.
+ * @param {{id:string, track:number}} [disc] - The replacement disc or track selected on the station.
  */
-function updateGame( oldSystem, oldGame, oldParents, system, game, file, parents, isFolder, isPlaylist, playlistItems, romCandidate, uploadButton ) {
-    makeRequest( "PUT", "/game", { "oldSystem": oldSystem, "oldGame": oldGame, "oldParents": JSON.stringify(oldParents), "system": system, "game": game, "file": file ? file : "", "parents": JSON.stringify(parents), "isFolder": isFolder ? isFolder : "", "isPlaylist": isPlaylist ? isPlaylist : "", "playlistItems": JSON.stringify(playlistItems), "romCandidate": romCandidate ? romCandidate : "" }, 
+function updateGame( oldSystem, oldGame, oldParents, system, game, file, parents, isFolder, isPlaylist, playlistItems, romCandidate, uploadButton, disc ) {
+    var parameters = {oldSystem, oldGame, oldParents: JSON.stringify(oldParents), system, game, parents: JSON.stringify(parents)};
+    if( disc ) parameters.disc = JSON.stringify(disc);
+    else Object.assign(parameters, {file: file || "", isFolder: isFolder || "", isPlaylist: isPlaylist || "",
+        playlistItems: JSON.stringify(playlistItems), romCandidate: romCandidate || ""});
+    // Send disc updates through the player so both stations can check for playback.
+    makeRequest( "PUT", "/game", parameters,
     function( responseText ) {
         var newSystem = system || oldSystem;
         var newGame = game || oldGame;
-        standardSuccess(responseText, "Game successfully updated", oldSystem, newSystem, oldGame, newGame, oldParents, parents);
+        standardSuccess(responseText, disc ? "Disc import started" : "Game successfully updated", oldSystem, newSystem, oldGame, newGame, oldParents, parents);
     },
-    function( responseText ) { standardFailure( responseText ) }, true, true, false, uploadButton );
+    function( responseText ) { standardFailure( responseText ) }, true, !disc, false, uploadButton );
 }
 
 /**

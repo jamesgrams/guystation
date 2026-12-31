@@ -137,7 +137,7 @@ async function checkPip(browser, tv, origin, until) {
         blocked.send({type: "launch", data: {siteUrl: origin + "/player?private-token", pip: true}});
         await timeout(closed, 12000, "Blocked PiP did not close");
         assert.deepStrictEqual(events.map(e => e.type), ["ended"]);
-        assert.match(events[0].data, /Picture-in-Picture is unavailable/);
+        assert.match(events[0].data, /player has disabled Picture-in-Picture/);
         assert(!events[0].data.includes("private-token"));
         assert.strictEqual((await browser.pages()).length, 1);
     } finally { blocked.kill(); }

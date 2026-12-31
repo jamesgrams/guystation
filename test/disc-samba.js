@@ -26,21 +26,23 @@ async function station(root, storage) {
     const api = vm.createContext({
         app, path, fsExtra: fs, console: {log() {}}, axios: axios.create({proxy: false}),
         sambaOn: !!storage, sambaUrl: "127.0.0.1", PORT: storage && storage.server.address().port, HTTP: "http://",
-        SUCCESS: "success", MEDIA: "media", SYSTEM_PC: "pc", requestLocked: false,
+        SUCCESS: "success", MEDIA: "media", SYSTEM_PC: "pc", STATUS_DOWNLOADING: "downloading", requestLocked: false,
         // The TV profile does not include Media. The phone has its own unrestricted view.
         systemsDict: {}, players: {current: {blocked: ["media"]}}, generateGameDir, generateGamesDir,
         shadowLaunch: {protects: () => false}, isBeingPlayed: () => false, hasSymlinksBeingPlayed: () => false,
         getNandPath: async () => "", getAllSymlinksToItem: () => [], isInvalidName: () => false,
-        ERROR_MESSAGES: {genericError: "Unexpected error", invalidParents: "invalid folder", gameBeingPlayed: "playing"},
+        ERROR_MESSAGES: {genericError: "Unexpected error", invalidParents: "invalid folder", gameBeingPlayed: "playing",
+            romNotYetDownloaded: "pending"},
         discMessage: err => err.message, discImports: {
             async scan(system) {
                 calls.push(["scan", system]);
                 if (system !== "media") throw new Error("Insert a game disc.");
                 return [disc];
             },
-            async start(system, selection, directory) {
-                calls.push(["start", system, selection.id, selection.track]);
-                await fs.mkdir(directory);
+            async start(system, selection, directory, {replace}) {
+                calls.push([replace ? "replace" : "start", system, selection.id, selection.track]);
+                if (replace) assert((await fs.lstat(directory)).isDirectory());
+                else await fs.mkdir(directory);
                 view.systems.media.games.Music.games.Recording = {discImport: true, status: "downloading"};
             },
             async cancel(directory) {
@@ -66,6 +68,7 @@ async function station(root, storage) {
     vm.runInContext(source.match(/^app\.get\("\/disc"[^]*?^\}\);/m)[0], api);
     vm.runInContext(source.match(/^app\.delete\("\/game"[^]*?^\}\);/m)[0], api);
     app.post("/game", require("multer")({dest: root}).single("file"), api.rejectProtectedEdit, api.editGame);
+    app.put("/game", require("multer")({dest: root}).single("file"), api.rejectProtectedEdit, api.editGame);
     const server = app.listen(0, "127.0.0.1");
     await new Promise(resolve => server.once("listening", resolve));
     return {server, view, api, calls};
@@ -98,6 +101,17 @@ async function run() {
         assert.deepStrictEqual(await add(), {status: "success", station: "player"});
         assert(await fs.pathExists(saved));
         assert(player.view.systems.media.games.Music.games.Recording.discImport);
+        const replace = async () => (await phone.put("/game", {...form, oldSystem: item.system,
+            oldGame: item.game, oldParents: form.parents, game: ""})).data;
+        assert.strictEqual((await replace()).message, "pending");
+        for (const host of [storage, player]) host.view.systems.media.games.Music.games.Recording = {rom: "Track 3.flac"};
+        for (const host of [storage, player]) {
+            host.api.isBeingPlayed = () => true;
+            assert.strictEqual((await replace()).message, "playing");
+            host.api.isBeingPlayed = () => false;
+        }
+        assert.deepStrictEqual(await replace(), {status: "success", station: "player"});
+        assert(player.view.systems.media.games.Music.games.Recording.discImport);
         const remove = async () => (await phone.delete("/game", {data: item})).data;
         player.api.isBeingPlayed = () => true;
         assert.strictEqual((await remove()).message, "playing");
@@ -110,7 +124,7 @@ async function run() {
         assert(!await fs.pathExists(saved));
         assert(!player.view.systems.media.games.Music.games.Recording);
         assert.deepStrictEqual(storage.calls, [["scan", "pc"], ["scan", "media"],
-            ["start", "media", "storage-disc", 3], ["cancel", saved]]);
+            ["start", "media", "storage-disc", 3], ["replace", "media", "storage-disc", 3], ["cancel", saved]]);
         await new Promise(resolve => storage.server.close(resolve));
         assert.match((await scan("media")).message, /storage station/);
         assert.match((await add()).message, /storage station/);

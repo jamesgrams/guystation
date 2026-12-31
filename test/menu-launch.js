@@ -345,7 +345,7 @@ function checkShadowModeControls(device) {
     time += 100;
     client.activateMenuItem("pointer", nested, true, 2);
     assert.deepStrictEqual(actions.splice(0), ["shadow"], "double tapping a selected game starts one shadow");
-    assert.strictEqual(client.document.getElementById("launch-game").title, "Launch on TV");
+    assert.strictEqual(client.document.getElementById("launch-game").title, "Launch on GuyStation");
     client.document.getElementById("launch-game").click();
     client.document.getElementById("shadow-launch").click();
     assert.deepStrictEqual(actions.splice(0), ["TV", "moon"]);

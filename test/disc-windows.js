@@ -5,7 +5,8 @@ const fs = require("fs-extra");
 const path = require("path");
 const os = require("os");
 const execFile = require("util").promisify(require("child_process").execFile);
-const {scanWindows, readWindows, attachWindowsDisc, installerEnvironment} = require("../src/lib/disc-windows");
+const {scanWindows, readWindows, prepareWindowsDisc, attachWindowsDisc, windowsDiscProfile, windowsDiscEnvironment, windowsDiscGame,
+    startDiscDesktop, installerEnvironment} = require("../src/lib/disc-windows");
 
 // Run the optional Wine check as a normal user under Xvfb:
 // GS_TEST_WINE_DISC=1 xvfb-run -a node test/disc-windows.js
@@ -25,6 +26,197 @@ async function wineCheck(root, directory, entry) {
     assert.strictEqual(await attachWindowsDisc({prefix, directory, disc: entry.disc}), drive);
     assert.strictEqual(await volume(), label, "the same disc returns on a later Wine launch");
     await execFile("wineserver", ["-w"]);
+
+    const host = {...process.env, GUYSTATION_GAME_WINDOW: process.pid + "-" + Date.now()};
+    delete host.PULSE_SERVER;
+    const pulse = {PULSE_RUNTIME_PATH: path.join(root, "desktop-pulse")};
+    const desktop = await startDiscDesktop(host, pulse);
+    try {
+        assert.notStrictEqual(desktop.env.DISPLAY, host.DISPLAY);
+        assert.strictEqual(desktop.env.PULSE_SERVER, "unix:" + path.join(pulse.PULSE_RUNTIME_PATH, "native"));
+        assert.strictEqual(host.PULSE_SERVER, undefined);
+        assert.strictEqual((await fs.stat(desktop.env.XAUTHORITY)).mode & 0o777, 0o600);
+        const {stdout} = await execFile("wmctrl", ["-m"], {env: desktop.env});
+        assert(stdout.includes("Openbox"));
+        const window = (await execFile("xdotool", ["search", "--onlyvisible", "--class", "^Xephyr$"], {env: host})).stdout.trim();
+        const pid = (await execFile("xdotool", ["getwindowpid", window], {env: host})).stdout.trim();
+        const vars = (await fs.readFile("/proc/" + pid + "/environ", "utf8")).split("\0");
+        assert(vars.includes("GUYSTATION_GAME_WINDOW=" + host.GUYSTATION_GAME_WINDOW));
+        const vol = await execFile("wine", ["cmd", "/c", "vol", drive], {env: desktop.env});
+        assert(vol.stdout.toLowerCase().includes(entry.disc.label.toLowerCase()));
+        await execFile("wineserver", ["-w"], {env: desktop.env});
+    } finally {
+        await desktop.stop();
+        await desktop.stop();
+    }
+    assert(!await fs.pathExists(desktop.env.XAUTHORITY));
+    const explicit = await startDiscDesktop({...host, PULSE_SERVER: "unix:/custom/pulse/native"}, pulse);
+    try {
+        assert.strictEqual(explicit.env.PULSE_SERVER, "unix:/custom/pulse/native");
+    } finally {
+        await explicit.stop();
+    }
+
+    const palette = await startDiscDesktop(host, pulse, true);
+    try {
+        assert.notStrictEqual(palette.env.DISPLAY, host.DISPLAY);
+        assert.strictEqual((await fs.stat(palette.env.XAUTHORITY)).mode & 0o777, 0o600);
+        const guest = {env: {...palette.env, LC_ALL: "C"}};
+        const {stdout} = await execFile("xwininfo", ["-root"], guest);
+        assert.match(stdout, /Width: 640$/m);
+        assert.match(stdout, /Height: 480$/m);
+        assert.match(stdout, /Depth: 8$/m);
+        assert.match(stdout, /Visual Class: PseudoColor$/m);
+        assert((await execFile("wmctrl", ["-m"], guest)).stdout.includes("Openbox"));
+        const window = (await execFile("xdotool", ["search", "--onlyvisible", "--name", "^GuyStation PC$"], {env: host})).stdout.trim();
+        assert.match(window, /^\d+$/);
+        const pid = (await execFile("xdotool", ["getwindowpid", window], {env: host})).stdout.trim();
+        assert.match(pid, /^[1-9]\d*$/);
+        const vars = (await fs.readFile("/proc/" + pid + "/environ", "utf8")).split("\0");
+        assert(vars.includes("GUYSTATION_GAME_WINDOW=" + host.GUYSTATION_GAME_WINDOW));
+    } finally {
+        await palette.stop();
+    }
+    assert(!await fs.pathExists(palette.env.XAUTHORITY));
+}
+
+function pe32(...strings) {
+    const data = Buffer.alloc(128);
+    data.write("MZ");
+    data.writeUInt32LE(64, 0x3c);
+    data.write("PE", 64);
+    data.writeUInt16LE(0x14c, 68);
+    data.writeUInt16LE(0x10b, 88);
+    return Buffer.concat([data, Buffer.from(strings.join("\0") + "\0")]);
+}
+
+async function checkGameProfiles(root, moved, drive, winePrefix, entry) {
+    const prefix = path.join(root, "Wine");
+    const media = {label: "Generic disc", serial: "1234abcd"};
+    const setup = {name: "disc/installer.exe", location: path.join(root, "installer.exe")};
+    const legacy = Buffer.alloc(128);
+    legacy.write("MZ");
+    legacy.writeUInt32LE(64, 60);
+    legacy.write("NE", 64);
+    legacy[118] = 1; // OS/2, not Windows
+    await fs.writeFile(setup.location, legacy);
+    assert.deepStrictEqual(await windowsDiscProfile(prefix, media, setup), {prefix});
+    legacy[118] = 2;
+    await fs.writeFile(setup.location, legacy);
+    const older = await windowsDiscProfile(prefix, media, setup);
+    assert(older.win95 && !older.indexed && older.prefix !== prefix);
+    assert.notStrictEqual((await windowsDiscProfile(prefix, {...media, serial: "00000001"}, setup)).prefix, older.prefix);
+    const gamePath = path.join(older.prefix, "drive_c", "Publisher", "book.exe");
+    const rom = {name: gamePath, location: gamePath};
+    await fs.outputFile(gamePath, pe32("256 colors"));
+    assert.deepStrictEqual(await windowsDiscProfile(prefix, media, rom), older, "A Win32 game can have a Win16 installer");
+    await fs.writeFile(gamePath, Buffer.concat([legacy, Buffer.from("Requires 256 colors")]));
+    const profile = await windowsDiscProfile(prefix, media, rom);
+    assert.deepStrictEqual(profile, {...older, indexed: true});
+    const miles = Buffer.from("\x05MSS16\x0fAIL_WAVEOUTOPEN");
+    const streaming = Buffer.from("\x16AIL_LOAD_SAMPLE_BUFFER");
+    await fs.appendFile(gamePath, miles);
+    assert.deepStrictEqual(await windowsDiscProfile(prefix, media, rom), profile, "Do not change non-streaming audio");
+    await fs.appendFile(gamePath, streaming);
+    const streamingProfile = await windowsDiscProfile(prefix, media, rom);
+    assert.deepStrictEqual(streamingProfile, {...profile, milesStreaming: true});
+    await fs.writeFile(gamePath, Buffer.concat([pe32("MSS16"), miles, streaming]));
+    assert.deepStrictEqual(await windowsDiscProfile(prefix, media, rom), older, "Leave Win32 audio alone");
+    // Stand in for a previously initialized profile and test the whole
+    // launch path without requiring the optional indexed display modules.
+    const legacyDisc = await windowsDiscProfile(winePrefix, entry.disc, setup);
+    const installedBook = path.join(legacyDisc.prefix, "drive_c", "Publisher", "Read.exe");
+    await fs.outputFile(installedBook, Buffer.concat([legacy, miles, streaming]));
+    await fs.ensureDir(path.join(legacyDisc.prefix, "dosdevices"));
+    await fs.outputFile(path.join(legacyDisc.prefix, "system.reg"), "#arch=win32\n");
+    await fs.outputFile(path.join(legacyDisc.prefix, ".guystation-win95"), "");
+    const book = overrides => prepareWindowsDisc({prefix: winePrefix, directory: moved, entry: {...entry, ...overrides},
+        rom: {name: installedBook, location: installedBook}});
+    assert.strictEqual((await book({})).settings.wineAudioLatencyMs, undefined);
+    assert.strictEqual((await book({wineAudioLatencyMs: 75})).settings.wineAudioLatencyMs, 75);
+    assert.strictEqual(entry.wineAudioLatencyMs, undefined, "Detection must not mutate the library entry");
+    assert.deepStrictEqual(await windowsDiscProfile(prefix, media, {...setup, name: "/existing/Game.exe"}), {prefix});
+    const host = {HOME: root, WINEPATH: "C:\\Extra", WINEDLLOVERRIDES: "extra=n"};
+    const normal = await windowsDiscEnvironment(host, {prefix});
+    assert.deepStrictEqual(normal, {...host, WINEPREFIX: prefix});
+    const install = await windowsDiscEnvironment(host, older);
+    assert.strictEqual(install.WINEARCH, "win32");
+    assert.strictEqual(install.WINEPATH, host.WINEPATH);
+    assert.strictEqual(install.CUPS_SERVER, "/dev/null");
+    await assert.rejects(windowsDiscEnvironment(host, profile, root), /256-color support/);
+    await fs.writeFile(path.join(root, "indexed-display"), "fixture", {mode: 0o700});
+    for (const file of ["gdi.exe16", "user.exe16"]) await fs.outputFile(path.join(root, "win16", file), "fixture");
+    const env = await windowsDiscEnvironment(host, profile, root);
+    assert.strictEqual(env.WINEPREFIX, older.prefix);
+    assert(env.WINEPATH.endsWith("\\win16;C:\\Extra"));
+    assert.strictEqual(env.WINEDLLOVERRIDES, "gdi.exe16,user.exe16=n,b;extra=n");
+    const audio = path.join(root, "win16", "audio");
+    await fs.outputFile(path.join(audio, "mmsystem.dll16"), "fixture");
+    assert.deepStrictEqual(await windowsDiscEnvironment(host, streamingProfile, root), env,
+        "An incomplete audio build should fall back to Wine");
+    await fs.outputFile(path.join(audio, "gswinmm.dll"), "fixture");
+    const stream = await windowsDiscEnvironment(host, streamingProfile, root);
+    assert.strictEqual(stream.WINEDLLOVERRIDES, "mmsystem.dll16=n,b;" + env.WINEDLLOVERRIDES);
+    assert.strictEqual(stream.WINEPATH, "Z:" + audio.replace(/\//g, "\\") + ";" + env.WINEPATH);
+    assert.strictEqual(stream.PULSE_LATENCY_MSEC, host.PULSE_LATENCY_MSEC);
+    assert.deepStrictEqual(await windowsDiscEnvironment(host, profile, root), env, "Other Win16 games keep stock sound");
+    assert.strictEqual(host.WINEARCH, undefined);
+
+    const disc = path.join(moved, "disc");
+    const launch = (file, overrides = {}) => prepareWindowsDisc({
+        prefix: winePrefix, directory: moved, entry: {...entry, ...overrides},
+        rom: {name: "/home/other-player/" + path.basename(file), location: file}
+    });
+    const installed = path.join(root, "installed", "GAME.EXE");
+    const graphics = ["Direct3DCreate8", "D3D8.dll"];
+    const loader = path.join(disc, "AutoRun.exe");
+    const marker = path.join(disc, "Arena", "cd", "ARENA.DAT");
+    await fs.outputFile(installed, pe32(...graphics, "ARENA.DAT"));
+    assert.strictEqual(await windowsDiscGame(moved, installed), undefined);
+    await fs.outputFile(path.join(disc, "arena.dat"), "fixture");
+    await fs.outputFile(marker, "fixture");
+    assert.strictEqual(await windowsDiscGame(moved), undefined, "Matching files alone are not a launcher");
+    await fs.outputFile(loader, pe32("Game.exe", "Other\\CD\\"));
+    assert.strictEqual(await windowsDiscGame(moved), undefined);
+    await fs.outputFile(loader, pe32("Game.exe", "Arena\\CD\\"));
+    assert.deepStrictEqual(await windowsDiscGame(moved), {executable: "game.exe"});
+    const game = await windowsDiscGame(moved, installed);
+    assert.strictEqual(game.executable, "game.exe");
+    assert.strictEqual(game.desktop, true);
+    assert.strictEqual(drive + game.dataPath, "G:\\Arena\\cd\\");
+    const cdLaunch = await launch(installed);
+    assert.strictEqual(cdLaunch.env.WINEPREFIX, winePrefix);
+    assert.strictEqual(cdLaunch.dataPath, "G:\\Arena\\cd\\");
+    assert(cdLaunch.desktop && !cdLaunch.indexed);
+    await fs.outputFile(marker, "another disc");
+    assert.strictEqual(await windowsDiscGame(moved, installed), undefined);
+    await fs.unlink(marker);
+    await fs.symlink(path.join(disc, "arena.dat"), marker);
+    assert.strictEqual(await windowsDiscGame(moved), undefined, "Do not follow a symlinked marker");
+
+    const racer = path.join(root, "installed", "Different Name.exe");
+    const options = [...graphics, "/height", "/width", "/windowed", "DSOUND.dll"];
+    await fs.outputFile(racer, pe32(...graphics, "/height", "/widthHint", "/windowed"));
+    assert.strictEqual(await windowsDiscGame(moved, racer), undefined, "Require complete switches");
+    await fs.outputFile(racer, pe32(...options));
+    assert.deepStrictEqual(await windowsDiscGame(moved, racer),
+        {executable: "different name.exe", wineUseDesktopSize: true});
+    const sound = ["/highqualitysound", "/lowqualitysound"];
+    await fs.outputFile(racer, pe32(...options, ...sound));
+    assert.deepStrictEqual(await windowsDiscGame(moved, racer),
+        {executable: "different name.exe", wineUseDesktopSize: true, wineAudioLatencyMs: 60});
+    const automatic = await launch(racer);
+    assert.strictEqual(automatic.dataPath, undefined);
+    assert(!automatic.desktop && !automatic.indexed);
+    assert.strictEqual(automatic.settings.wineAudioLatencyMs, 60);
+    assert.strictEqual(automatic.settings.wineUseDesktopSize, true);
+    const explicit = await launch(racer, {wineAudioLatencyMs: 85, wineUseDesktopSize: false});
+    assert.strictEqual(explicit.settings.wineAudioLatencyMs, 85);
+    assert.strictEqual(explicit.settings.wineUseDesktopSize, false);
+    const installer = await launch(racer, {installer: "/home/other-player/" + path.basename(racer)});
+    assert.strictEqual(installer.settings.wineUseDesktopSize, undefined, "Never pass game arguments to setup");
+    await fs.outputFile(racer, Buffer.from("\0" + options.concat(sound).join("\0") + "\0"));
+    assert.strictEqual(await windowsDiscGame(moved, racer), undefined, "Reject text disguised as an executable");
 }
 
 async function run() {
@@ -109,6 +301,29 @@ async function run() {
         await fs.writeFile(device, bytes);
         await assert.rejects(readWindows({device, directory: unsafe}), /filesystem/);
         assert.deepStrictEqual(await fs.readdir(unsafe), []);
+
+        // Simulate the paired Mac resource and Windows data records of a
+        // hybrid CD. Only the associated file flag permits a duplicate name.
+        await execFile("genisoimage", ["-quiet", "-V", "HYBRID", "-o", device, source]);
+        const hybrid = await fs.readFile(device);
+        const sector = 2048;
+        const rootOffset = hybrid.readUInt32LE(16 * sector + 156 + 2) * sector;
+        const record = hybrid.indexOf("BROWSE.EXE;1", rootOffset) - 33;
+        assert(record > rootOffset && record < rootOffset + sector);
+        const length = hybrid[record];
+        hybrid.copyWithin(record + length, record, rootOffset + sector - length);
+        hybrid[record + 25] |= 0x04;
+        hybrid.writeUInt32LE(1, record + 10);
+        hybrid.writeUInt32BE(1, record + 14);
+        await fs.writeFile(device, hybrid);
+        const copied = path.join(root, "hybrid");
+        await fs.mkdir(copied);
+        await readWindows({device, directory: copied});
+        assert.strictEqual((await fs.stat(path.join(copied, "disc", "BROWSE.EXE"))).size, 2000);
+        hybrid[record + 25] &= ~0x04;
+        await fs.writeFile(device, hybrid);
+        await assert.rejects(readWindows({device, directory: unsafe}), /filesystem/);
+        assert.deepStrictEqual(await fs.readdir(unsafe), []);
         await fs.remove(device);
         await fs.remove(source);
 
@@ -126,6 +341,8 @@ async function run() {
         const moved = path.join(root, "Game with spaces");
         await fs.rename(directory, moved);
         assert.strictEqual(await attach(moved), "G:");
+        assert.strictEqual(await windowsDiscGame(moved), undefined);
+        await checkGameProfiles(root, moved, await attach(moved), prefix, entry);
         assert.strictEqual(await fs.realpath(path.join(devices, "g:")), path.join(moved, "disc"));
         assert.strictEqual(await fs.readlink(path.join(devices, "d::")), "/dev/sr0");
         assert((await fs.stat(path.join(devices, "e:"))).isDirectory());

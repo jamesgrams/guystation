@@ -580,6 +580,8 @@ async function run() {
         assert.strictEqual(await sender.$eval("#launch-destination", el => el.value), "", "Do not switch targets on disconnect");
         const tvId = await sender.$eval("#launch-destination", el => el.options[1].value);
         await sender.select("#launch-destination", tvId);
+        assert.match(await sender.$eval("#launch-destination", el => el.selectedOptions[0].text), /^GuyStation · [0-9A-F]{4}$/);
+        assert.strictEqual(await sender.$eval("#launch-on-screen", button => button.textContent), "Launch on GuyStation");
         assert(await sender.$eval("#launch-on-shadow", button => button.hidden));
         assert(await sender.$eval("#launch-on-default", button => button.hidden));
         assert.strictEqual(await request({id: tvId, mode: "default"}), "unavailable");
@@ -602,7 +604,7 @@ async function run() {
         assert.deepStrictEqual(await tv.evaluate(() => events[3]), ["/home", "POST"]);
         await tv.evaluate(() => displayPowerOptions());
         assert.match(await tv.$eval("#power-options-form .device-identity", el => el.textContent),
-            /^This Device · GuyStation TV · [0-9A-F]{4}$/);
+            /^This Device · GuyStation · [0-9A-F]{4}$/);
         await sender.waitForFunction(() => !disableMenuControls);
         await sender.bringToFront();
         await sender.setViewport({width: 1366, height: 800, isMobile: true, hasTouch: true});

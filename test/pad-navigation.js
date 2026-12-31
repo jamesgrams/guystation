@@ -132,6 +132,29 @@ async function check(page, server) {
     });
     const start = ["nes", "Atlas"];
     assert.deepStrictEqual(await selected(), start);
+    // Tab deliberately targets Players. Once the library moves, Enter should
+    // launch the highlighted game even if the direction came from a gamepad.
+    await page.keyboard.press("Tab");
+    assert(await page.$("#open-players:focus"));
+    await page.keyboard.press("Enter");
+    await page.waitForSelector(".modal #player-profiles");
+    await page.evaluate(() => closeModal());
+    await page.waitForFunction(() => !disableMenuControls);
+    const back = server ? "Left" : "Up";
+    for (const move of [() => page.keyboard.press("Arrow" + back), () => press(back)]) {
+        await press(server ? "Right" : "Down");
+        assert.deepStrictEqual(await selected(), ["nes", "Folder"]);
+        await page.focus("#open-players");
+        await move();
+        assert.deepStrictEqual(await selected(), start);
+        await page.evaluate(() => {
+            const original = launchGame;
+            window.launched = [];
+            launchGame = async (system, game) => { launched.push([system, game]); launchGame = original; };
+        });
+        await page.keyboard.press("Enter");
+        assert.deepStrictEqual(await page.evaluate(() => { menuLaunchTaps.clear(); return launched; }), [start]);
+    }
     // Existing stations can have an empty local menu profile. Use physical
     // button numbers here to exercise both raw Wii U and standard layouts.
     const fallback = await page.evaluate(() => {

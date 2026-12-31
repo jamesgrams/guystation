@@ -1,6 +1,7 @@
 "use strict";
 
 const {randomBytes} = require("crypto");
+const {isPipVideoMessage} = require("./pip-video");
 const unsafeText = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/;
 
 // The menu and signaling server use different ports on the same host.
@@ -99,7 +100,11 @@ function registerMirroring(io, {resolvePip, pipWorker, isLocalGame}) {
         for (const peer of peers(call)) {
             peer[slot] = null;
             if (!call.pending && devices.has(peer.id)) {
-                peer.socket.emit(call.pip ? "pip-ended" : "mirror-ended", {session: call.session, reason});
+                const result = {session: call.session, reason};
+                // Worker errors may include a private URL or browser details.
+                // Share only known player messages with the two participants.
+                if (call.pip && isPipVideoMessage(error)) result.error = error;
+                peer.socket.emit(call.pip ? "pip-ended" : "mirror-ended", result);
             }
         }
         if (call.pending) call.pending({error: error || "Couldn’t reach that screen. Try again."});
@@ -135,7 +140,7 @@ function registerMirroring(io, {resolvePip, pipWorker, isLocalGame}) {
                         const candidate = mirrorCandidate(data.candidate);
                         if (candidate) receiver.socket.emit("pip-signal", {session, candidate});
                     }
-                } else if (type === "error" || type === "ended") failed();
+                } else if (type === "error" || type === "ended") end(call, "failed", data);
             });
             call.timer = setTimeout(() => end(call, "timeout"), 85000);
             sendWorker(call, "launch", {siteUrl: source.siteUrl, script: source.script, pip: true});

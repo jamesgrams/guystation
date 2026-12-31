@@ -145,7 +145,7 @@ async function browserCheck(port, state) {
         assert(await page.$eval("#open-players img", image => image.src.startsWith("data:image/jpeg;base64,")));
         await page.evaluate(() => { socket = null; });
         await open();
-        await press("Follow TV");
+        await press("Follow GuyStation");
         await page.waitForFunction(id => !makingRequest && playerProfiles.id() === id, {}, controls[0]);
         assert.strictEqual(await page.evaluate(() => playerProfiles.device()), "");
         assert(!state.players.list(device).independent);

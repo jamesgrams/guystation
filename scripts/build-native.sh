@@ -9,6 +9,11 @@ cc -O2 src/lib/launch-transition.c -o "$out/launch-transition.tmp" -lXcomposite 
 mv "$out/launch-transition.tmp" "$out/launch-transition"
 cc -O2 src/lib/idle-cursor.c -o "$out/idle-cursor.tmp" -lX11
 mv "$out/idle-cursor.tmp" "$out/idle-cursor"
+if cc -O2 scripts/indexed-display.c -o "$out/indexed-display.tmp" -lSDL2 -lXtst -lXfixes -lX11; then
+    mv "$out/indexed-display.tmp" "$out/indexed-display"
+else
+    echo "Install libsdl2-dev, libxtst-dev and libxfixes-dev for 256-color Windows games." >&2
+fi
 cc -O2 -shared -fPIC src/lib/fceux-display.c -o "$out/libguystation-fceux.so.tmp" -ldl -lX11 -lXinerama -lXrandr
 mv "$out/libguystation-fceux.so.tmp" "$out/libguystation-fceux.so"
 

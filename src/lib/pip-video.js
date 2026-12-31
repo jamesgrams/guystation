@@ -12,7 +12,7 @@ function collectPlayers(framesOnly = false) {
     return elements;
 }
 
-function measurePlayer(el, availableArea) {
+function measurePlayer(el, availableArea, presentation) {
     if (!el.isConnected) return null;
     const video = el.tagName === "VIDEO";
     const root = el.getRootNode();
@@ -42,9 +42,19 @@ function measurePlayer(el, availableArea) {
         area * (playing ? 2 : 1) * (ready ? 1.25 : 1) * (preview ? 0.4 : 1) *
         (el.duration >= 600 ? 1.25 : 1);
     const previewGrace = preview ? 8000 : area < 320 * 180 ? 1250 : 0;
-    return {score, ready, previewGrace,
-        canLoad: !ready && el.paused && hasSource,
-        blocked: !document.pictureInPictureEnabled || el.disablePictureInPicture || typeof el.requestPictureInPicture !== "function"};
+    // The media remote also uses discovery, but it doesn't enter PiP. Tab
+    // capture needs the site's permission, not a native PiP window on the host.
+    let blocked = null;
+    if (presentation) {
+        const doc = el.ownerDocument;
+        const policy = doc.permissionsPolicy || doc.featurePolicy;
+        if (el.disablePictureInPicture || el.hasAttribute("disablepictureinpicture")) blocked = "player";
+        else if (doc.pictureInPictureEnabled === false || (policy && typeof policy.allowsFeature === "function" &&
+            !policy.allowsFeature("picture-in-picture"))) blocked = "policy";
+        else if (presentation === "native" && (!doc.pictureInPictureEnabled ||
+            typeof el.requestPictureInPicture !== "function")) blocked = "unsupported";
+    }
+    return {score, ready, previewGrace, canLoad: !ready && el.paused && hasSource, blocked};
 }
 
 async function release(handle) {
@@ -73,7 +83,7 @@ async function presentInTab(video, frame, present) {
     await video.evaluate(present);
 }
 
-async function findVideo(page, deadline) {
+async function findVideo(page, deadline, presentation) {
     let best = null, finished = false, timer;
     async function visit(frame, area) {
         if (finished) return;
@@ -88,12 +98,12 @@ async function findVideo(page, deadline) {
                 let keep = false;
                 try {
                     if (finished) return;
-                    const info = await el.evaluate(measurePlayer, area);
+                    const info = await el.evaluate(measurePlayer, area, presentation);
                     if (!info || finished) return;
                     if (info.score === undefined) {
                         const child = await el.contentFrame();
                         if (child) await visit(child, info.area);
-                    } else if (!best || info.score > best.info.score) {
+                    } else if (!best || (!!info.blocked !== !!best.info.blocked ? !info.blocked : info.score > best.info.score)) {
                         const previous = best;
                         best = {el, frame, info};
                         keep = true;
@@ -123,7 +133,6 @@ async function control(el, action, timeout) {
     const root = el.getRootNode();
     const ownsPip = () => root.pictureInPictureElement === el;
     const ownsFullscreen = () => root.fullscreenElement === el;
-    if (action !== "stop" && (!doc.pictureInPictureEnabled || el.disablePictureInPicture || !el.requestPictureInPicture)) return "blocked";
     let timer;
     try {
         const execute = async () => {
@@ -177,14 +186,18 @@ async function control(el, action, timeout) {
         if (!el.isConnected) return "missing";
         if (action === "prepare" || action === "play") return "playback";
         if (action === "fullscreen") return "fullscreen";
-        if (err.name === "SecurityError" || err.name === "NotSupportedError") return "blocked";
+        if (el.disablePictureInPicture) return "player";
+        if (err.name === "SecurityError") return "policy";
+        if (err.name === "NotSupportedError") return "unsupported";
         return "request";
     } finally { clearTimeout(timer); }
 }
 
 const messages = {
     missing: "Could not find a playable video. Open the watch page, start the episode or movie, and try Picture-in-Picture again.",
-    blocked: "Picture-in-Picture is unavailable for this video in this browser or on this site.",
+    player: "This video player has disabled Picture-in-Picture.",
+    policy: "This page does not allow Picture-in-Picture.",
+    unsupported: "This browser does not support native Picture-in-Picture.",
     playback: "The player could not start playback. Start the video on the site and try Picture-in-Picture again.",
     request: "The browser could not open Picture-in-Picture. Start the video on its watch page and try again.",
     fullscreen: "The browser could not put this video in fullscreen."
@@ -202,6 +215,8 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 // player discovery, permissions, playback checks and replacement handling.
 function createPipVideo(page, present) {
     let selected, selectedFrame, mode, disposed = false;
+    const presentation = present ? "capture" : "native";
+    const inspect = el => el.evaluate(measurePlayer, Number.MAX_SAFE_INTEGER, presentation).catch(() => null);
 
     async function select(timeout, allowLoad) {
         const start = Date.now(), deadline = start + timeout;
@@ -209,14 +224,15 @@ function createPipVideo(page, present) {
         try {
             do {
                 if (disposed || page.isClosed()) fail("missing");
-                const best = await findVideo(page, deadline);
+                const best = await findVideo(page, deadline, presentation);
                 if (best) {
                     const {el, frame, info} = best;
                     blocked = info.blocked;
                     // Give a title page time to replace decorative loops with the actual player.
-                    const waitForMain = Date.now() - start < Math.min(info.previewGrace, timeout / 2);
+                    const grace = blocked ? Math.max(1000, info.previewGrace) : info.previewGrace;
+                    const waitForMain = Date.now() - start < Math.min(grace, timeout / 2);
                     if (info.ready && !waitForMain && !disposed) {
-                        if (blocked) { await release(el); fail("blocked"); }
+                        if (blocked) { await release(el); fail(blocked); }
                         const previous = selected;
                         selected = el;
                         selectedFrame = frame;
@@ -238,7 +254,7 @@ function createPipVideo(page, present) {
                 const remaining = deadline - Date.now();
                 if (remaining > 0) await sleep(Math.min(250, remaining));
             } while (Date.now() < deadline);
-            fail(blocked ? "blocked" : "missing");
+            fail(blocked || "missing");
         } finally { if (warming) await release(warming.el); }
     }
 
@@ -251,8 +267,8 @@ function createPipVideo(page, present) {
         if (!["start", "pause", "play", "fullscreen", "pip"].includes(action)) throw new Error("Unknown PiP action");
         const deadline = Date.now() + timeout;
         for (let attempt = 0; attempt < 2 && !disposed; attempt++) {
-            const current = selected && await selected.evaluate(measurePlayer, Number.MAX_SAFE_INTEGER).catch(() => null);
-            const attached = current && current.ready;
+            const current = selected && await inspect(selected);
+            const attached = current && current.ready && !current.blocked;
             if (!attached) await select(Math.max(1, deadline - Date.now()), action === "start" || action === "play");
             const target = selected;
             if (!target || disposed) fail("missing");
@@ -262,6 +278,15 @@ function createPipVideo(page, present) {
             else if (!attached && mode && (action === "play" || action === "pause")) actions = [mode, action];
             let result;
             for (const next of actions) {
+                // A player can swap videos or opt out while starting playback.
+                // Recheck before presenting, including when capturing the tab.
+                if (next === "pip" && action === "start") {
+                    const info = await inspect(target);
+                    if (!info || !info.ready || info.blocked) {
+                        result = "missing";
+                        break;
+                    }
+                }
                 if (next === "pip" && present) {
                     result = await presentInTab(target, selectedFrame, present).catch(() => "missing");
                 } else {
@@ -294,4 +319,4 @@ function createPipVideo(page, present) {
     };
 }
 
-module.exports = {createPipVideo, findVideo};
+module.exports = {createPipVideo, findVideo, isPipVideoMessage: message => Object.values(messages).includes(message)};

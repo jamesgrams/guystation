@@ -152,8 +152,26 @@ h1 {
     opacity: 0.5;
 }
 
-.game-title canvas {
+.game[data-status="downloading"]:not(.bookshelf-game) .game-title {
+    display: flex;
+    align-items: center;
+    max-width: calc(100vw - 32px);
+}
+
+.game[data-status="downloading"] .game-title > span:first-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.game-progress {
+    display: inline-block;
+    flex: none;
+    width: 20px;
+    height: 20px;
     margin-left: 10px;
+    vertical-align: middle;
+    border-radius: 50%;
+    background: conic-gradient(from 90deg, white var(--game-progress), #ffffff26 0);
 }
 
 .game[data-is-playlist] .game-title::after {
@@ -994,7 +1012,28 @@ body:not(.bookshelf-mode) #time {
     background: linear-gradient(90deg, white var(--upload-progress, 0%), rgba(255, 255, 255, 0.5) var(--upload-progress, 0%));
 }
 
-#add-game-form button:disabled { opacity: .5; cursor: default; }
+:is(#add-game-form, #update-game-form) button:disabled { opacity: .5; cursor: default; }
+:is(.modal, .dying-modal) .disc-available { padding: 14px; }
+:is(.modal, .dying-modal) .disc-available label { padding-block: 1px; }
+:is(.modal, .dying-modal) .disc-available :is(input, select) { margin-block: 2px; }
+#update-game-form.disc-available > label:has(> :is(#old-folder-select-container, #folder-select-container):empty) { display: none; }
+#update-game-form.disc-available .warning { margin-top: 0; }
+#update-game-form.disc-active > #take-from-disc ~ :is(label, .warning) { display: none; }
+@media (min-width: 836px) {
+    #update-game-form.disc-available { width: min(620px, 100vw - 58px); }
+    #update-game-form.disc-available > label > :is(input, select) {
+        width: calc(100% - 205px);
+        box-sizing: border-box;
+        text-overflow: ellipsis;
+    }
+}
+#take-from-disc {
+    float: none;
+    display: none;
+    margin: 6px 5px 6px 210px;
+    font-size: 80%;
+}
+.disc-available #take-from-disc { display: block; }
 #disc-inputs label { display: flex; align-items: center; }
 #disc-inputs label > span { flex: 0 0 205px; }
 #disc-inputs select { flex: 1; width: 0; min-width: 0; text-overflow: ellipsis; }
@@ -1002,13 +1041,13 @@ body:not(.bookshelf-mode) #time {
     display: flex;
     align-items: center;
     gap: 12px;
-    margin: 10px 5px 20px;
+    margin: 6px 5px 12px;
     font-size: 80%;
     color: #ddd;
 }
 #disc-inputs [role="status"] { flex: 1; width: 0; overflow-wrap: anywhere; }
-#disc-inputs button {
-    margin: 0;
+#disc-inputs button { margin: 0; }
+#disc-inputs button, #take-from-disc {
     width: auto;
     background: transparent;
     color: white;
@@ -2448,26 +2487,26 @@ body {
     .modal > * > label > span, .dying-modal > * > label > span {
         display: block;
     }
-    #add-game-form:has(#disc-inputs) {
+    :is(#add-game-form, #update-game-form).disc-available {
         width: min(500px, 100vw - 20px);
         box-sizing: border-box;
-        padding: 14px;
         font-size: 22px;
     }
-    #add-game-form:has(#disc-inputs) > label, #disc-inputs label {
+    :is(#add-game-form, #update-game-form).disc-available > label, #disc-inputs label {
         display: grid;
         grid-template-columns: 98px minmax(0, 1fr);
         align-items: center;
-        padding-block: 1px;
     }
-    #add-game-form:has(#disc-inputs) > label > span { width: auto; }
-    #add-game-form:has(#disc-inputs) :is(input, select) {
+    :is(#add-game-form, #update-game-form).disc-available > label > span { width: auto; }
+    :is(#add-game-form, #update-game-form).disc-available :is(input, select) {
         min-width: 0;
         width: 100%;
         box-sizing: border-box;
         font-size: 20px;
     }
-    #add-game-form:has(#disc-inputs) #folder-select-container label { width: 100%; }
+    .disc-available :is(#folder-select-container, #old-folder-select-container) label { width: 100%; }
+    .disc-available #rom-file-input { font-size: 14px; }
+    #take-from-disc { margin-left: 103px; }
     #screensaver-options label > span {
         width: 100%;
     }
@@ -2648,6 +2687,7 @@ body {
     transition: none;
     overflow-x: auto;
     overflow-y: hidden;
+    overscroll-behavior-x: contain;
     overflow-anchor: none;
     scroll-padding: 0 calc(var(--track-side-padding) + var(--neighbor-inset));
     scrollbar-width: thin;
@@ -2966,6 +3006,8 @@ body {
     overflow: hidden;
 }
 .bookshelf-name.with-path { display: flex; align-items: baseline; }
+.bookshelf-name.with-progress { display: flex; align-items: center; }
+.bookshelf-name .game-progress { width: .85em; height: .85em; }
 .bookshelf-context {
     flex: none;
     max-width: 55%;

@@ -4,7 +4,8 @@ const path = require("path");
 const vm = require("vm");
 const os = require("os");
 const fsExtra = require("fs-extra");
-const { readMetadataFile, selectSaveLink, updateMetadataFile } = require("../src/lib/game-files");
+const { findLaunchRom, readMetadataFile, selectSaveLink, updateMetadataFile } = require("../src/lib/game-files");
+const { rollbackDisc, interrupted: interruptedDisc } = require("../src/lib/disc-import");
 
 const source = fs.readFileSync(path.join(__dirname, "../src/index.js"), "utf8");
 const games = { Example: { rom: "replacement.sfc", playing: true } };
@@ -39,8 +40,31 @@ async function run() {
     assert.deepStrictEqual(Object.keys(server.systemsDict), ["snes", "ps2"]);
     assert.strictEqual(server.sambaCatalogHash, "server-revision");
 
-    // The storage machine's Steam games must never appear on a different player.
     const remoteCatalog = server.axios.get;
+    // Progress changes redraw a shared transfer without a library change
+    // notification. A cast must not freeze the wheel when storage finishes.
+    let transfer = {discImport: true, status: "downloading", percent: 5};
+    server.axios.get = async () => {
+        const result = await remoteCatalog();
+        result.data.systems.ps2.games = {Folder: {isFolder: true, games: {Title: {...transfer}}}};
+        return result;
+    };
+    await server.getData();
+    const initial = server.systemsDictHash;
+    const menu = server.systemsDictHashNoPlaytimeInfo;
+    server.clientSocketIds = ["viewer"];
+    transfer.percent = 63;
+    await server.getData(false, false, true);
+    assert.strictEqual(server.systemsDict.ps2.games.Folder.games.Title.percent, 63);
+    assert.notStrictEqual(server.systemsDictHash, initial);
+    assert.strictEqual(server.systemsDictHashNoPlaytimeInfo, menu);
+    transfer = {rom: "movie.mp4"};
+    await server.getData(false, false, true);
+    assert.strictEqual(server.systemsDict.ps2.games.Folder.games.Title.status, undefined);
+    assert.notStrictEqual(server.systemsDictHashNoPlaytimeInfo, menu);
+    server.clientSocketIds = [];
+
+    // The storage machine's Steam games must never appear on a different player.
     server.axios.get = async () => {
         const result = await remoteCatalog();
         result.data.systems.steam = {readOnly: true, games: {"100": {game: "100", title: "Storage only"}}};
@@ -230,7 +254,8 @@ async function checkLocalCatalog() {
     const catalog = vm.createContext({
         systemsDict: {},
         players: new (require("../src/lib/players"))(),
-        fsExtra, readMetadataFile, generateGameDir: directory, sambaOn: false, MEDIA: "media", SYSTEM_PC: "pc", METADATA_FILENAME: "metadata.json",
+        fsExtra, readMetadataFile, findLaunchRom, rollbackDisc, interruptedDisc,
+        generateGameDir: directory, sambaOn: false, MEDIA: "media", SYSTEM_PC: "pc", METADATA_FILENAME: "metadata.json",
         SEPARATOR: path.sep, desktopHome: root, eligibleMediaVideo: async () => false,
         generateGameMetaDataLocation: (...args) => path.join(directory(...args), "metadata.json"),
         console: {warn: (...args) => warnings.push(args)}, fetchGameData() {},
@@ -292,6 +317,25 @@ async function checkLocalCatalog() {
                 return {tmdb: true, name: title};
             }
         });
+        // A power loss after swapping the files must restore the old copy
+        // before checking whether the title can be launched again.
+        const token = "a".repeat(32);
+        const pending = {status: "downloading", percent: 99, discImport: token};
+        const interrupted = path.join(root, "Interrupted");
+        const stage = path.join(interrupted, ".guystation-disc-" + token);
+        const name = "Track 2.flac";
+        await fsExtra.outputFile(path.join(stage, "previous"), "original");
+        await fsExtra.writeFile(path.join(interrupted, name), "new");
+        await fsExtra.writeJson(path.join(stage, "publishing.json"), {name, ino: (await fsExtra.stat(path.join(interrupted, name))).ino});
+        await fsExtra.writeJson(meta("Interrupted"), {...pending, rom: name, favorite: true});
+        await fsExtra.outputJson(meta("No copy"), pending);
+        const recovered = await catalog.generateGames("media", ["Interrupted", "No copy"], [], true, true);
+        assert.strictEqual(await fsExtra.readFile(path.join(interrupted, name), "utf8"), "original");
+        assert(!await fsExtra.pathExists(stage));
+        assert.deepStrictEqual(await fsExtra.readJson(meta("Interrupted")), {rom: name, favorite: true, discError: interruptedDisc});
+        assert(!recovered.Interrupted.discImport && !recovered.Interrupted.status);
+        assert.strictEqual(recovered["No copy"].status, "failed");
+        assert(recovered["No copy"].discImport);
         const mediaMetadata = {rom: "recording", seconds: 10, sessions: [[100, 120]]};
         const previousSource = "https://www.youtube.com/results?search_query=Another+Film";
         await fsExtra.outputJson(meta(folder, title), {...mediaMetadata, mediaSourceUrl: previousSource});

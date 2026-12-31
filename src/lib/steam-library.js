@@ -363,7 +363,7 @@ function createSteamLibrary(home) {
             const profile = game.launcher === "snap" ? path.join(home, "snap/steam/common") : home;
             return {engine: "undertale", directory: root, runtime, save: path.join(profile, ".config/UNDERTALE")};
         }
-        throw new Error("This Steam game needs the regular launcher. Use the rocket to play it on the TV.");
+        throw new Error("This Steam game needs the regular launcher. Use the rocket to play it on GuyStation.");
     }
     return {scan, readCover, getClient, shadowGame};
 }

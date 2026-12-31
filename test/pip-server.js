@@ -164,12 +164,19 @@ async function run() {
     assert.deepStrictEqual(workers[2].commands.pop(), {type: "quit"});
     assert.deepStrictEqual(tv.read("mirror-ended").pop(), {...simultaneous, reason: "disconnected"});
     assert((await tv.invite(target)).error);
+    const denied = await tv.invite(sender, link);
+    a.send("pip-accept", denied);
+    const error = "This video player has disabled Picture-in-Picture.";
+    workers[3].emit("message", {type: "ended", data: error});
+    for (const peer of [tv, a]) {
+        assert.deepStrictEqual(peer.read("pip-ended").pop(), {...denied, reason: "failed", error});
+    }
     const lookup = tv.invite(sender, {...clip, game: "pending"});
     a.send("disconnect");
     assert((await lookup).error);
     release(video);
     assert(!(await tv.list()).some(screen => screen.busy));
-    assert.strictEqual(a.read("pip-invite").length, 1);
+    assert.strictEqual(a.read("pip-invite").length, 2);
     console.log("PiP discovery, acceptance, privacy, controls, signaling and cleanup passed.");
 }
 

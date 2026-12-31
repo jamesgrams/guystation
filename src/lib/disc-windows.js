@@ -2,6 +2,8 @@
 
 const fs = require("fs").promises;
 const path = require("path");
+const os = require("os");
+const {spawn} = require("child_process");
 const {createHash, randomBytes} = require("crypto");
 const execFile = require("util").promisify(require("child_process").execFile);
 
@@ -121,6 +123,9 @@ async function contents(handle, info, signal) {
             at += length;
             if (record[32] === 1 && record[33] <= 1) continue; // Self and parent
             if (!record[32] || 33 + record[32] > length) fail(invalid);
+            // Hybrid Mac/PC discs store resource forks as ISO associated
+            // files with the same name as the data file Windows sees.
+            if (record[25] & 0x04) continue;
             const entry = extent(record, info.size);
             const name = decode(record.slice(33, 33 + record[32]), info.joliet).replace(/\.?;\d+$/, "");
             const lower = name.toLowerCase();
@@ -213,10 +218,7 @@ async function symlinkTarget(file) {
     }
 }
 
-// Never point the raw-device link (e.g. e::) at an ISO file. Wine can then
-// report the host filesystem's label instead of the CD volume's. A CD-ROM
-// drive plus the two .windows-* files gives it the original label and serial.
-async function attachWindowsDisc({prefix, directory, disc}) {
+async function verifyWindowsDisc(directory, disc) {
     const root = path.resolve(directory, "disc");
     const missing = "The saved Windows disc is missing or incomplete. Import it again.";
     if (!disc || disc.kind !== "windows" || typeof disc.label !== "string" || !/^[0-9a-f]{8}$/.test(disc.serial)) fail(missing);
@@ -229,7 +231,20 @@ async function attachWindowsDisc({prefix, directory, disc}) {
         }
     } catch (err) { fail(missing); }
 
+    return root;
+}
+
+// Never point the raw-device link (e.g. e::) at an ISO file. Wine can then
+// report the host filesystem's label instead of the CD volume's. A CD-ROM
+// drive plus the two .windows-* files gives it the original label and serial.
+async function attachWindowsDisc({prefix, directory, disc, win95 = false, indexed = false}) {
+    const root = await verifyWindowsDisc(directory, disc);
     const env = {...process.env, WINEPREFIX: prefix, WINEDEBUG: "-all"};
+    if (win95) {
+        env.WINEARCH = "win32";
+        env.CUPS_SERVER = "/dev/null";
+        env.WINEDLLOVERRIDES = ["mscoree,mshtml,winemenubuilder.exe=", env.WINEDLLOVERRIDES].filter(Boolean).join(";");
+    }
     const wine = async (command, args, timeout = 20000) => {
         try { await execFile(command, args, {env, timeout}); }
         catch (err) {
@@ -250,10 +265,28 @@ async function attachWindowsDisc({prefix, directory, disc}) {
             if (err.code !== "ENOENT") throw err;
             await wine("wineboot", ["-i"], 120000);
         }
+        if (win95) {
+            // Only change the version in our own per-disc prefix. Repeat
+            // setup after an interrupted wineboot, but not on every launch.
+            const marker = path.join(prefix, ".guystation-win95");
+            try { await fs.access(marker); }
+            catch (err) {
+                if (err.code !== "ENOENT") throw err;
+                await wine("winecfg", ["-v", "win95"]);
+                // Wine's client-side surface maps 8-bit images to the
+                // static system colors, losing the game's animated palette.
+                for (const [name, value] of [["PrivateColorMap", "Y"], ["ClientSideGraphics", "N"], ["ClientSideWithRender", "N"]]) {
+                    await wine("wine", ["reg", "add", "HKCU\\Software\\Wine\\X11 Driver", "/v", name,
+                        "/t", "REG_SZ", "/d", value, "/f"]);
+                }
+                await wine("wineserver", ["-w"]);
+                await fs.writeFile(marker, "", {flag: "wx"});
+            }
+        }
         const current = await symlinkTarget(mount);
         // Wine caches volume information for the life of the prefix's
         // server. Wait for a previous game to finish without killing it.
-        if (current !== root) await wine("wineserver", ["-w"]);
+        if (current !== root || indexed) await wine("wineserver", ["-w"]);
         const config = await fs.readFile(registry, "utf8");
         const drives = config.split(/^\[/m).find(key => /^Software\\\\Wine\\\\Drives\]/i.test(key)) || "";
         const links = await fs.readdir(devices);
@@ -299,6 +332,236 @@ async function attachWindowsDisc({prefix, directory, disc}) {
     }
 }
 
+// Compatibility hints come only from bounded regular files. Never run a
+// disc's AutoRun program or interpret its strings as commands.
+async function discProbe(file, limit) {
+    const {O_RDONLY, O_NOFOLLOW, O_NONBLOCK} = require("fs").constants;
+    const handle = await fs.open(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    try {
+        const stat = await handle.stat();
+        if (!stat.isFile() || !stat.size || stat.size > limit) return;
+        const data = Buffer.alloc(stat.size);
+        if ((await handle.read(data, 0, data.length, 0)).bytesRead === data.length) return data;
+    } finally { await handle.close(); }
+}
+
+// Isolate Win16 setup and the game it installs from the normal 64-bit
+// prefix. Keep the same prefix across renames and Samba mount changes.
+async function windowsDiscProfile(prefix, disc, rom) {
+    const ordinary = {prefix};
+    if (!disc || !/^[0-9a-f]{8}$/.test(disc.serial) || !/\.exe$/i.test(rom.location)) return ordinary;
+    const key = createHash("sha256").update(JSON.stringify([disc.label, disc.serial])).digest("hex").slice(0, 16);
+    const privatePrefix = prefix + "-guystation-win95-" + key;
+    const installed = path.resolve(rom.location).startsWith(path.join(privatePrefix, "drive_c") + path.sep);
+    // Don't silently move existing installations (and their saves) to a
+    // different prefix. A Win16 installer can also install a Win32 game.
+    if (!installed && !/^disc\//i.test(rom.name)) return ordinary;
+    const data = await discProbe(rom.location, 8 * MIB).catch(() => null);
+    const offset = data && data.length >= 64 && data.readUInt16LE(0) === 0x5a4d && data.readUInt32LE(60);
+    const win16 = offset >= 64 && offset + 64 <= data.length &&
+        data.readUInt16LE(offset) === 0x454e && data[offset + 54] === 2;
+    if (!win16 && !installed) return ordinary;
+    // A 16-bit executable alone isn't a reason to impose a 256-color desktop.
+    const indexed = win16 && /(?:must be in|requires?|only runs? in|set (?:to|for))\s+(?:an? )?256[ -]colou?rs?\b|\bpaletti[sz]ed device\b/i.test(data.toString("latin1"));
+    const profile = {prefix: privatePrefix, win95: true, indexed};
+    // Win16 NE import names are length-prefixed. Only the Miles streaming
+    // driver needs the shorter waveOut read-ahead.
+    const imports = ["MSS16", "AIL_WAVEOUTOPEN", "AIL_LOAD_SAMPLE_BUFFER"];
+    if (win16 && imports.every(name => data.includes(String.fromCharCode(name.length) + name))) {
+        profile.milesStreaming = true;
+    }
+    return profile;
+}
+
+async function windowsDiscEnvironment(host, profile, helpers = path.resolve("node_modules/.guystation")) {
+    const env = {...host, WINEPREFIX: profile.prefix};
+    if (!profile.win95) return env;
+    // Modern printer drivers can crash old print dialogs on startup. Keep
+    // printer discovery off from wineboot onwards in the private prefix.
+    env.WINEARCH = "win32";
+    env.CUPS_SERVER = "/dev/null";
+    function useModules(folder, names) {
+        env.WINEPATH = ["Z:" + folder.replace(/\//g, "\\"), env.WINEPATH].filter(Boolean).join(";");
+        env.WINEDLLOVERRIDES = [names + "=n,b", env.WINEDLLOVERRIDES].filter(Boolean).join(";");
+    }
+    if (profile.indexed) {
+        const folder = path.join(helpers, "win16");
+        try {
+            await fs.access(path.join(helpers, "indexed-display"), require("fs").constants.X_OK);
+            for (const name of ["gdi.exe16", "user.exe16"]) await fs.access(path.join(folder, name));
+        } catch (_) { fail("This game needs 256-color support. Run sh scripts/build-native.sh and sh scripts/install-wine-legacy.sh on GuyStation."); }
+        useModules(folder, "gdi.exe16,user.exe16");
+    }
+    if (profile.milesStreaming) {
+        const audio = path.join(helpers, "win16", "audio");
+        // Existing installations can still use Wine's own audio modules.
+        try {
+            for (const name of ["mmsystem.dll16", "gswinmm.dll"]) await fs.access(path.join(audio, name));
+        } catch (_) { return env; }
+        useModules(audio, "mmsystem.dll16");
+    }
+    return env;
+}
+
+async function peStrings(file) {
+    const data = await discProbe(file, 8 * MIB);
+    if (!data || data.length < 64 || data.readUInt16LE(0) !== 0x5a4d) return;
+    const pe = data.readUInt32LE(0x3c);
+    if (pe < 64 || pe + 26 > data.length || data.readUInt32LE(pe) !== 0x4550 ||
+        data.readUInt16LE(pe + 4) !== 0x14c || data.readUInt16LE(pe + 24) !== 0x10b) return;
+    const strings = data.toString("latin1").toLowerCase();
+    return token => strings.includes("\0" + token.toLowerCase() + "\0");
+}
+
+// Some CD launchers start Game.exe with a data directory as the sole
+// argument. Require the launcher itself to name both, and the same disc
+// marker to appear at the root and in that directory.
+async function cdDataGame(directory) {
+    const root = path.join(directory, "disc");
+    if (!(await fs.lstat(root)).isDirectory()) return;
+    const entries = await fs.readdir(root, {withFileTypes: true});
+    const loader = entries.find(item => item.isFile() && /^autorun\.exe$/i.test(item.name));
+    if (!loader) return;
+    const contains = await peStrings(path.join(root, loader.name));
+    if (!contains || !contains("game.exe")) return;
+    const dirs = new Map(entries.filter(item => item.isDirectory()).map(item => [item.name.toLowerCase(), item.name]));
+    for (const item of entries) {
+        if (!item.isFile() || !/^[a-z0-9][a-z0-9 _.-]*\.dat$/i.test(item.name)) continue;
+        const folder = dirs.get(item.name.slice(0, -4).toLowerCase());
+        if (!folder || !contains(folder + "\\CD\\")) continue;
+        const inside = await fs.readdir(path.join(root, folder), {withFileTypes: true});
+        const subdir = inside.find(entry => entry.isDirectory() && /^cd$/i.test(entry.name));
+        if (!subdir) continue;
+        const cd = path.join(root, folder, subdir.name);
+        const copies = await fs.readdir(cd, {withFileTypes: true});
+        const match = copies.find(entry => entry.isFile() && entry.name.toLowerCase() === item.name.toLowerCase());
+        if (!match) continue;
+        const marker = await discProbe(path.join(root, item.name), 64 * 1024);
+        const copy = await discProbe(path.join(cd, match.name), 64 * 1024);
+        if (marker && copy && marker.equals(copy)) {
+            return {executable: "game.exe", dataPath: "\\" + folder + "\\" + subdir.name + "\\", marker: item.name};
+        }
+    }
+}
+
+async function windowsDiscGame(directory, installed) {
+    try {
+        // The installer monitor only needs a hint to rank new executables.
+        if (!installed) {
+            const game = await cdDataGame(directory);
+            return game && {executable: game.executable};
+        }
+        if (!path.isAbsolute(installed) || !/\.exe$/i.test(installed)) return;
+        const executable = path.basename(installed).toLowerCase();
+        const contains = await peStrings(installed);
+        if (!contains || !contains("d3d8.dll") || !contains("Direct3DCreate8")) return;
+        if (["/width", "/height", "/windowed"].every(contains)) {
+            const profile = {executable, wineUseDesktopSize: true};
+            // The tested DirectSound engine needs a little extra buffering.
+            // A DirectSound import alone doesn't identify this engine.
+            if (["dsound.dll", "/lowqualitysound", "/highqualitysound"].every(contains)) profile.wineAudioLatencyMs = 60;
+            return profile;
+        }
+        const game = await cdDataGame(directory);
+        if (game && executable === game.executable && contains(game.marker)) {
+            return {executable, dataPath: game.dataPath, desktop: true};
+        }
+    } catch (_) { return; }
+}
+
+// Use the resolved local filename for detection. On a Samba station the
+// configured path may belong to a different account or fall back to setup.
+async function prepareWindowsDisc({prefix, directory, entry, rom, host = process.env}) {
+    const profile = await windowsDiscProfile(prefix, entry.disc, rom);
+    const env = await windowsDiscEnvironment(host, profile);
+    const drive = await attachWindowsDisc({...profile, directory, disc: entry.disc});
+    const installed = rom.name !== entry.installer && path.isAbsolute(rom.name);
+    const game = installed && !profile.indexed && await windowsDiscGame(directory, rom.location);
+    return {
+        env, indexed: !!profile.indexed, desktop: !!(profile.indexed || (game && game.desktop)),
+        dataPath: game && game.dataPath ? drive + game.dataPath : undefined,
+        settings: {...game, ...entry}
+    };
+}
+
+// Some older games switch the physical output to 640x480 and can hang before
+// drawing its first frame. Give Wine a fullscreen, single-mode X display.
+// The host window keeps the launch tag for Home, resume and screencast input.
+async function startDiscDesktop(host, pulse = host, indexed = false) {
+    const id = randomBytes(12).toString("hex");
+    const title = "GuyStation-" + id;
+    const auth = path.join(os.tmpdir(), title + ".Xauthority");
+    // A single FamilyWild entry with an empty display number lets Xephyr
+    // allocate a free display before we know its number. Only this server
+    // receives the cookie, never the user's normal X11 authentication file.
+    const cookie = Buffer.concat([Buffer.from([255, 255, 0, 0, 0, 0, 0, 18]),
+        Buffer.from("MIT-MAGIC-COOKIE-1"), Buffer.from([0, 16]), randomBytes(16)]);
+    await fs.writeFile(auth, cookie, {flag: "wx", mode: 0o600});
+    let server, manager, presenter, timer, closing;
+    function stop() {
+        if (closing) return closing;
+        process.removeListener("exit", stop);
+        clearTimeout(timer);
+        if (presenter) presenter.kill();
+        if (manager) manager.kill();
+        if (server) server.kill();
+        closing = fs.unlink(auth).catch(() => {});
+        return closing;
+    }
+    process.once("exit", stop);
+    try {
+        const display = await new Promise((resolve, reject) => {
+            const mode = indexed ? ["-screen", "0", "640x480x8", "-cc", "3"] :
+                ["-fullscreen", "-no-host-grab", "-title", title];
+            server = spawn(indexed ? "Xvfb" : "Xephyr", ["-displayfd", "3", "-auth", auth, "-nolisten", "tcp",
+                "-noreset", ...mode], {env: host, stdio: ["ignore", "ignore", "ignore", "pipe"]});
+            timer = setTimeout(() => reject(new Error("Wine display timed out")), 5000);
+            server.once("error", reject);
+            server.once("exit", () => { stop(); reject(new Error("Wine display closed")); });
+            server.stdio[3].once("error", reject);
+            server.stdio[3].once("data", data => resolve(data.toString().trim()));
+        });
+        clearTimeout(timer);
+        if (!/^\d+$/.test(display)) throw new Error("Invalid Wine display");
+        const env = {...host, DISPLAY: ":" + display, XAUTHORITY: auth};
+        // The nested X server has no PulseAudio properties. Under sudo Wine
+        // would otherwise open the first ALSA card instead of the TV audio.
+        if (!env.PULSE_SERVER && pulse.PULSE_RUNTIME_PATH) {
+            env.PULSE_SERVER = "unix:" + path.join(pulse.PULSE_RUNTIME_PATH, "native");
+        }
+        const options = {env: host, timeout: 3000};
+        if (indexed) {
+            await new Promise((resolve, reject) => {
+                presenter = spawn(path.resolve("node_modules/.guystation/indexed-display"), [env.DISPLAY, auth, "GuyStation PC"],
+                    {env: host, stdio: ["ignore", "pipe", "ignore"]});
+                timer = setTimeout(() => reject(new Error("Palette display timed out")), 5000);
+                presenter.once("error", reject);
+                presenter.once("exit", () => { stop(); reject(new Error("Palette display closed")); });
+                presenter.stdout.once("data", () => resolve());
+            });
+            clearTimeout(timer);
+        } else {
+            // Xephyr doesn't publish a PID by default. Tag only our unique window.
+            const {stdout} = await execFile("xdotool", ["search", "--sync", "--onlyvisible", "--name", "^" + title + "$"], options);
+            const window = stdout.trim();
+            if (!/^\d+$/.test(window)) throw new Error("Missing Wine display window");
+            await execFile("xprop", ["-id", window, "-f", "_NET_WM_PID", "32c", "-set", "_NET_WM_PID", String(server.pid)], options);
+            await execFile("xdotool", ["set_window", "--name", "GuyStation PC", window], options);
+        }
+        manager = spawn("openbox", ["--sm-disable"], {env, stdio: "ignore"});
+        manager.once("error", stop);
+        for (let i = 0; !closing && i < 40; ++i) {
+            const check = await execFile("xprop", ["-root", "_NET_SUPPORTING_WM_CHECK"], {env, timeout: 1000});
+            if (!closing && /0x[0-9a-f]+/i.test(check.stdout)) return {env, stop};
+            await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        throw new Error("Wine display unavailable");
+    } catch (err) {
+        await stop();
+        throw err;
+    }
+}
+
 // Early InstallShield launchers can reject a machine with more than 2 GB
 // of RAM. Identify the installer by its companion files, never by game name.
 async function installerEnvironment(rom, env, helpers = path.resolve("node_modules/.guystation")) {
@@ -313,4 +576,5 @@ async function installerEnvironment(rom, env, helpers = path.resolve("node_modul
     return {...env, LD_PRELOAD: [helper, env.LD_PRELOAD].filter(Boolean).join(":")};
 }
 
-module.exports = {scanWindows, readWindows, attachWindowsDisc, installerEnvironment};
+module.exports = {scanWindows, readWindows, verifyWindowsDisc, prepareWindowsDisc, attachWindowsDisc, windowsDiscProfile, windowsDiscEnvironment,
+    windowsDiscGame, startDiscDesktop, installerEnvironment};

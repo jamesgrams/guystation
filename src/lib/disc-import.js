@@ -11,7 +11,75 @@ const windows = require("./disc-windows");
 
 const changed = "The disc changed. Scan the drive again and choose a disc.";
 const busy = "This drive is already reading a disc.";
-const interrupted = "Disc import was interrupted. Delete this item and add it again.";
+const interrupted = "Disc import was interrupted. Use Update Game to try again.";
+
+async function fileInfo(file) {
+    try { return await fs.lstat(file); }
+    catch (err) { if (err.code !== "ENOENT") throw err; }
+}
+
+// The reader produces exactly one file or one Windows disc tree. Keep the
+// old copy alongside it until metadata points at the complete new copy.
+async function publish(directory, stage, name, previous) {
+    const target = path.join(directory, name);
+    const source = path.join(stage, name);
+    const existing = await fileInfo(target);
+    if (existing) {
+        if (name === "disc") {
+            if (!previous || !previous.disc) throw new Error("The game already contains an unrelated disc folder.");
+            await windows.verifyWindowsDisc(directory, previous.disc);
+        } else if (!previous || previous.rom !== name || !existing.isFile()) {
+            throw new Error("A file already exists in the game folder.");
+        }
+    }
+    const {ino} = await fs.lstat(source);
+    const receipt = path.join(stage, "publishing.json");
+    await fs.writeJson(receipt + ".tmp", {name, ino});
+    await fs.rename(receipt + ".tmp", receipt);
+    if (existing) await fs.rename(target, path.join(stage, "previous"));
+    await fs.rename(source, target);
+}
+
+// Also called at startup if the server stopped between the two renames
+// or before the metadata commit. Only undo the file we actually published.
+async function rollbackDisc(directory, token) {
+    if (!/^[a-f0-9]{32}$/.test(token)) return;
+    const stage = path.join(directory, ".guystation-disc-" + token);
+    const info = await fileInfo(stage);
+    if (!info || !info.isDirectory()) return;
+    const receipt = path.join(stage, "publishing.json");
+    if (await fileInfo(receipt)) {
+        const {name, ino} = await fs.readJson(receipt);
+        if (!/^(disc|Track [0-9]+\.flac|Title [0-9]+\.mp4)$/.test(name)) throw new Error("Invalid disc import file.");
+        const target = path.join(directory, name);
+        const current = await fileInfo(target);
+        const previous = path.join(stage, "previous");
+        if (current && current.ino === ino) await fs.rename(target, path.join(stage, name));
+        if (await fileInfo(previous)) {
+            if (await fileInfo(target)) throw new Error("Could not restore the previous disc over a different file.");
+            await fs.rename(previous, target);
+        }
+    }
+    await fs.remove(stage);
+}
+
+function windowsReplacement(previous, fields) {
+    const old = previous && previous.disc;
+    if (old && old.serial && old.serial === fields.disc.serial && old.label === fields.disc.label) {
+        // Installed executables live in each station's Wine prefix. Keep
+        // the user's launch choice when refreshing the same physical disc.
+        if (previous.installer && previous.rom && path.isAbsolute(previous.rom)) {
+            const installer = fields.romCandidates.includes(previous.installer) ? previous.installer : fields.rom;
+            return {disc: fields.disc, installer};
+        }
+        if (fields.romCandidates.includes(previous.rom)) fields.rom = previous.rom;
+    } else if (old) {
+        // These switches belong to the previous game's executable. Clear
+        // them only when the replacement disc is successfully published.
+        return {wineUseDesktopSize: null, wineAudioLatencyMs: null, ...fields, installer: null};
+    }
+    return {...fields, installer: null};
+}
 
 // Only enumerate kernel optical drives. A browser never supplies a device,
 // source filename, extraction command, or output path.
@@ -98,21 +166,35 @@ function createDiscImporter({names = driveNames, info = describe, refresh, progr
         return discs;
     }
 
-    async function start(system, selection, directory) {
+    async function start(system, selection, directory, {replace = false} = {}) {
         if (stopping) throw new Error(interrupted);
         const disc = Array.from(scans.values()).find(item => item.system === system && selection && item.id === selection.id);
         if (!disc) throw new Error(changed);
-        if (jobs.has(disc.drive) || scanning.has(disc.drive)) throw new Error(busy);
+        if (jobs.has(disc.drive) || scanning.has(disc.drive) ||
+            Array.from(jobs.values()).some(job => job.directory === directory)) throw new Error(busy);
         if (!disc.tracks.some(t => t.number === selection.track)) throw new Error("Choose a track on the selected disc.");
         const job = {directory, token: randomBytes(16).toString("hex"), signal: new EventEmitter()};
         jobs.set(disc.drive, job);
         // Register completion before yielding. Shutdown can race the very
         // first mkdir, before a reader or its abort listener even exists.
         const ready = (async () => {
+            const metadata = path.join(directory, "metadata.json");
+            const pending = {status: "downloading", percent: 0, discImport: job.token, discError: null};
+            if (replace) {
+                if (!(await fs.lstat(directory)).isDirectory() || !(await fs.lstat(metadata)).isFile()) {
+                    throw new Error("Select an existing game folder without links.");
+                }
+                await updateMetadataFile(metadata, current => {
+                    if (current.isPlaylist || current.status === "downloading") throw new Error("This item cannot be replaced right now.");
+                    job.previous = {...current};
+                    return pending;
+                });
+                if (!job.previous) throw new Error("The game no longer exists.");
+                return;
+            }
             await fs.mkdir(directory);
             try {
-                await updateMetadataFile(path.join(directory, "metadata.json"),
-                    {status: "downloading", percent: 0, discImport: job.token});
+                await updateMetadataFile(metadata, pending);
             } catch (err) {
                 await fs.remove(directory);
                 throw err;
@@ -125,11 +207,17 @@ function createDiscImporter({names = driveNames, info = describe, refresh, progr
         if (refresh && !stopping) job.done.then(refresh).catch(err => console.warn("Could not refresh the library:", err.message));
     }
 
-    async function importTrack({directory, signal, token}, disc, number) {
+    async function importTrack({directory, signal, token, previous}, disc, number) {
         const stage = path.join(directory, ".guystation-disc-" + token);
         const metadata = path.join(directory, "metadata.json");
-        const update = fields => updateMetadataFile(metadata, current =>
-            current.discImport === token && current.status === "downloading" ? fields : {});
+        async function update(fields) {
+            let owned = false;
+            await updateMetadataFile(metadata, current => {
+                owned = current.discImport === token && current.status === "downloading";
+                return owned ? fields : {};
+            });
+            if (!owned) throw new Error("The game changed during the disc import.");
+        }
         let updates = Promise.resolve(), last = 0;
         function progress(value) {
             const percent = Math.min(99, Math.floor(value));
@@ -137,43 +225,46 @@ function createDiscImporter({names = driveNames, info = describe, refresh, progr
             last = percent;
             updates = updates.then(() => update({percent})).then(progressChanged).catch(() => {});
         }
-        const installed = [];
+        let created = false, fields;
         try {
             if (signal.aborted) throw new Error(interrupted);
             await fs.mkdir(stage, {mode: 0o700});
+            created = true;
             // Re-read the drive after the user has finished filling out the form.
             const current = await inspect(disc.drive, disc.system, signal);
             if (signal.aborted) throw new Error(interrupted);
             if (!current || current.id !== disc.id) throw new Error(changed);
             const {device, kind, fingerprint} = current;
             const track = current.tracks.find(item => item.number === number);
-            let fields;
             if (kind === "windows") {
                 fields = await readers.readWindows({device, directory: stage, fingerprint, progress, signal});
+                fields = windowsReplacement(previous, fields);
             } else {
                 await checkMediaSpace(stage, kind, track);
                 const rom = kind === "audio" ? "Track " + number + ".flac" : "Title " + number + ".mp4";
                 await readers.readMedia({device, kind, track, output: path.join(stage, rom), progress, signal});
-                fields = {rom};
+                fields = {rom, installer: null, disc: null, romCandidates: null};
             }
             await updates;
             if (signal.aborted) throw new Error(interrupted);
-            // Publish only complete output. Save data may already have been
-            // created in the new game directory during the first catalog scan.
-            for (const name of await fs.readdir(stage)) {
-                const target = path.join(directory, name);
-                if (await fs.pathExists(target)) throw new Error("A file already exists in the game folder.");
-                await fs.rename(path.join(stage, name), target);
-                installed.push(target);
-            }
+            await publish(directory, stage, kind === "windows" ? "disc" : fields.rom, previous);
             if (signal.aborted) throw new Error(interrupted);
             await update({...fields, status: null, percent: null, discImport: null, discError: null});
         } catch (err) {
             await updates;
-            for (const file of installed) await fs.remove(file);
-            await update({status: "failed", percent: null, discError: signal.aborted ? interrupted : message(err)});
-        } finally {
-            await fs.remove(stage);
+            if (created) await rollbackDisc(directory, token);
+            const restored = previous && previous.rom && !previous.status;
+            await update({status: restored ? null : "failed", percent: null, discImport: restored ? null : token,
+                discError: signal.aborted ? interrupted : message(err)});
+            return;
+        }
+        // Cleanup after commit must never roll back a successful replacement.
+        await fs.remove(stage);
+        if (disc.system === "media" && previous && previous.rom !== fields.rom &&
+            /^(Track [0-9]+\.flac|Title [0-9]+\.mp4)$/.test(previous.rom)) {
+            const old = path.join(directory, previous.rom);
+            const info = await fileInfo(old);
+            if (info && info.isFile()) await fs.unlink(old);
         }
     }
 
@@ -191,4 +282,4 @@ function createDiscImporter({names = driveNames, info = describe, refresh, progr
     return {scan, start, cancel, shutdown};
 }
 
-module.exports = {createDiscImporter, interrupted, message};
+module.exports = {createDiscImporter, rollbackDisc, interrupted, message};

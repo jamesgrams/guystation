@@ -605,8 +605,12 @@ async function checkSharedQuit(page, events) {
     } : null}), {id, title});
     await setTV("tv-one", "Train & Friends");
     assert.strictEqual(await page.$$eval(".modal #shadow-games-form li", rows => rows.length), 4);
-    assert.match(await page.$eval(".modal #shadow-games-form li", row => row.innerText), /Train & Friends.*TV.*Steam.*Paused/s);
+    assert.match(await page.$eval(".modal #shadow-games-form li", row => row.innerText), /Train & Friends.*GuyStation.*Steam.*Paused/s);
+    assert.deepStrictEqual(await page.$$eval(".modal #shadow-games-form li:first-child button",
+        buttons => buttons.map(button => button.getAttribute("aria-label"))),
+        ["Open Train & Friends on GuyStation", "Quit Train & Friends on GuyStation"]);
     await page.evaluate(() => click('.modal button[data-quit-id="tv-one"]'));
+    assert.match(await page.$eval(".modal #are-you-sure", form => form.innerText), /on GuyStation for everyone/);
     await setTV("tv-two", "Changed title");
     await page.evaluate(() => {
         window.tvRequests = [];

@@ -130,7 +130,7 @@ class Players {
             if (index < 0) throw new Error("Choose an existing player.");
             select(id);
         } else if (action === "follow") {
-            if (!device) throw new Error("Choose a device to follow the TV.");
+            if (!device) throw new Error("Choose a device to follow GuyStation.");
             next.devices = {...next.devices};
             delete next.devices[device];
             if (!Object.keys(next.devices).length) delete next.devices;

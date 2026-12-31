@@ -2,7 +2,7 @@ const assert = require("assert");
 const fs = require("fs");
 const http = require("http");
 const puppeteer = require("puppeteer");
-const {createPipVideo} = require("../src/lib/pip-video");
+const {createPipVideo, findVideo} = require("../src/lib/pip-video");
 
 async function site() {
     const server = http.createServer((req, res) => {
@@ -169,22 +169,74 @@ async function run() {
         await controller.dispose();
         controller = null;
 
+        // A large disabled player can arrive before the playable one in another
+        // frame. It must not win PiP selection or be started by the scanner.
+        await page.goto(host.url);
+        await page.evaluate(addVideo, {id: "disabled", width: 760, height: 280, disabled: true, paused: true});
+        controller = createPipVideo(page);
+        const starting = controller.start(3500);
+        const alternate = await embed(page, player.url + "/eligible");
+        await alternate.evaluate(addVideo, {id: "allowed", width: 360, height: 200, paused: true, shadow: true});
+        await starting;
+        assert((await videoState(alternate, "allowed")).pip);
+        assert((await videoState(page, "disabled")).paused);
+        await controller.run("stop");
+        await controller.dispose();
+        controller = null;
+        // Media remote discovery has no PiP requirement.
+        await alternate.evaluate(() => videos.allowed.pause());
+        const ordinary = await findVideo(page, Date.now() + 1000);
+        assert.strictEqual(await ordinary.el.evaluate(el => el.id), "disabled");
+        await ordinary.el.dispose();
+
         // A new player document can explicitly opt out, either by element or by
         // browser-enforced Permissions Policy. Neither may be forced into PiP.
+        const present = el => { el.dataset.presented = "yes"; };
         for (const denied of [false, true]) {
             await page.goto(host.url);
             const restricted = await embed(page, player.url + (denied ? "/denied" : "/opt-out"));
             await restricted.evaluate(addVideo, {id: "restricted", width: 480, height: 270, disabled: !denied, paused: true});
             assert.strictEqual(await restricted.evaluate(() => document.pictureInPictureEnabled), !denied);
-            controller = createPipVideo(page);
-            await assert.rejects(controller.start(700), /Picture-in-Picture is unavailable/);
+            for (const presentation of [undefined, present]) {
+                controller = createPipVideo(page, presentation);
+                await assert.rejects(controller.start(700), denied ? /page does not allow/ : /player has disabled/);
+                await controller.dispose();
+                controller = null;
+            }
             const result = await videoState(restricted, "restricted");
             assert(!result.pip);
             assert.strictEqual(result.disabled, !denied);
             assert(result.paused);
-            await controller.dispose();
-            controller = null;
+            assert(!await restricted.evaluate(() => videos.restricted.dataset.presented));
         }
+
+        // Capture presents in the tab, so a missing native PiP API alone
+        // should not prevent an otherwise permitted remote picture.
+        await page.goto(host.url);
+        await page.evaluate(addVideo, {id: "inline", width: 480, height: 270, paused: true});
+        await page.evaluate(() => { videos.inline.requestPictureInPicture = undefined; });
+        controller = createPipVideo(page);
+        await assert.rejects(controller.start(700), /browser does not support native/);
+        assert((await videoState(page, "inline")).paused);
+        await controller.dispose();
+        controller = createPipVideo(page, present);
+        await controller.start(2500);
+        assert.strictEqual(await page.evaluate(() => videos.inline.dataset.presented), "yes");
+        assert(!(await videoState(page, "inline")).pip);
+        await controller.dispose();
+
+        // Some player settings are applied after playback has begun.
+        await page.evaluate(() => {
+            const video = videos.inline;
+            video.pause();
+            delete video.dataset.presented;
+            video.onplaying = () => { video.disablePictureInPicture = true; };
+        });
+        controller = createPipVideo(page, present);
+        await assert.rejects(controller.start(3000), /player has disabled/);
+        assert(!await page.evaluate(() => videos.inline.dataset.presented));
+        await controller.dispose();
+        controller = null;
         console.log("PiP video browser checks passed");
     } finally {
         if (controller) await controller.dispose();

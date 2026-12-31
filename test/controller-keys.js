@@ -45,7 +45,7 @@ for( const [label, name, symbol] of [
 ] ) {
     const code = client.KEYCODES[label];
     assert.strictEqual(x11.inputNames[code], symbol);
-    const button = {querySelector: () => ({innerText: label})};
+    const button = {classList: {contains: () => false}, querySelector: () => ({innerText: label})};
     client.handleKeyButton(button, true);
     client.handleKeyButton(button, false);
     for( const fields of [{key: "Audio" + name}, {code: "Audio" + name, key: "Unidentified"}, {key: name}] ) {

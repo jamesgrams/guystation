@@ -135,7 +135,7 @@ window.playerProfiles = (() => {
                 catch (err) { /* The station already removed this device's selection. */ }
             }
             standardSuccess(response, follow || choose ? null : "Players updated");
-            if (follow) createToast("Following TV · " + active.name);
+            if (follow) createToast("Following GuyStation · " + active.name);
             else if (choose) createToast((changed || isServer ? "Playing as " : "This device will keep playing as ") + active.name);
         }, standardFailure);
     }
@@ -292,9 +292,9 @@ window.playerProfiles = (() => {
             const list = JSON.parse(text).players;
             const current = list.profiles.find(p => p.id === list.active);
             const form = formFor("player-profiles", "Players");
-            if (isServer) note(form, "Playing as " + current.name + " on the TV. Devices following the TV will switch too.");
-            else if (list.independent) note(form, "Playing as " + current.name + " on this device. Follow TV to switch with the TV.");
-            else note(form, "Following the TV as " + current.name + ". Choose a player to use on this device only.");
+            if (isServer) note(form, "Playing as " + current.name + " on GuyStation. Devices following GuyStation will switch too.");
+            else if (list.independent) note(form, "Playing as " + current.name + " on this device. Choose Follow GuyStation to use the same player as the server.");
+            else note(form, "Following GuyStation as " + current.name + ". Choose a player to use on this device only.");
             const select = field(form, "player-select", "Player", "select");
             for (const p of list.profiles) select.add(new Option(p.name, p.id));
             select.value = current.id;
@@ -317,7 +317,7 @@ window.playerProfiles = (() => {
                 select.onchange();
                 form.appendChild(use);
                 if (!isServer && list.independent) {
-                    form.appendChild(createButton("Follow TV", () => change(list, {action: "follow", pin: pin && pin.value})));
+                    form.appendChild(createButton("Follow GuyStation", () => change(list, {action: "follow", pin: pin && pin.value})));
                 }
             } else showIcon(preview, current.icon);
             form.appendChild(createButton("Add Player", () => editor(list)));

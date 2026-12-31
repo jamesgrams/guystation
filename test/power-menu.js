@@ -69,8 +69,8 @@ async function openMenu(page, local, remote) {
         assert.strictEqual(await page.$(".modal #tv-menu-fullscreen"), null);
     } else {
         await page.waitForSelector(".modal #tv-menu-fullscreen:enabled");
-        assert.strictEqual(await label("tv-menu-fullscreen"), remote === null ? "Retry TV Fullscreen" :
-            remote ? "Exit Fullscreen on TV" : "Enter Fullscreen on TV");
+        assert.strictEqual(await label("tv-menu-fullscreen"), remote === null ? "Retry GuyStation Fullscreen" :
+            remote ? "Exit Fullscreen on GuyStation" : "Enter Fullscreen on GuyStation");
     }
 }
 
@@ -125,7 +125,7 @@ async function run() {
                 () => staleReply(true), {once: true});
         });
         await client.click(".modal #tv-menu-fullscreen");
-        await client.waitForFunction(() => document.querySelector(".modal #tv-menu-fullscreen").innerText === "Enter Fullscreen on TV");
+        await client.waitForFunction(() => document.querySelector(".modal #tv-menu-fullscreen").innerText === "Enter Fullscreen on GuyStation");
         await toggle(client, "tv-menu-fullscreen");
         await checkMode(tv, true, false);
         await checkMode(client, false, false);

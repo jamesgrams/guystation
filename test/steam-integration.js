@@ -198,7 +198,7 @@ async function run() {
         assert.notStrictEqual(switched.tvGame.tvSessionId, tvSessionId);
         for (const route of ["/launch/check", "/launch", "/quit"]) {
             const stale = await request("post", route, {...first, tvSessionId}, 422);
-            assert.match(stale.message, /game on the TV changed/);
+            assert.match(stale.message, /game on GuyStation changed/);
             assert.strictEqual(state.currentGame, "20");
         }
         assert(inputStates.length && inputStates.every(Boolean), "replacing a paused game never enables the menu mid-launch");

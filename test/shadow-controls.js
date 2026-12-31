@@ -124,7 +124,10 @@ async function profiles() {
         const ini = file => readEzNativeIni(read(".config/" + file), false, "=").values;
         assert.strictEqual(await fs.readFile(original, "utf8"), "[Joypad 0]\nA=Joystick 1 Button 1\n");
         await assert.rejects(prepareShadowControls({system: "snes", home: sourceHome, sourceHome}), /own home/);
-        const gba = ini("visualboyadvance-m/vbam.ini")["Joypad/1"];
+        const vbam = ini("visualboyadvance-m/vbam.ini");
+        assert.strictEqual(vbam.Sound.AudioAPI, "openal");
+        assert.strictEqual(vbam.Sound.Buffers, "4");
+        const gba = vbam["Joypad/1"];
         assert.deepStrictEqual([gba.A, gba.B, gba.L, gba.R, gba.Speed, gba.Start, gba.Capture],
             ["X", "Z", "C", "V", "W", "ENTER", "61:0"]);
         const snes = ini("snes9x/snes9x.conf");

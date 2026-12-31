@@ -7,7 +7,7 @@ const path = require("path");
 const {pathToFileURL} = require("url");
 const {spawn, execFile} = require("child_process");
 const {promisify} = require("util");
-const {createShadowDesktop} = require("./shadow-desktop");
+const {createShadowDesktop, graphicsCommand} = require("./shadow-desktop");
 const {prepareShadowControls, prepareShadowSpeed, createShadowControls, shadowPadKeys} = require("./shadow-controls");
 const {createSpeedControl} = require("./emulator-speed");
 const {translateEzKey} = require("./ez-bindings");
@@ -154,28 +154,6 @@ async function launchSteam({engine, directory, runtime}, env) {
     }
     env.LD_LIBRARY_PATH = libraries.join(":");
     if (!closing) emulator = spawn(executable, args, {env, cwd: directory, stdio: ["ignore", "ignore", "inherit"]});
-}
-
-async function graphicsCommand(system, command, args, env) {
-    const runtime = env.GUYSTATION_VIRTUALGL;
-    if (!runtime) return command;
-    const bin = path.join(runtime, "opt/VirtualGL/bin");
-    const launcher = path.join(bin, "vglrun");
-    const options = ["-d", "egl0", "-c", "proxy", "-ld", path.join(runtime, "usr/lib")];
-    // Check the actual driver inside this private desktop first. A device
-    // node alone doesn't guarantee a compatible hardware OpenGL context.
-    const probe = system === "ngc" || system === "wii" ? "eglxinfo" : "glxinfo";
-    const hardware = {...env};
-    delete hardware.LIBGL_ALWAYS_SOFTWARE;
-    hardware.XDG_CACHE_HOME = path.join(env.HOME, "graphics-cache");
-    const result = await run(launcher, [...options, path.join(bin, probe), "-B"],
-        {env: hardware, timeout: 3000}).catch(() => null);
-    const renderer = result && result.stdout.match(/OpenGL renderer string: (.+)/);
-    if (!renderer || /llvmpipe|softpipe|software|swrast/i.test(renderer[1])) return command;
-    delete env.LIBGL_ALWAYS_SOFTWARE;
-    env.XDG_CACHE_HOME = hardware.XDG_CACHE_HOME;
-    args.unshift(...options, command);
-    return launcher;
 }
 
 async function launchEmulator(spec) {

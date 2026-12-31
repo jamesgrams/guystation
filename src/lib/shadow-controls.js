@@ -337,7 +337,9 @@ async function prepareShadowControls(spec) {
         settings.General = {IniVersion: 2};
         settings.Joypad = {Default: 1, SDLGameControllerMode: 0};
         settings.ui = {allowJoystickBackgroundInput: 0};
-        settings.Sound = {...settings.Sound, AudioAPI: "sdl_audio"};
+        // SDL drains its 2048-sample queue in bursts, stalling several
+        // frames at a time. OpenAL queues a buffer per emulated frame.
+        settings.Sound = {...settings.Sound, AudioAPI: "openal", Buffers: 4};
     } else if (system === "snes") {
         settings.Input = {ControllerPort0: "joypad", ControllerPort1: "multitap"};
         settings.Emulation = {...settings.Emulation, SaveSRAMEveryNSeconds: 2};

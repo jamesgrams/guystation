@@ -963,7 +963,7 @@ async function concurrentGames() {
 
 async function shadowGraphics() {
     const session = await fs.readFile(require.resolve("../src/lib/shadow-session"), "utf8");
-    const worker = await fs.readFile(require.resolve("../src/lib/shadow-worker"), "utf8");
+    const desktop = await fs.readFile(require.resolve("../src/lib/shadow-desktop"), "utf8");
     const devices = new Set();
     const context = vm.createContext({__dirname, path, fs: {
         existsSync: () => true, mkdirSync() {},
@@ -987,7 +987,7 @@ async function shadowGraphics() {
     assert.deepStrictEqual(args.slice(0, 6), ["--dev-bind", "/dev/nvidiactl", "/dev/nvidiactl",
         "--dev-bind", "/dev/nvidia0", "/dev/nvidia0"]);
     assert(!args.includes("/dev/dri/card0") && !args.includes("/dev/nvidia-modeset"));
-    const command = vm.runInContext("(" + worker.match(/^async function graphicsCommand\([^]*?^\}/m)[0] + ")", context);
+    const command = vm.runInContext("(" + desktop.match(/^async function graphicsCommand\([^]*?^\}/m)[0] + ")", context);
     const flags = ["-b", "game.iso"];
     for (const output of [null, "llvmpipe (LLVM)", "hardware"]) {
         context.run = async (file, probe, options) => {
@@ -1007,6 +1007,22 @@ async function shadowGraphics() {
             assert.deepStrictEqual(flags, ["-b", "game.iso"]);
         }
     }
+    const pc = {HOME: "/player", DISPLAY: ":5", PULSE_SERVER: "unix:/run/player/pulse/native"};
+    const wineArgs = ["start", "/wait", "/unix", "/game/Game.exe", "G:\\Mania\\CD\\"];
+    const original = wineArgs.slice();
+    context.run = async () => { throw new Error("No i386 driver"); };
+    assert.strictEqual(await command("pc", "wine", wineArgs, pc, "/vgl"), "wine");
+    assert.deepStrictEqual(wineArgs, original);
+    context.run = async (file, probe, options) => {
+        assert(probe.includes("/vgl-i386/opt/VirtualGL/bin/glxinfo"));
+        assert.strictEqual(options.env.DISPLAY, ":5");
+        return {stdout: "OpenGL renderer string: hardware"};
+    };
+    assert.strictEqual(await command("pc", "wine", wineArgs, pc, "/vgl"), "/vgl/opt/VirtualGL/bin/vglrun");
+    assert(wineArgs.includes("/vgl/usr/lib:/vgl-i386/usr/lib"));
+    assert.deepStrictEqual(wineArgs.slice(-6), ["wine", ...original]);
+    assert.strictEqual(pc.PULSE_SERVER, "unix:/run/player/pulse/native");
+    assert.strictEqual(pc.XDG_CACHE_HOME, undefined);
 }
 
 async function dolphinStartup() {

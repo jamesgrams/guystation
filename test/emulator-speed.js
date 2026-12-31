@@ -190,6 +190,14 @@ async function profiles(home) {
     assert.strictEqual(gba["Joypad/1"].Speed, "Joy1-Button5,F12");
     assert.strictEqual(gba.preferences.speedupThrottle, "200");
     assert.strictEqual(gba.preferences.speedupFrameSkip, "0");
+    assert.strictEqual(gba.preferences.speedupThrottleFrameSkip, "1");
+    const openal = configureSpeed("gba", configs.gba.replace("sdl_audio", "openal") +
+        "throttle=100\nframeSkip=0\nspeedupThrottle=100\nspeedupThrottleFrameSkip=0\n");
+    assert.deepStrictEqual(openal.plan, {hold: "F12", label: "2×"});
+    const prefs = ini(openal.text).preferences;
+    assert.deepStrictEqual([prefs.throttle, prefs.frameSkip], ["100", "0"]);
+    assert.deepStrictEqual([prefs.speedupThrottle, prefs.speedupFrameSkip, prefs.speedupThrottleFrameSkip], ["200", "0", "1"]);
+    assert.deepStrictEqual(configureSpeed("gba", openal.text), openal);
     assert.strictEqual(ini(configureSpeed("nds", configs.nds).text).JOYKEYS.Boost, "517");
     assert(configureSpeed("ps1", configs.ps1).text.includes("EMU_FASTFORWARDS=65289,0,0"));
     assert.deepStrictEqual(configureSpeed("sg", configs.sg).plan.speeds.map(step => step.key), ["F2", "F3", "F4", "F6"]);

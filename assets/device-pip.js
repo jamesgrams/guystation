@@ -38,8 +38,8 @@ window.devicePip = (() => {
         socket.on("pip-control", ({session, action}) => {
             if (current && current.session === session && current.player) current.player.control(action);
         });
-        socket.on("pip-ended", ({session, reason}) => {
-            if (current && current.session === session) end(current, reason, false);
+        socket.on("pip-ended", ({session, reason, error}) => {
+            if (current && current.session === session) end(current, reason, false, error);
         });
         socket.on("disconnect", () => {
             if (current) end(current, "disconnected", false);
@@ -85,7 +85,7 @@ window.devicePip = (() => {
         function populate(devices) {
             const before = select.value;
             const tv = devices.find(d => d.tv);
-            select.replaceChildren(new Option(tv ? tv.name : "GuyStation TV", "tv"));
+            select.replaceChildren(new Option(tv ? tv.name : "GuyStation", "tv"));
             for (const device of devices) {
                 if (device.tv) continue;
                 const busy = device.busy && !(current && current.sender && current.target === device.id);
@@ -156,12 +156,12 @@ window.devicePip = (() => {
         connection.emit("pip-accept", {session});
     }
 
-    function end(call, reason = "ended", notify = true) {
+    function end(call, reason = "ended", notify = true, error) {
         if (call !== current) return;
         current = null;
         if (notify && call.session && connection.connected) connection.emit("pip-stop", {session: call.session, reason});
         if (call.player) call.player.close();
-        if (!notify || reason === "failed" || reason === "timeout") createToast(messages[reason] || messages.ended);
+        if (!notify || reason === "failed" || reason === "timeout") createToast(error || messages[reason] || messages.ended);
         refresh();
     }
 

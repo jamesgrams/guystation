@@ -91,13 +91,13 @@ window.screenMirror = (() => {
 
     function deviceName() {
         const agent = navigator.userAgent;
-        const platform = isServer ? "GuyStation TV" : /iPhone/.test(agent) ? "iPhone" :
+        const platform = isServer ? "GuyStation" : /iPhone/.test(agent) ? "iPhone" :
             /iPad/.test(agent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1) ? "iPad" :
             /Android/.test(agent) ? "Android" : /Macintosh/.test(agent) ? "Mac" :
             /Windows/.test(agent) ? "Windows" : /Linux/.test(agent) ? "Linux" : "Browser";
         try {
             const saved = localStorage.getItem(isServer ? "guystationCastTVName" : "guystationCastName");
-            if (saved) return saved;
+            if (saved && !(isServer && /^(?:GuyStation )?TV$/i.test(saved))) return saved;
         } catch (_) { /* Private browsing can disable storage. */ }
         return platform;
     }
@@ -177,7 +177,7 @@ window.screenMirror = (() => {
 
     function youtubeControls(form) {
         if (!isServer || !window.guystationYoutubeCast) {
-            element(form, "small", "For YouTube, enable Receive YouTube on the TV in Messages → Cast. Then use the Cast button in the YouTube app on the same Wi-Fi.");
+            element(form, "small", "For YouTube, enable Receive YouTube on GuyStation in Messages → Cast. Then use the Cast button in the YouTube app on the same Wi-Fi.");
             return;
         }
         const group = element(form, "div", null, "youtube-cast");
@@ -185,11 +185,11 @@ window.screenMirror = (() => {
         toggle.type = "checkbox";
         toggle.id = "receive-youtube";
         const help = element(group, "small");
-        const launch = button(group, "Open YouTube on TV", async () => {
+        const launch = button(group, "Open YouTube on GuyStation", async () => {
             launch.disabled = true;
             try {
                 if (!await window.guystationYoutubeCast("open")) createToast("Quit the current game or video before opening YouTube.");
-            } catch (_) { createToast("Couldn’t open YouTube on TV."); }
+            } catch (_) { createToast("Couldn’t open YouTube on GuyStation."); }
             finally { launch.disabled = false; }
         });
         async function update(action) {
@@ -204,10 +204,10 @@ window.screenMirror = (() => {
                 launch.hidden = !toggle.checked;
                 help.textContent = toggle.checked ?
                     "In the YouTube app, tap Cast and choose GuyStation. If it’s missing, open YouTube here and link with a TV code in Settings." :
-                    "Let anyone on your local network start YouTube from their phone while the TV is idle.";
+                    "Let anyone on your local network start YouTube from their phone while GuyStation is idle.";
             } catch (_) {
                 toggle.checked = false;
-                help.textContent = "Couldn’t start YouTube discovery. Check the TV’s network connection and try again.";
+                help.textContent = "Couldn’t start YouTube discovery. Check GuyStation’s network connection and try again.";
             } finally { toggle.disabled = false; }
         }
         toggle.onchange = () => update(toggle.checked ? "enable" : "disable");
@@ -470,7 +470,7 @@ window.screenMirror = (() => {
                 selectedFile || (gallery && gallery.token) ? "Only this file will be shared. Keep GuyStation open while casting." :
                 android && audio.checked ? "Screen sharing can include media and games from other apps. Android asks for microphone permission, but the microphone stays off. Some apps block sound." :
                 android ? "Choose what to share in Android. Screen only, without sound." :
-                isServer ? "Share the TV display, including anything you open next." :
+                isServer ? "Share the GuyStation display, including anything you open next." :
                 "Audio is shared when the browser supports it.";
         }
         share.id = "mirror-share-screen";

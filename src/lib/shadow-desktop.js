@@ -7,6 +7,31 @@ const {promisify} = require("util");
 const puppeteer = require("puppeteer");
 const run = promisify(execFile);
 
+// Both Shadow Launch and a nested Wine desktop need a working GPU inside
+// the game display. Check the driver's actual renderer before wrapping it.
+async function graphicsCommand(system, command, args, env, runtime = env.GUYSTATION_VIRTUALGL) {
+    if (!runtime) return command;
+    const wine = system === "pc";
+    const launcher = path.join(runtime, "opt/VirtualGL/bin/vglrun");
+    // Wine starts a 64-bit loader but the disc game uses 32-bit OpenGL.
+    const client = wine ? runtime + "-i386" : runtime;
+    const libs = [path.join(runtime, "usr/lib")];
+    if (wine) libs.push(path.join(client, "usr/lib"));
+    const options = ["-d", "egl0", "-c", "proxy", "-ld", libs.join(":")];
+    const probe = system === "ngc" || system === "wii" ? "eglxinfo" : "glxinfo";
+    const hardware = {...env};
+    delete hardware.LIBGL_ALWAYS_SOFTWARE;
+    if (!wine) hardware.XDG_CACHE_HOME = path.join(env.HOME, "graphics-cache");
+    const result = await run(launcher, [...options, path.join(client, "opt/VirtualGL/bin", probe), "-B"],
+        {env: hardware, timeout: 3000}).catch(() => null);
+    const renderer = result && result.stdout.match(/OpenGL renderer string: (.+)/);
+    if (!renderer || /llvmpipe|softpipe|software|swrast/i.test(renderer[1])) return command;
+    delete env.LIBGL_ALWAYS_SOFTWARE;
+    if (!wine) env.XDG_CACHE_HOME = hardware.XDG_CACHE_HOME;
+    args.unshift(...options, command);
+    return launcher;
+}
+
 function timeout(task, ms, message) {
     let timer;
     return Promise.race([task, new Promise((_, reject) => {
@@ -242,4 +267,4 @@ async function createShadowDesktop({onSignal, onExit, fullscreenBrowser = true})
     }
 }
 
-module.exports = {createShadowDesktop, captureShadow, timeout};
+module.exports = {createShadowDesktop, captureShadow, timeout, graphicsCommand};
