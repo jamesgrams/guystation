@@ -91,13 +91,6 @@ window.playerProfiles = (() => {
         };
     }
 
-    function formFor(id, title) {
-        const form = document.createElement("div");
-        form.id = id;
-        form.appendChild(createFormTitle(title));
-        return form;
-    }
-
     function note(form, message) {
         const hint = document.createElement("p");
         hint.textContent = message;
@@ -236,7 +229,7 @@ window.playerProfiles = (() => {
     }
 
     function editor(list, profile) {
-        const form = formFor("player-editor", profile ? "Edit Player" : "Add Player");
+        const form = createMenuForm("player-editor", profile ? "Edit Player" : "Add Player");
         const name = field(form, "player-name", "Player Name");
         name.maxLength = 32;
         name.value = profile ? profile.name : "";
@@ -269,7 +262,7 @@ window.playerProfiles = (() => {
     }
 
     function parentPin(list) {
-        const form = formFor("player-editor", list.hasPin ? "Change Parent PIN" : "Set Parent PIN");
+        const form = createMenuForm("player-editor", list.hasPin ? "Change Parent PIN" : "Set Parent PIN");
         note(form, "Use 4 to 8 digits. A PIN lets you limit systems in Edit Player.");
         const old = list.hasPin && field(form, "player-pin", "Current PIN", "password");
         const pin = field(form, "player-new-pin", "New PIN", "password");
@@ -291,7 +284,7 @@ window.playerProfiles = (() => {
             endRequest();
             const list = JSON.parse(text).players;
             const current = list.profiles.find(p => p.id === list.active);
-            const form = formFor("player-profiles", "Players");
+            const form = createMenuForm("player-profiles", "Players");
             if (isServer) note(form, "Playing as " + current.name + " on GuyStation. Devices following GuyStation will switch too.");
             else if (list.independent) note(form, "Playing as " + current.name + " on this device. Choose Follow GuyStation to use the same player as the server.");
             else note(form, "Following GuyStation as " + current.name + ". Choose a player to use on this device only.");

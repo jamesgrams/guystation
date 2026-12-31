@@ -75,13 +75,52 @@ async function run() {
         assert.strictEqual(new Set([main, secondary, await code(copy)]).size, 3);
         const offered = await first.evaluate(async () => {
             const names = [];
-            for (const route of ["mirror-list", "pip-list", "launch-list"]) {
+            for (const route of ["mirror-list", "pip-list", "launch-list", "power-list"]) {
                 const devices = await new Promise(resolve => socket.emit(route, resolve));
                 names.push(devices.filter(d => !d.self).map(d => d.name.slice(-4)).sort());
             }
             return names;
         });
         for (const choices of offered) assert.deepStrictEqual(choices, [secondary, await code(copy)].sort());
+        // Power uses a live address, not the friendly code, and never sends
+        // operating system actions or refreshes the wrong browser tab.
+        await first.evaluate(() => {
+            window.stopWatching = deviceLaunch.watchPower(devices => { window.screens = devices; });
+        });
+        await first.waitForFunction(() => window.screens && screens.length === 3, {polling: 50});
+        const target = await first.evaluate(code => screens.find(peer => peer.name.endsWith(code)), secondary);
+        const self = await first.evaluate(() => screens.find(peer => peer.self));
+        const power = (id, action) => first.evaluate((id, action) => deviceLaunch.power(id, action), id, action);
+        assert.strictEqual(await power(self.id, "refresh"), "unavailable");
+        assert.strictEqual(await power(target.id, "reboot"), "unavailable");
+        assert.strictEqual(await power(target.id, "exit"), "done");
+        await other.bringToFront();
+        await other.evaluate(() => {
+            const page = document.documentElement;
+            const enter = page.requestFullscreen.bind(page);
+            page.requestFullscreen = () => window.allowClick ? enter() : Promise.reject(new Error("User gesture required"));
+            document.body.onclick = () => { window.dismissed = true; };
+        });
+        assert.strictEqual(await power(target.id, "enter"), "gesture");
+        await other.evaluate(() => { window.allowClick = true; });
+        await other.click("#power-enter-fullscreen");
+        await first.waitForFunction(id => screens.some(d => d.id === id && d.fullscreen), {polling: 50}, target.id);
+        assert(!await other.evaluate(() => window.dismissed), "Keep the underlying form open");
+        assert.strictEqual(await power(target.id, "exit"), "done");
+        await first.waitForFunction(id => screens.some(d => d.id === id && !d.fullscreen), {polling: 50}, target.id);
+        const loaded = other.waitForNavigation();
+        assert.strictEqual(await power(target.id, "refresh"), "done");
+        await loaded;
+        await first.waitForFunction(() => screens.length === 2, {polling: 50});
+        await connect(other);
+        await first.waitForFunction(() => screens.length === 3, {polling: 50});
+        assert.strictEqual(await code(other), secondary);
+        assert.strictEqual(await power(target.id, "refresh"), "unavailable");
+        assert.strictEqual(await code(first), main);
+        await first.evaluate(() => { socket.disconnect(); });
+        assert.deepStrictEqual(await first.evaluate(() => screens), []);
+        assert.strictEqual(await power(target.id, "enter"), "unavailable");
+        await first.evaluate(() => stopWatching());
         await browser.close();
         browser = await start();
         const reopened = await page();
@@ -89,6 +128,12 @@ async function run() {
         assert.strictEqual(await code(reopened), main, "The main code should survive a browser restart");
         const tv = await page();
         await connect(tv, true);
+        const station = await reopened.evaluate(async () => {
+            const devices = await new Promise(resolve => socket.emit("power-list", resolve));
+            return devices.find(d => d.tv);
+        });
+        assert(station && !station.self);
+        assert.strictEqual(await reopened.evaluate(id => deviceLaunch.power(id, "refresh"), station.id), "unavailable");
         assert.strictEqual(await tv.evaluate(() => localStorage.guystationCastTVCode), await code(tv));
         assert.strictEqual(await tv.evaluate(() => localStorage.guystationCastCode), main);
         assert.deepStrictEqual(errors, []);

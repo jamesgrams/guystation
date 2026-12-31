@@ -128,6 +128,38 @@ async function checkDesktopSpeed(page, events) {
     assert(!await visible(button) && !await visible(action));
 }
 
+async function checkGameEscape(page, events) {
+    const before = (await events()).length;
+    await page.focus(".modal #screencast-size-change");
+    await page.keyboard.press("Escape");
+    assert(await page.$(".modal #remote-screencast-form"), "One Escape should reach the game without closing the viewer");
+    assert.deepStrictEqual((await events()).slice(before)
+        .filter(([name, data]) => name === "shadow-input" && data.path === "/screencast/buttons")
+        .map(([, data]) => [data.body.buttons, data.body.down]), [[[27], true], [[27], false]]);
+}
+
+async function checkComputers(page, ready, events) {
+    for (const system of ["pc", "dos"]) {
+        const before = (await events()).length;
+        await page.evaluate(system => {
+            row.dataset.sourceSystem = system;
+            row.dataset.game = "Example";
+            updateShadowLaunchButton(row);
+            launch();
+        }, system);
+        const [name, request] = (await events())[before];
+        assert.strictEqual(name, "shadow-start");
+        assert.strictEqual(request.system, system);
+        assert.strictEqual(request.profileNames, undefined);
+        assert.strictEqual(request.gameProfiles, undefined);
+        await page.evaluate(() => started({ok: true}));
+        await ready();
+        await checkGameEscape(page, events);
+        await page.evaluate(() => notify("shadow-ended", {}));
+        await page.waitForFunction(() => !disableMenuControls);
+    }
+}
+
 async function checkShadowMode(page, ready, events) {
     const starts = async () => (await events()).filter(([name]) => name === "shadow-start").map(([, data]) => data);
     const before = (await starts()).length;
@@ -156,6 +188,7 @@ async function checkShadowMode(page, ready, events) {
         return document.querySelector(".modal #shadow-status").innerText;
     }), "Waiting for video from Train & Friends…");
     await ready();
+    await checkGameEscape(page, events);
     assert(await page.$eval(".modal .speed-overlay", el => localStorage.guystationShadowSpeedButton === "true" && el.classList.contains("hidden")),
         "New desktop viewers remember the opt-in but wait for a supported game");
     assert.strictEqual(await page.$(".modal .shadow-cursor"), null);
@@ -1223,6 +1256,7 @@ async function checkClient() {
             updateShadowLaunchButton(row);
         });
         await checkShadowMode(page, ready, events);
+        await checkComputers(page, ready, events);
         await checkGuest(page, ready, events);
         await checkSharedQuit(page, events);
         await checkHandoff(page, ready, events);

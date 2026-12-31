@@ -298,7 +298,7 @@ window.padNavigation = (() => {
     function confirmAction(message, accept) {
         const editor = panel.firstElementChild;
         const prior = selected;
-        const question = document.createElement("div");
+        const question = createMenuForm("are-you-sure", "Are You Sure?");
         const cancel = createButton("Cancel", restore);
         cancel.className = "pad-cancel";
         function restore() {
@@ -306,7 +306,7 @@ window.padNavigation = (() => {
             editor.hidden = false;
             if( panel && panel.contains(prior) ) highlight(prior);
         }
-        question.append(createFormTitle("Are You Sure?"), createWarning(message), cancel,
+        question.append(createWarning(message), cancel,
             createButton("Delete", () => { restore(); accept(); }));
         editor.hidden = true;
         panel.appendChild(question);
@@ -328,9 +328,7 @@ window.padNavigation = (() => {
     // Make the header and system actions outside Cocoa's tray accessible by controller.
     function library() {
         const shelf = document.querySelector(".system.selected");
-        const form = document.createElement("div");
-        form.id = "pad-library";
-        form.appendChild(createFormTitle("Library"));
+        const form = createMenuForm("pad-library", "Library");
         const sort = document.createElement("select");
         sort.id = "pad-sort";
         for( const [value, name] of [["", "Title"], ["totalPlaytime", "Playtime"], ["mostRecentPlaytime", "Last Played"]] ) {

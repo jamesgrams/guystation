@@ -407,7 +407,7 @@ async function inputs() {
     assert.deepStrictEqual(commands.splice(0), ["keydown --delay 0 j", "keyup --delay 0 j",
         "keydown --delay 0 l", "keyup --delay 0 l"]);
     controls.close();
-    for (const system of ["browser", "media", "scummvm", "undertale"]) {
+    for (const system of ["browser", "media", "scummvm", "undertale", "pc", "dos"]) {
         controls = open(system);
         checkKeys([37, 74, 49], ["Left", "j", "1"]);
         controls.close();
@@ -461,6 +461,31 @@ async function inputs() {
     // more scroll calls, and Home or Quit must stop both sticks.
     const wait = () => new Promise(resolve => setTimeout(resolve, 60));
     commands.length = 0;
+    for (const system of ["pc", "dos", "scummvm", "undertale"]) {
+        controls = open(system);
+        const before = homes;
+        key(27, true);
+        key(27, true);
+        key(27, false);
+        assert.strictEqual(homes, before, "a held Escape belongs to the game");
+        key(27, true);
+        key(27, false);
+        assert.strictEqual(homes, before + 1);
+        assert.deepStrictEqual(commands.splice(0), ["keydown --delay 0 Escape", "keyup --delay 0 Escape"]);
+        if (system === "pc" || system === "dos") {
+            pad(0, 128, 3);
+            await wait();
+            pad(0, 0, 3);
+            assert(commands.length && commands.splice(0).every(line => line === "mousemove_relative -- 18 0"));
+            for (const code of [0x130, 0x131, 0x13b, 0x220]) {
+                pad(code, 1);
+                pad(code, 0);
+            }
+            assert.deepStrictEqual(commands.splice(0), ["mousedown 1", "mouseup 1", "mousedown 3", "mouseup 3",
+                "keydown --delay 0 Return", "keyup --delay 0 Return", "keydown --delay 0 Up", "keyup --delay 0 Up"]);
+        }
+        controls.close();
+    }
     controls = open("scummvm");
     pad(0, 128, 3);
     await wait();

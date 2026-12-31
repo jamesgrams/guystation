@@ -387,7 +387,8 @@ body:not(.bookshelf-mode) #time {
 }
 
 .modal > div, .dying-modal > div {
-    padding: 20px;
+    padding: clamp(14px, 4vw, 22px);
+    font-size: clamp(19px, 4.8vw, 24px);
 }
 
 .modal > div::after, .dying-modal > div::after {
@@ -411,7 +412,6 @@ body:not(.bookshelf-mode) #time {
 }
 
 .modal > * > label > span, .dying-modal > * > label > span {
-    width: 205px;
     display: inline-block;
 }
 
@@ -459,7 +459,8 @@ body:not(.bookshelf-mode) #time {
 }
 
 .modal label > input[type='checkbox']:checked, .dying-modal label > input[type='checkbox']:checked, .modal label > input[type='radio']:checked, .dying-modal label > input[type='radio']:checked {
-    background-color: green;
+    background-color: white;
+    box-shadow: inset 0 0 0 3px #191919;
 }
 
 #mirror-picker [hidden], #mirror-viewer [hidden] { display: none; }
@@ -594,24 +595,146 @@ body:not(.bookshelf-mode) #time {
     margin-right: 8px;
 }
 
-#power-options-form {
-    width: min(390px, 100vw);
-    box-sizing: border-box;
+/* Shared editor and confirmation layout. Keep every field in its own
+   row so changing a system can replace the dependent controls in place. */
+.modal:has(> .menu-form), .dying-modal:has(> .menu-form) {
+    max-height: min(92%, 100% - 24px);
 }
-#power-options-form button {
+.menu-form {
+    --field-label: min(33%, 170px);
+    box-sizing: border-box;
+    width: min(570px, 100vw - 24px);
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 10px;
+    overflow-wrap: anywhere;
+}
+.menu-form[hidden], .menu-form [hidden] { display: none; }
+.menu-form > * { grid-column: 1 / -1; min-width: 0; }
+.menu-form > label, .motion-settings > label, #disc-inputs > label {
+    display: grid;
+    grid-template-columns: var(--field-label) minmax(0, 1fr);
+    align-items: center;
+    gap: 10px;
+    padding: 4px 0;
+}
+.menu-form > label > span:first-child { width: auto; }
+.menu-form label:has(> :is(#folder-select-container, #old-folder-select-container):empty) { display: none; }
+.menu-form label > :is(select, input:not([type=checkbox])) {
+    box-sizing: border-box;
     width: 100%;
-    margin-left: 0;
+    min-width: 0;
+    padding: 7px 10px;
+    min-height: 42px;
+    margin: 0;
+    font: inherit;
+    text-overflow: ellipsis;
+}
+.menu-form label > select {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='9' viewBox='0 0 14 9'%3E%3Cpath d='m1 1 6 6 6-6' fill='none' stroke='%23ddd' stroke-width='2'/%3E%3C/svg%3E");
+    background-position: right 10px center;
+    background-repeat: no-repeat;
+    padding-right: 32px;
+}
+.menu-form :is(#folder-select-container, #old-folder-select-container, .playlist-select-container, #playlist-container) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    width: auto;
+    min-width: 0;
+}
+.menu-form #playlist-container > label { padding: 0; }
+.menu-form #playlist-container > label + label { border-top: 1px solid #484848; padding-top: 6px; }
+.menu-form #rom-file-input { padding: 5px; font-size: .82em; }
+#rom-file-input::file-selector-button {
+    border: none;
+    border-radius: 4px;
+    font: inherit;
+    padding: 4px 8px;
+    margin-right: 8px;
+    cursor: pointer;
+}
+.menu-form > button {
+    float: none;
+    width: 100%;
+    margin: 10px 0 0;
+    min-height: 44px;
+}
+.menu-form button:disabled { opacity: .5; cursor: default; }
+.menu-form > .warning {
+    color: #ccc;
+    font-size: .9em;
+    font-style: normal;
+    line-height: 1.3;
+    margin: 6px 0;
+    padding: 0;
+}
+#are-you-sure, #pad-library, #quick-resume-form { width: min(510px, 100vw - 24px); }
+#are-you-sure > .warning { margin: 0 0 10px; }
+#are-you-sure > button, #change-save-form > button, #quick-resume-form > .warning:last-of-type ~ button {
+    grid-column: auto;
+}
+#are-you-sure > button:first-of-type, #change-save-form #save-history,
+#quick-resume-form > button:last-child, #power-options-form :is(#manage-shadows, #open-settings),
+#shadow-launch-form :is(#shadow-cancel, #shadow-quit, #manage-shadows) {
+    background: #383838;
+    color: white;
+}
+#quick-resume-form > button + label { border-top: 1px solid #484848; margin-top: 16px; padding-top: 16px; }
+#power-options-form { width: min(460px, 100vw - 24px); --field-label: 3em; }
+#power-options-form .device-identity { margin: 4px 0 0; }
+#power-options-form #update-guystation, #power-options-form #open-settings { margin-top: 20px; }
+#power-options-form #manage-shadows { margin-top: 16px; }
+#power-enter-fullscreen {
+    background: #191919;
+    color: white;
+    padding: 8px 16px;
+    font: inherit;
+    cursor: pointer;
+    border: none;
+    border-radius: 5px;
+}
+#settings-form { --field-label: 47%; width: min(610px, 100vw - 24px); }
+#settings-form h3 {
+    margin: 0 0 6px;
+    font-size: 1em;
+}
+#settings-form h3:not(:first-of-type) {
+    border-top: 1px solid #484848;
+    margin-top: 16px;
+    padding-top: 14px;
+}
+#settings-form label:has(> input[type=checkbox]) {
+    min-height: 32px;
+    cursor: pointer;
+}
+#screensaver-options {
+    display: grid;
+    grid-template-columns: var(--field-label) minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 0;
+}
+#screensaver-options label { display: contents; }
+#screensaver-preview {
+    width: auto;
+    font-size: .9em;
+    min-height: 42px;
+    margin: 0;
+    background: #383838;
+    color: white;
+}
+@media (max-width: 510px) {
+    .menu-form { --field-label: 32%; }
+    .menu-form > label:has(> #rom-file-input) { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+    #settings-form { --field-label: 43%; }
+    #settings-form label:has(> select) { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+    #screensaver-options { grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }
+    #settings-form .motion-settings label > select, #settings-form > label > select, #screensaver-options label > span { grid-column: 1 / -1; }
+    #screensaver-options label > select { grid-column: 1; }
+    #settings-form label:has(> input[type=checkbox]) { grid-template-columns: minmax(0, 1fr) auto; }
 }
 
-#power-options-form #refresh-page + button,
-#power-options-form #open-settings {
-    margin-top: 12px;
-}
-
-#are-you-sure:has(.shadow-quit-list) {
-    width: min(540px, 100vw);
-    box-sizing: border-box;
-}
 .shadow-quit-list {
     margin: 8px 5px 18px;
     padding: 0;
@@ -632,26 +755,13 @@ body:not(.bookshelf-mode) #time {
     #shadow-games-form li button { flex: 1; min-height: 44px; }
 }
 #shadow-games-form #quit-shadow-game { width: 100%; margin: 0; }
-#are-you-sure .shadow-quit-list ~ button { width: calc(50% - 10px); }
 
 #favorite-game[aria-pressed="false"] .fa-star {
     -webkit-text-stroke: 1.8px currentColor;
     -webkit-text-fill-color: transparent;
 }
-#player-profiles, #player-editor {
-    box-sizing: border-box;
-    width: min(570px, 100vw);
-}
-#pad-library button, #player-profiles button, #player-editor button {
-    margin: 6px 0 0;
-    width: 100%;
-    float: none;
-}
-#player-profiles select, #player-editor input:not([type=checkbox]), #player-profiles input {
-    width: min(310px, 100%);
-    box-sizing: border-box;
-    min-width: 0;
-}
+#player-profiles #player-select { flex: 1; }
+#player-editor :is(.player-icon-actions, #player-icons) button { width: 100%; min-width: 0; }
 #player-profiles label[for="player-select"] {
     display: flex;
     gap: 10px;
@@ -719,7 +829,6 @@ body:not(.bookshelf-mode) #time {
 #player-editor button:disabled { opacity: .5; }
 #player-profiles p, #player-editor p { overflow-wrap: anywhere; }
 @media (max-width: 560px) {
-    #player-profiles, #player-editor { font-size: 22px; padding: 14px; }
     #player-editor .player-icon-actions { gap: 6px; margin-inline: 0; }
     #player-profiles .player-avatar, #player-editor .player-avatar { width: 44px; height: 44px; font-size: 40px; }
 }
@@ -732,37 +841,6 @@ body:not(.bookshelf-mode) #time {
 #player-editor .player-systems label { display: flex; align-items: center; gap: 10px; }
 #player-editor .player-systems input { flex-shrink: 0; }
 #player-profiles p, #player-editor p { max-width: 540px; font-size: .85em; color: #ccc; }
-
-#settings-form h3 {
-    margin: 14px 5px 4px;
-    font-size: 1em;
-}
-
-#screensaver-options {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    padding: 5px;
-}
-
-#screensaver-options label {
-    display: contents;
-}
-
-#screensaver-options label > span {
-    width: 205px;
-}
-
-#screensaver-preview {
-    width: auto;
-    font-size: 22px;
-    margin: 0 0 0 8px;
-}
-
-#wake-tv-remote, #power-off-tv-remote {
-    max-width: 100%;
-    text-overflow: ellipsis;
-}
 
 .modal.tv-modal, .dying-modal.tv-modal {
     max-height: 94vh;
@@ -993,50 +1071,26 @@ body:not(.bookshelf-mode) #time {
     opacity: 0.5;
 }
 
-#menu-fullscreen .exit-fullscreen {
-    display: none;
-}
-
-@media (display-mode: fullscreen) {
-    #menu-fullscreen .enter-fullscreen {
-        display: none;
-    }
-
-    #menu-fullscreen .exit-fullscreen {
-        display: inline;
-    }
-}
-
 .modal button.uploading {
     opacity: 1;
     background: linear-gradient(90deg, white var(--upload-progress, 0%), rgba(255, 255, 255, 0.5) var(--upload-progress, 0%));
 }
 
-:is(#add-game-form, #update-game-form) button:disabled { opacity: .5; cursor: default; }
-:is(.modal, .dying-modal) .disc-available { padding: 14px; }
-:is(.modal, .dying-modal) .disc-available label { padding-block: 1px; }
-:is(.modal, .dying-modal) .disc-available :is(input, select) { margin-block: 2px; }
-#update-game-form.disc-available > label:has(> :is(#old-folder-select-container, #folder-select-container):empty) { display: none; }
-#update-game-form.disc-available .warning { margin-top: 0; }
 #update-game-form.disc-active > #take-from-disc ~ :is(label, .warning) { display: none; }
-@media (min-width: 836px) {
-    #update-game-form.disc-available { width: min(620px, 100vw - 58px); }
-    #update-game-form.disc-available > label > :is(input, select) {
-        width: calc(100% - 205px);
-        box-sizing: border-box;
-        text-overflow: ellipsis;
-    }
+.menu-form.disc-available :is(label, #disc-inputs > label) { padding-block: 2px; }
+#update-game-form .warning {
+    border-top: 1px solid #484848;
+    margin: 10px 0 4px;
+    padding-top: 10px;
 }
 #take-from-disc {
-    float: none;
     display: none;
-    margin: 6px 5px 6px 210px;
-    font-size: 80%;
+    grid-column: 1 / -1;
+    margin: 4px 0 4px calc(var(--field-label) + 10px);
+    font-size: .9em;
 }
 .disc-available #take-from-disc { display: block; }
-#disc-inputs label { display: flex; align-items: center; }
-#disc-inputs label > span { flex: 0 0 205px; }
-#disc-inputs select { flex: 1; width: 0; min-width: 0; text-overflow: ellipsis; }
+#disc-inputs select { text-overflow: ellipsis; }
 #disc-inputs > div {
     display: flex;
     align-items: center;
@@ -1056,13 +1110,15 @@ body:not(.bookshelf-mode) #time {
 
 .modal h2, .dying-modal h2 {
     text-align: center;
-    margin: 10px;
+    margin: 0 0 16px;
+    font-size: 1.4em;
+    overflow-wrap: anywhere;
 }
 
 .modal .warning, .dying-modal .warning {
-    font-style: italic;
+    color: #ccc;
     padding: 5px;
-    font-size: 80%;
+    font-size: 85%;
     margin-top: 10px;
 }
 
@@ -1078,6 +1134,7 @@ body:not(.bookshelf-mode) #time {
 .toast {
     position: absolute;
     z-index: 1000;
+    pointer-events: none;
     top: 10%;
     padding: 20px;
     background-color: white;
@@ -1092,6 +1149,10 @@ body:not(.bookshelf-mode) #time {
 
 .toast-shown {
     opacity: 1;
+}
+
+.toast-shown :is(button, a[href], input, [role=button]) {
+    pointer-events: auto;
 }
 
 #functions {
@@ -1519,7 +1580,26 @@ body {
 .modal.fit-screen #screencast-stretch { right: 64px; }
 .modal.fit-screen .screencast-tools button:is(:hover, :focus-visible) { opacity: 1; }
 
-#remote-screencast-form { width: min(550px, 100vw - 40px); }
+#remote-screencast-form { width: min(550px, 100vw - 48px); }
+:is(.modal, .dying-modal):not(.fit-screen) #remote-screencast-form:not([data-shadow]) > label:not(.touch-haptics-option) {
+    display: grid;
+    grid-template-columns: 38% minmax(0, 1fr);
+    align-items: center;
+    gap: 10px;
+    padding-inline: 0;
+}
+#remote-screencast-form > label > :is(select, input:not([type=checkbox])) {
+    min-width: 0;
+    box-sizing: border-box;
+    width: 100%;
+    font: inherit;
+}
+#remote-screencast-form:not([data-shadow]) > button:not(.screen-button) {
+    margin: 10px 0 0;
+    float: none;
+    min-height: 44px;
+    width: 100%;
+}
 #remote-screencast-form video { width: 100%; }
 
 .screencast-wrapper {
@@ -1590,12 +1670,13 @@ body {
     box-sizing: border-box;
 }
 #shadow-launch-form #shadow-status {
+    font-size: 1.1em;
     padding: 12px 8px 22px;
     line-height: 1.3;
 }
 #remote-screencast-form #shadow-status { padding: 4px 0 12px; }
 #shadow-controls { clear: both; display: flex; justify-content: flex-end; gap: 10px; }
-#shadow-controls button { margin-left: 0; min-width: 0; overflow-wrap: anywhere; }
+#shadow-controls button { margin-left: 0; min-width: 0; overflow-wrap: anywhere; min-height: 44px; }
 #shadow-launch-form .shadow-notice {
     margin: 0 0 20px;
     color: #ddd;
@@ -2479,36 +2560,6 @@ body {
     }
     #time, #ip {
         display: none
-    }
-    .modal input:not([type='checkbox']):not([type='radio']):not(.video-slider):not(.playback-slider), .dying-modal input:not([type='checkbox']):not([type='radio']):not(.video-slider):not(.playback-slider) {
-        min-width: 280px;
-        width: 100%;
-    }
-    .modal > * > label > span, .dying-modal > * > label > span {
-        display: block;
-    }
-    :is(#add-game-form, #update-game-form).disc-available {
-        width: min(500px, 100vw - 20px);
-        box-sizing: border-box;
-        font-size: 22px;
-    }
-    :is(#add-game-form, #update-game-form).disc-available > label, #disc-inputs label {
-        display: grid;
-        grid-template-columns: 98px minmax(0, 1fr);
-        align-items: center;
-    }
-    :is(#add-game-form, #update-game-form).disc-available > label > span { width: auto; }
-    :is(#add-game-form, #update-game-form).disc-available :is(input, select) {
-        min-width: 0;
-        width: 100%;
-        box-sizing: border-box;
-        font-size: 20px;
-    }
-    .disc-available :is(#folder-select-container, #old-folder-select-container) label { width: 100%; }
-    .disc-available #rom-file-input { font-size: 14px; }
-    #take-from-disc { margin-left: 103px; }
-    #screensaver-options label > span {
-        width: 100%;
     }
     .system img {
         width: 125px;

@@ -8,7 +8,7 @@ const os = require("os");
 const {EventEmitter} = require("events");
 const {promisify} = require("util");
 const wait = promisify(setTimeout);
-const {createShadowSession, conflict} = require("../src/lib/shadow-session");
+const {createShadowSession, conflict, shadowComputer} = require("../src/lib/shadow-session");
 const {emulatorArguments, findLaunchRom} = require("../src/lib/game-files");
 
 const token = "private-session-token-one";
@@ -75,7 +75,15 @@ async function sessions() {
         assert(!conflict("gba", "snes"));
         assert((await start({parents: [".."]})).error);
         assert((await start({game: "a/b"})).error);
-        assert((await start({system: "dos"})).error);
+        assert((await start({system: "unknown"})).error);
+        for (const system of ["dos", "pc"]) {
+            assert(manager.supportedSystems.includes(system));
+            assert(conflict(system, system) && !conflict(system, "snes"));
+            tv = system;
+            assert.match((await start({system})).error, /already running/);
+        }
+        assert(!conflict("dos", "pc"));
+        tv = "gba";
         assert(manager.supportedSystems.includes("steam"));
         assert(conflict("steam", "steam") && !conflict("steam", "snes"));
         assert((await start({system: "gba"})).error);
@@ -767,7 +775,7 @@ async function switchGames() {
         const original = availableGame(manager, target);
         assert((await first.request("shadow-quit", {token: next.token, next})).error);
         assert((await replace(other)).error, "a different socket cannot replace the owner's game");
-        for (const invalid of [{parents: [".."]}, {game: "Missing"}, {system: "dos"}, {system: tv}]) {
+        for (const invalid of [{parents: [".."]}, {game: "Missing"}, {system: "unknown"}, {system: tv}]) {
             assert((await replace(first, {...next, ...invalid})).error);
         }
         busy = true;
@@ -1080,6 +1088,7 @@ async function resolveCatalog() {
         players, SEPARATOR: path.sep, SAVES_DIR: "saves",
         playerView: async playerDevice => playerDevice === device ? independent : undefined,
         sambaOn: false, MEDIA: "media", BROWSER: "browser", CURRENT_SAVE_DIR: "current",
+        SYSTEM_PC: "pc", SYSTEM_DOS: "dos", WINE_PREFIX: path.join(root, ".wine"), shadowComputer,
         SCREENSHOTS_DIR: "screenshots", STATUS_DOWNLOADING: "downloading", STATUS_ROM_FAILED: "failed",
         ERROR_MESSAGES: {noGame: "Missing game", noRomFile: "Missing ROM"},
         readSystemMetadata: async () => ({command: process.execPath, saveDirFlag: "-sramdir", saveDirArgType: " ",
@@ -1156,6 +1165,33 @@ async function resolveCatalog() {
         const site = await state.resolveShadowGame({system: "browser", game: "Site", parents: []});
         assert.strictEqual(site.siteUrl, "https://example.org/");
         await assert.rejects(state.resolveShadowGame({system: "browser", game: "Stream", parents: []}), /regular launcher/);
+        const directory = path.join(root, "Game");
+        state.generateGamesDir = () => root;
+        state.generateGameDir = () => directory;
+        state.launchRomLocation = (system, game, name) => path.resolve(directory, name);
+        state.readSystemMetadata = async system => require("../systems/" + system + "/metadata.json");
+        entries.dos = {games: {Game: {rom: "sub/start.bat"}}};
+        entries.pc = {games: {Game: {rom: "play.exe", wineAudioLatencyMs: 60}}};
+        await fs.ensureFile(path.join(directory, "sub/start.bat"));
+        await fs.ensureFile(path.join(directory, "play.exe"));
+        const dos = await state.resolveShadowGame({...request, system: "dos"});
+        assert.strictEqual(dos.portable, path.join(directory, "sub"));
+        assert.deepStrictEqual(dos.args, ["-c", 'MOUNT c "' + dos.portable + '"', "-c", "C:", "-c", "start.bat"]);
+        assert(!dos.save && !dos.wine);
+        const pc = await state.resolveShadowGame({...request, system: "pc", winePrefix: "/untrusted"});
+        assert.deepStrictEqual(pc.args, ["start", "/wait", "/unix", path.join(directory, "play.exe")]);
+        assert.strictEqual(pc.wine.prefix, state.WINE_PREFIX);
+        assert.strictEqual(pc.wine.entry.wineAudioLatencyMs, 60);
+        assert.strictEqual(pc.portable, directory);
+        entries.pc.games.Game.rom = path.join(root, "external", "game.exe");
+        await fs.ensureFile(entries.pc.games.Game.rom);
+        assert(!(await state.resolveShadowGame({...request, system: "pc"})).portable,
+            "do not grant write access to a directory derived from an absolute executable");
+        entries.pc.games.Game.discImport = true;
+        await assert.rejects(state.resolveShadowGame({...request, system: "pc"}), /disc import/);
+        await fs.rename(directory, path.join(root, "elsewhere"));
+        await fs.symlink(path.join(root, "elsewhere"), directory);
+        await assert.rejects(state.resolveShadowGame({...request, system: "dos"}), /inside this system/);
         const dolphin = {optionPrefix: "-C", saveDirFlag: "GC", saveDirArgType: "=", extraFlags: ["-C", "Fullscreen=True"], argsFirst: true};
         assert.deepStrictEqual(emulatorArguments(dolphin, {location: "file"}, root, save), ["-C", "GC=" + save, "-C", "Fullscreen=True", "file"]);
     } finally {

@@ -237,6 +237,40 @@ async function run() {
         assert(!await page.evaluate(() => videos.inline.dataset.presented));
         await controller.dispose();
         controller = null;
+
+        // Serve a local fixture at the player's URL without contacting Spectrum.
+        await page.setRequestInterception(true);
+        page.on("request", request => request.respond({
+            contentType: "text/html",
+            headers: request.url().endsWith("?denied") ? {"Permissions-Policy": "picture-in-picture=()"} : {},
+            body: "<!doctype html><body>"
+        }));
+        const live = "https://watch.spectrum.net/livetv";
+        await page.goto(live + "?tmsid=123");
+        await page.evaluate(addVideo, {id: "channel", width: 480, height: 270, disabled: true});
+        controller = createPipVideo(page, present);
+        await controller.start(3000);
+        assert.strictEqual(await page.evaluate(() => videos.channel.dataset.presented), "yes");
+        assert((await videoState(page, "channel")).disabled);
+        await controller.dispose();
+        controller = createPipVideo(page);
+        await controller.start(3000);
+        assert((await videoState(page, "channel")).pip);
+        await controller.run("fullscreen");
+        await page.evaluate(() => { videos.channel.disablePictureInPicture = true; });
+        await controller.run("pip");
+        assert((await videoState(page, "channel")).pip);
+        await controller.run("stop");
+        await controller.dispose();
+        for (const url of [live + "?denied", "https://watch.spectrum.net/guide", "https://watch.spectrum.net.example/livetv"]) {
+            await page.goto(url);
+            await page.evaluate(addVideo, {id: "other", width: 480, height: 270, disabled: true});
+            controller = createPipVideo(page);
+            await assert.rejects(controller.start(650), url.endsWith("?denied") ? /page does not allow/ : /player has disabled/);
+            assert((await videoState(page, "other")).disabled);
+            await controller.dispose();
+        }
+        controller = null;
         console.log("PiP video browser checks passed");
     } finally {
         if (controller) await controller.dispose();

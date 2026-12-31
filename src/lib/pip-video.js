@@ -44,17 +44,23 @@ function measurePlayer(el, availableArea, presentation) {
     const previewGrace = preview ? 8000 : area < 320 * 180 ? 1250 : 0;
     // The media remote also uses discovery, but it doesn't enter PiP. Tab
     // capture needs the site's permission, not a native PiP window on the host.
-    let blocked = null;
+    let blocked = null, enableNativePip = false;
     if (presentation) {
         const doc = el.ownerDocument;
         const policy = doc.permissionsPolicy || doc.featurePolicy;
-        if (el.disablePictureInPicture || el.hasAttribute("disablepictureinpicture")) blocked = "player";
-        else if (doc.pictureInPictureEnabled === false || (policy && typeof policy.allowsFeature === "function" &&
+        if (doc.pictureInPictureEnabled === false || (policy && typeof policy.allowsFeature === "function" &&
             !policy.allowsFeature("picture-in-picture"))) blocked = "policy";
         else if (presentation === "native" && (!doc.pictureInPictureEnabled ||
             typeof el.requestPictureInPicture !== "function")) blocked = "unsupported";
+        else if (el.disablePictureInPicture || el.hasAttribute("disablepictureinpicture")) {
+            // Spectrum hides native PiP on its live player. Only an explicit
+            // PiP request on the selected video needs to change that flag.
+            if (window === window.top && location.origin === "https://watch.spectrum.net" &&
+                /^\/livetv\/?$/.test(location.pathname)) enableNativePip = presentation === "native";
+            else blocked = "player";
+        }
     }
-    return {score, ready, previewGrace, canLoad: !ready && el.paused && hasSource, blocked};
+    return {score, ready, previewGrace, canLoad: !ready && el.paused && hasSource, blocked, enableNativePip};
 }
 
 async function release(handle) {
@@ -127,7 +133,7 @@ async function findVideo(page, deadline, presentation) {
 
 // Return short status codes across the browser boundary, including for
 // page-defined play() failures. Only local messages are shown to the user.
-async function control(el, action, timeout) {
+async function control(el, action, timeout, enableNativePip) {
     if (!el.isConnected) return "missing";
     const doc = el.ownerDocument;
     const root = el.getRootNode();
@@ -169,6 +175,7 @@ async function control(el, action, timeout) {
             if (action === "pip") {
                 if (ownsFullscreen()) await doc.exitFullscreen();
                 if (ownsPip()) return;
+                if (enableNativePip) el.disablePictureInPicture = false;
                 await el.requestPictureInPicture();
                 // Let the site's player react to entry before reporting success.
                 await new Promise(resolve => setTimeout(resolve, 150));
@@ -280,17 +287,19 @@ function createPipVideo(page, present) {
             for (const next of actions) {
                 // A player can swap videos or opt out while starting playback.
                 // Recheck before presenting, including when capturing the tab.
-                if (next === "pip" && action === "start") {
+                let enableNativePip = false;
+                if (next === "pip") {
                     const info = await inspect(target);
                     if (!info || !info.ready || info.blocked) {
                         result = "missing";
                         break;
                     }
+                    enableNativePip = info.enableNativePip;
                 }
                 if (next === "pip" && present) {
                     result = await presentInTab(target, selectedFrame, present).catch(() => "missing");
                 } else {
-                    result = await target.evaluate(control, next, Math.max(1, deadline - Date.now())).catch(() => "missing");
+                    result = await target.evaluate(control, next, Math.max(1, deadline - Date.now()), enableNativePip).catch(() => "missing");
                 }
                 if (result) break;
                 if (next === "pip") mode = "pip";

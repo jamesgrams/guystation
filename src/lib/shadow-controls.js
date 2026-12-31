@@ -111,6 +111,8 @@ const configFiles = {
 // Stage speed shortcuts after the private pad and screenshot bindings. The
 // worker never reads or writes a TV profile to handle an incoming button.
 async function prepareShadowSpeed(system, home) {
+    if (system === "dos") return configureSpeed(system, "", true).plan;
+    if (system === "pc") return;
     const overrides = {
         ngc: ".config/dolphin-emu/Hotkeys.ini", wii: ".config/dolphin-emu/Hotkeys.ini",
         nes: ".config/fceux-guystation/fceux.cfg", ps2: "pcsx2/bin/inis/PCSX2_keys.ini"
@@ -571,7 +573,11 @@ function createShadowBindings({system, metadata, keyboardProfile, controllerProf
             motion = setInterval(moveBrowser, 16);
         }
     }
-    const singlePad = system === "browser" ? browserKeys : system === "media" ? mediaKeys :
+    const computer = system === "pc" || system === "dos";
+    const gameEscape = computer || system === "scummvm" || system === "undertale";
+    let lastEscape = 0;
+    const singlePad = computer ? {...browserKeys, Start: 13, Select: 27, X: 32, Y: 17} :
+        system === "browser" ? browserKeys : system === "media" ? mediaKeys :
         system === "scummvm" ? {...browserKeys, Start: 116, Select: 27, Y: 32, L: 76, R: 83} :
         system === "undertale" ? {...shadowKeys, A: 90, B: 88, X: 67, Start: 67} : null;
     const pads = singlePad ? [singlePad] : shadowPadKeys(system, metadata);
@@ -589,6 +595,15 @@ function createShadowBindings({system, metadata, keyboardProfile, controllerProf
             if (key === 27) {
                 if (controllerNum) continue;
                 target = "Home";
+                if (gameEscape) {
+                    if (down && held.has("0:key27")) continue;
+                    const now = Date.now();
+                    if (down && now - lastEscape <= 500) lastEscape = 0;
+                    else {
+                        if (down) lastEscape = now;
+                        target = 27;
+                    }
+                }
             } else if (action === "Screenshot") {
                 if (controllerNum) continue;
                 target = shadowKeys.Screenshot;
@@ -618,7 +633,7 @@ function createShadowBindings({system, metadata, keyboardProfile, controllerProf
             }
             bind(source + "pad" + code, value ? (control === "Home" ? "Home" : keys[control]) : undefined);
         } else if (type === 3 && axes[code] && Number.isFinite(value)) {
-            if (system === "browser" || (system === "scummvm" && code < 2)) return browserStick(code, value);
+            if (system === "browser" || ((computer || system === "scummvm") && code < 2)) return browserStick(code, value);
             const control = axes[code] + (value < 0 ? "-" : "+");
             if (mapping) {
                 const opposite = axes[code] + (value < 0 ? "+" : "-");
@@ -650,6 +665,7 @@ function createShadowBindings({system, metadata, keyboardProfile, controllerProf
         else if (path === "/screencast/buttons") keyboardInput(body);
     }
     function release(player) {
+        if (!player) lastEscape = 0;
         if (player !== undefined) {
             if (!Number.isInteger(player) || !pads[player]) return;
             for (const source of held.keys()) {

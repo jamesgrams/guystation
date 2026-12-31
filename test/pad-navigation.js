@@ -68,7 +68,7 @@ async function fixture(page, server, errors, remotes = [], sent) {
             emit(name, data, reply) {
                 if (["mirror-register", "pip-register", "launch-register", "device-remote-register", "walkie-listen"].includes(name)) return;
                 if (name === "menu-fullscreen") return reply(false);
-                if (name === "pip-list") return data([]);
+                if (name === "pip-list" || name === "power-list") return data([]);
                 if (name === "mirror-list") return data([{id: "other", name: "Other device"}, {id: "tv", name: "TV"}]);
                 const route = data.url && data.url.split("?")[0];
                 // Leave Browser Controls' video preview waiting for its peer.
@@ -304,7 +304,7 @@ async function check(page, server) {
     await press("B");
     await focused("restore-save");
     assert.deepStrictEqual(await page.evaluate(() => historyChanges), []);
-    await press("A", "Left");
+    await press("A", "Right");
     await focused("Yes");
     await press("A");
     assert.deepStrictEqual(await page.evaluate(() => historyChanges),
@@ -432,11 +432,18 @@ async function check(page, server) {
     assert.strictEqual(await page.$$eval(".modal #power-options-form button", buttons =>
         buttons.some(button => button.textContent.trim() === "Players")), false);
     await focused("open-settings");
+    if (!server) {
+        assert.strictEqual(await page.$(".modal #reboot-machine"), null);
+        await press("Up", "Up", "Up");
+        await focused("power-device");
+        await press("Right", "Down", "Down", "Down", "Down");
+        await focused("open-settings");
+    }
     await press("Up", "A");
     await page.waitForSelector(".modal #are-you-sure");
     await focused("No");
     await press("B");
-    await focused("Reboot Machine");
+    await focused("reboot-machine");
     await press("Down");
     await focused("open-settings");
     await press("A");

@@ -121,7 +121,7 @@ async function citraSpeedAvailable(home, nandPath) {
 }
 
 function configureSpeed(system, text, shadow = false, secondary) {
-    if (system === "dos" && !shadow) return {plan: {hold: "F12", modifier: "Alt_L", label: "Fast"}, text};
+    if (system === "dos") return {plan: {hold: "F12", modifier: "Alt_L", label: "Fast"}, text};
     const flat = system === "nes" || system === "ps2";
     const doc = system === "sg" ? readBlastemConfig(text) :
         readEzNativeIni(text, flat, ["nds", "gba", "3ds", "ps1"].includes(system) ? "=" : " = ");

@@ -237,9 +237,9 @@ async function verifyWindowsDisc(directory, disc) {
 // Never point the raw-device link (e.g. e::) at an ISO file. Wine can then
 // report the host filesystem's label instead of the CD volume's. A CD-ROM
 // drive plus the two .windows-* files gives it the original label and serial.
-async function attachWindowsDisc({prefix, directory, disc, win95 = false, indexed = false}) {
+async function attachWindowsDisc({prefix, directory, disc, win95 = false, indexed = false, host = process.env}) {
     const root = await verifyWindowsDisc(directory, disc);
-    const env = {...process.env, WINEPREFIX: prefix, WINEDEBUG: "-all"};
+    const env = {...host, WINEPREFIX: prefix, WINEDEBUG: "-all"};
     if (win95) {
         env.WINEARCH = "win32";
         env.CUPS_SERVER = "/dev/null";
@@ -373,7 +373,8 @@ async function windowsDiscProfile(prefix, disc, rom) {
     return profile;
 }
 
-async function windowsDiscEnvironment(host, profile, helpers = path.resolve("node_modules/.guystation")) {
+const defaultHelpers = path.resolve(__dirname, "../../node_modules/.guystation");
+async function windowsDiscEnvironment(host, profile, helpers = defaultHelpers) {
     const env = {...host, WINEPREFIX: profile.prefix};
     if (!profile.win95) return env;
     // Modern printer drivers can crash old print dialogs on startup. Keep
@@ -474,7 +475,7 @@ async function windowsDiscGame(directory, installed) {
 async function prepareWindowsDisc({prefix, directory, entry, rom, host = process.env}) {
     const profile = await windowsDiscProfile(prefix, entry.disc, rom);
     const env = await windowsDiscEnvironment(host, profile);
-    const drive = await attachWindowsDisc({...profile, directory, disc: entry.disc});
+    const drive = await attachWindowsDisc({...profile, directory, disc: entry.disc, host});
     const installed = rom.name !== entry.installer && path.isAbsolute(rom.name);
     const game = installed && !profile.indexed && await windowsDiscGame(directory, rom.location);
     return {
@@ -532,7 +533,7 @@ async function startDiscDesktop(host, pulse = host, indexed = false) {
         const options = {env: host, timeout: 3000};
         if (indexed) {
             await new Promise((resolve, reject) => {
-                presenter = spawn(path.resolve("node_modules/.guystation/indexed-display"), [env.DISPLAY, auth, "GuyStation PC"],
+                presenter = spawn(path.join(defaultHelpers, "indexed-display"), [env.DISPLAY, auth, "GuyStation PC"],
                     {env: host, stdio: ["ignore", "pipe", "ignore"]});
                 timer = setTimeout(() => reject(new Error("Palette display timed out")), 5000);
                 presenter.once("error", reject);
@@ -564,7 +565,7 @@ async function startDiscDesktop(host, pulse = host, indexed = false) {
 
 // Early InstallShield launchers can reject a machine with more than 2 GB
 // of RAM. Identify the installer by its companion files, never by game name.
-async function installerEnvironment(rom, env, helpers = path.resolve("node_modules/.guystation")) {
+async function installerEnvironment(rom, env, helpers = defaultHelpers) {
     if (!/^disc\//i.test(rom.name) || !/^setup\.exe$/i.test(path.basename(rom.name))) return env;
     const names = (await fs.readdir(path.dirname(rom.location))).map(name => name.toLowerCase());
     if (!names.includes("ikernel.ex_") || !names.includes("setup.inx")) return env;

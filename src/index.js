@@ -12,7 +12,7 @@ const fs = require('fs');
 const fsExtra = require('fs-extra');
 const { findLaunchRom, selectSaveLink, readMetadataFile, updateMetadataFile, emulatorArguments,
     restoreCitraMetadata, ensureVbamSaveOverrides } = require("./lib/game-files");
-const { createShadowSession } = require("./lib/shadow-session");
+const { createShadowSession, shadowComputer } = require("./lib/shadow-session");
 const {graphicsCommand} = require("./lib/shadow-desktop");
 const {createSpeedControl, configureSpeed, citraSpeedAvailable} = require("./lib/emulator-speed");
 const saveHistory = require("./lib/save-history");
@@ -468,6 +468,7 @@ const shadowLaunch = createShadowSession({
     busy: () => requestLocked || pendingGameLaunches > 0 || stoppingGuystation,
     resolve: resolveShadowGame,
     authorize: authorizeShadowPlayer,
+    monitorWineInstall,
     browserWorker: () => startShadowBrowser(browser),
     onLocksChanged: locks => io.emit("shadow-locks", locks),
     onGamesChanged: games => io.emit("shadow-games", games),
@@ -3769,6 +3770,19 @@ async function resolveDevicePip(source) {
         script: entry && entry.script};
 }
 
+// Both launchers use the same local prefix and installer discovery. The
+// station owns catalog writes even when the installer runs in a private PID namespace.
+async function monitorWineInstall({game, parents}, {prefix, entry, launchRom}) {
+    if( pcInstaller ) pcInstaller.stop();
+    pcInstaller = null;
+    if( !entry || (entry.installer && launchRom.name !== entry.installer) ) return;
+    pcInstaller = await preparePcInstaller({
+        prefix, game, entry, filename: generateGameMetaDataLocation(SYSTEM_PC, game, parents),
+        interval: WATCH_FOLDERS_INTERVAL, refresh: () => getData()
+    }).catch(err => console.warn("Couldn't monitor this Wine installation:", err.message));
+    return pcInstaller;
+}
+
 async function resolveShadowGame(item) {
     const {system, profileNames = [], gameProfiles = []} = item;
     let {game, parents, extension} = item;
@@ -3793,6 +3807,7 @@ async function resolveShadowGame(item) {
         if( !game ) throw new Error(ERROR_MESSAGES.playlistItemsRequired);
         entry = entry.games[game];
     }
+    if( entry.discImport ) throw new Error(entry.discError || "Wait for the disc import to finish.");
     if( entry.status === STATUS_DOWNLOADING ) throw new Error(ERROR_MESSAGES.romNotYetDownloaded);
     if( entry.status === STATUS_ROM_FAILED ) throw new Error(ERROR_MESSAGES.romFailedDownload);
     if( system === BROWSER ) {
@@ -3808,6 +3823,10 @@ async function resolveShadowGame(item) {
     const rom = launchRom.location;
     if( system === MEDIA ) return {system, rom};
     const metadata = await readSystemMetadata(system);
+    if( system === SYSTEM_PC || system === SYSTEM_DOS ) {
+        return shadowComputer({system, metadata, launchRom, entry, winePrefix: WINE_PREFIX,
+            directory: generateGameDir(system, game, parents), gamesRoot: generateGamesDir(system)});
+    }
     await fsExtra.access(metadata.command, fs.constants.X_OK);
     const saves = await fsExtra.realpath(generateSavesDir(system, game, parents, {player: {id: item.playerId}}));
     const save = await fsExtra.realpath(path.join(saves, CURRENT_SAVE_DIR));
@@ -4243,22 +4262,14 @@ async function openGame(system, game, restart=false, parents=[], dontSaveResolut
                             path.resolve("node_modules/.guystation/virtualgl"));
                     }
                 }
-                if( pcInstaller ) pcInstaller.stop();
-                pcInstaller = null;
                 // Installers often open additional files relative to their working directory.
                 if( launchRom ) {
                     options.cwd = path.dirname(launchRom.location);
                     midi = await startWineMidi(launchRom.location, pulseMuteOptions())
                         .catch(err => console.warn("Wine MIDI unavailable:", err.message));
                 }
-                if( gameDictEntry && (!gameDictEntry.installer || launchRom.name === gameDictEntry.installer) ) {
-                    // Take the snapshot before spawning. A fast installer may finish before the first poll.
-                    pcInstaller = await preparePcInstaller({
-                        prefix: env.WINEPREFIX, game, entry: gameDictEntry,
-                        filename: generateGameMetaDataLocation(system, game, parents),
-                        interval: WATCH_FOLDERS_INTERVAL, refresh: () => getData()
-                    }).catch(err => console.warn("Couldn't monitor this Wine installation:", err.message));
-                }
+                // A fast installer may finish before the first poll.
+                await monitorWineInstall({game, parents}, {prefix: env.WINEPREFIX, entry: gameDictEntry, launchRom});
             }
             currentEmulator = proc.spawn(command, arguments, options);
             if( discDesktop ) currentEmulator.once("close", discDesktop.stop);

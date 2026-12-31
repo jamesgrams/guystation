@@ -176,8 +176,31 @@ function registerMirroring(io, {resolvePip, pipWorker, isLocalGame}) {
             if (!self || self.launchable || self.tv === undefined) return;
             self.launchable = true;
             self.home = !!capabilities && capabilities.home === true;
+            if (capabilities && typeof capabilities.fullscreen === "boolean") self.fullscreen = capabilities.fullscreen;
             changed();
             if (self.home) publishLocalGames();
+        });
+        socket.on("power-state", fullscreen => {
+            if (!self || self.fullscreen === undefined || typeof fullscreen !== "boolean" || self.fullscreen === fullscreen) return;
+            self.fullscreen = fullscreen;
+            changed();
+        });
+        socket.on("power-list", ack => {
+            if (typeof ack !== "function") return;
+            ack(!self ? [] : Array.from(devices.values()).filter(peer => peer.fullscreen !== undefined)
+                .map(peer => ({id: peer.id, name: peer.name, tv: peer.tv, self: peer === self, fullscreen: peer.fullscreen})));
+        });
+        // Machine operations use the existing station endpoints. The browser
+        // channel can only refresh a particular client or set its display mode.
+        socket.on("power-on", (request, ack) => {
+            if (typeof ack !== "function") return;
+            const peer = request && devices.get(request.id);
+            if (!self || self.fullscreen === undefined || !peer || peer === self || peer.tv ||
+                peer.fullscreen === undefined || !["enter", "exit", "refresh"].includes(request.action)) return ack("unavailable");
+            peer.socket.timeout(5000).emit("power-on", request.action, (error, result) => {
+                if (error) return ack("unconfirmed");
+                ack(["done", "gesture", "unsupported", "unavailable"].includes(result) ? result : "failed");
+            });
         });
         socket.on("local-game", item => {
             if (!self || !self.home || self.tv) return;

@@ -45,6 +45,16 @@ async function loadMenu(page, server, errors) {
             done('{"hasUpdates":false}');
         };
         window.requests = [];
+        window.otherActions = [];
+        window.deviceLaunch = {
+            watchPower(update) {
+                window.screens = update;
+                update([{id: "tv", tv: true, self: isServer, name: "GuyStation · A123", fullscreen: false},
+                    {id: "phone", name: "Phone · ABCD", fullscreen: true, self: false, tv: false}]);
+                return () => { window.screens = null; };
+            },
+            async power(id, action) { otherActions.push([id, action]); return "done"; }
+        };
         socket = {connected: true, emit(event, value, reply) {
             if (isServer || event !== "menu-fullscreen") throw new Error(event);
             requests.push(value);
@@ -60,17 +70,24 @@ async function openMenu(page, local, remote) {
     await page.waitForSelector(".modal-shown #power-options-form");
     const label = id => page.$eval(".modal #" + id, button => button.innerText);
     assert.strictEqual(await label("menu-fullscreen"), local ? "Exit Fullscreen" : "Enter Fullscreen");
-    assert.strictEqual(await label("refresh-page"), "Refresh Page");
-    assert(await page.$eval(".modal #refresh-page", button => {
-        const gapAfter = el => el.nextElementSibling.getBoundingClientRect().top - el.getBoundingClientRect().bottom;
-        return gapAfter(button) >= 10 && gapAfter(button) > gapAfter(button.previousElementSibling);
-    }), "Separate Refresh Page from station-wide actions");
-    if (remote === undefined) {
-        assert.strictEqual(await page.$(".modal #tv-menu-fullscreen"), null);
-    } else {
-        await page.waitForSelector(".modal #tv-menu-fullscreen:enabled");
-        assert.strictEqual(await label("tv-menu-fullscreen"), remote === null ? "Retry GuyStation Fullscreen" :
-            remote ? "Exit Fullscreen on GuyStation" : "Enter Fullscreen on GuyStation");
+    assert.strictEqual(await label("restart-guystation"), "Restart GuyStation");
+    const selector = ".modal #power-device";
+    const server = await page.evaluate(() => isServer);
+    assert.strictEqual(await page.$eval(selector, el => el.value), server ? "server" : "self");
+    if (!server) assert.strictEqual(await page.$eval(selector + ' option[value="server"]', el => el.text), "GuyStation · A123");
+    assert.strictEqual(!!await page.$(".modal #reboot-machine"), server);
+    assert.strictEqual(!!await page.$(".modal #update-guystation"), server);
+    if (remote !== undefined) {
+        await page.select(selector, "server");
+        await page.waitForSelector(".modal #menu-fullscreen:enabled");
+        assert.strictEqual(await label("menu-fullscreen"), remote === null ? "Retry Fullscreen" :
+            remote ? "Exit Fullscreen" : "Enter Fullscreen");
+    }
+    if (server || remote !== undefined) {
+        assert(await page.$eval(".modal #update-guystation", button => {
+            const gapBefore = el => el.getBoundingClientRect().top - el.previousElementSibling.getBoundingClientRect().bottom;
+            return gapBefore(button) >= 10 && gapBefore(button) > gapBefore(button.previousElementSibling);
+        }), "Visually separate station maintenance from the device actions");
     }
 }
 
@@ -85,7 +102,7 @@ async function checkMode(page, fullscreen, dom) {
 }
 
 async function refresh(page) {
-    await Promise.all([page.waitForNavigation({timeout: 7000}), page.click(".modal #refresh-page")]);
+    await Promise.all([page.waitForNavigation({timeout: 7000}), page.click(".modal #restart-guystation")]);
     assert.strictEqual(await page.evaluate(() => performance.getEntriesByType("navigation")[0].type), "reload");
 }
 
@@ -106,13 +123,13 @@ async function run() {
         // The host toggles Chrome's window while other browsers use the DOM API.
         for (const page of [tv, client]) {
             for (const fullscreen of [true, false]) {
-                await openMenu(page, !fullscreen, page === tv ? undefined : false);
+                await openMenu(page, !fullscreen);
                 await toggle(page, "menu-fullscreen");
                 await checkMode(page, fullscreen, page === client && fullscreen);
                 await checkMode(page === tv ? client : tv, false, false);
             }
         }
-        assert.deepStrictEqual(await client.evaluate(() => requests), [null, null]);
+        assert.deepStrictEqual(await client.evaluate(() => requests), []);
 
         // Check actual live TV state on each open, including a retry during restart.
         station.stoppingGuystation = true;
@@ -121,20 +138,40 @@ async function run() {
         await client.evaluate(() => {
             // A late response to the failed query must not settle the retry.
             const staleReply = lastReply;
-            document.querySelector(".modal #tv-menu-fullscreen").addEventListener("click",
+            document.querySelector(".modal #menu-fullscreen").addEventListener("click",
                 () => staleReply(true), {once: true});
         });
-        await client.click(".modal #tv-menu-fullscreen");
-        await client.waitForFunction(() => document.querySelector(".modal #tv-menu-fullscreen").innerText === "Enter Fullscreen on GuyStation");
-        await toggle(client, "tv-menu-fullscreen");
+        await client.click(".modal #menu-fullscreen");
+        await client.waitForFunction(() => document.querySelector(".modal #menu-fullscreen").innerText === "Enter Fullscreen");
+        await toggle(client, "menu-fullscreen");
         await checkMode(tv, true, false);
         await checkMode(client, false, false);
         await openMenu(client, false, true);
-        await toggle(client, "tv-menu-fullscreen");
+        await toggle(client, "menu-fullscreen");
         await checkMode(tv, false, false);
         await openMenu(client, false, false);
-        assert.deepStrictEqual(await client.evaluate(() => requests), [null, null, null, null, true, null, false, null]);
+        assert.deepStrictEqual(await client.evaluate(() => requests), [null, null, true, null, false, null]);
         assert.strictEqual(settingsReads(), 0, "explicit controls must ignore the saved launch mode");
+        // All three actions must follow the selected device and a disappearing
+        // target must never cause the next click to restart the server.
+        await client.select(".modal #power-device", "phone");
+        assert.strictEqual(await client.$(".modal #reboot-machine"), null);
+        assert.strictEqual(await client.$eval(".modal #menu-fullscreen", el => el.textContent), "Exit Fullscreen");
+        await toggle(client, "menu-fullscreen");
+        assert.strictEqual(await client.evaluate(() => screens), null);
+        await openMenu(client, false);
+        await client.select(".modal #power-device", "phone");
+        await client.click(".modal #restart-guystation");
+        await client.waitForSelector(".modal-shown #are-you-sure");
+        assert.match(await client.$eval(".modal .warning", el => el.innerText), /Phone · ABCD/);
+        await client.click(".modal #are-you-sure button:last-child");
+        assert.deepStrictEqual(await client.evaluate(() => otherActions), [["phone", "exit"], ["phone", "refresh"]]);
+        await openMenu(client, false);
+        await client.select(".modal #power-device", "phone");
+        await client.evaluate(() => screens([]));
+        assert(await client.$(".modal #restart-guystation:disabled"));
+        assert(await client.$(".modal #menu-fullscreen:disabled"));
+        await client.select(".modal #power-device", "self");
         await refresh(client);
         // Regular Browser launches still use the saved windowed preference.
         await station.applyBrowserWindowMode(tv, true);
@@ -143,7 +180,10 @@ async function run() {
         await checkMode(tv, false, false);
         assert.strictEqual(settingsReads(), 1);
         await openMenu(tv, false);
-        await refresh(tv);
+        await tv.click(".modal #restart-guystation");
+        await tv.waitForSelector(".modal-shown #are-you-sure");
+        assert.match(await tv.$eval(".modal .warning", el => el.innerText), /restart GuyStation/);
+        await tv.click(".modal #are-you-sure button:first-of-type");
         assert.deepStrictEqual(errors, []);
     } finally {
         await browser.close();

@@ -3,7 +3,7 @@
 window.deviceLaunch = (() => {
     "use strict";
     let connection, panel, press, heldModal, releaseTimer, swallowClick = false;
-    let local, games = [], viewing = false;
+    let local, games = [], viewing = false, powerView;
     const messages = {
         busy: "That screen is finishing another action. Try again in a moment.",
         form: "Finish or close the open form on that screen first.",
@@ -16,18 +16,34 @@ window.deviceLaunch = (() => {
 
     function attach(socket) {
         connection = socket;
+        const mode = window.matchMedia("(display-mode: fullscreen)");
+        const fullscreen = () => !!(document.fullscreenElement || document.webkitFullscreenElement || mode.matches);
+        let reported;
         const register = () => {
-            socket.emit("launch-register", {home: true});
+            reported = fullscreen();
+            socket.emit("launch-register", {home: true, fullscreen: reported});
             if (currentLocal()) socket.emit("local-game", local.item);
         };
+        const report = () => {
+            const state = fullscreen();
+            if (!socket.connected || reported === state) return;
+            reported = state;
+            socket.emit("power-state", state);
+        };
+        document.addEventListener("fullscreenchange", report);
+        document.addEventListener("webkitfullscreenchange", report);
+        if (mode.addEventListener) mode.addEventListener("change", report);
+        else if (mode.addListener) mode.addListener(report);
         socket.on("connect", register);
         if (socket.connected) register();
         socket.on("mirror-changed", hasViewer => {
             updateViewer(hasViewer === true);
             refresh();
+            refreshPower();
         });
         socket.on("disconnect", () => {
             if (panel) panel.update([]);
+            if (powerView) powerView([]);
             updateViewer(false);
             updateGames([]);
         });
@@ -36,6 +52,75 @@ window.deviceLaunch = (() => {
         socket.on("home-on", async (localId, reply) => {
             if (typeof reply === "function") reply(await receiveHome(localId));
         });
+        socket.on("power-on", async (action, reply) => {
+            if (typeof reply !== "function") return;
+            if (isServer) return reply("unavailable");
+            if (action === "refresh") {
+                // Let the acknowledgement leave before the socket disappears.
+                reply("done");
+                return setTimeout(() => location.reload(), 100);
+            }
+            if (action !== "enter" && action !== "exit") return reply("unavailable");
+            if (fullscreen() === (action === "enter")) return reply("done");
+            const result = await remoteFullscreen(action);
+            report();
+            reply(result);
+        });
+    }
+
+    async function remoteFullscreen(action) {
+        if (window.guystationScreensaver) window.guystationScreensaver.reset();
+        if (action === "exit") {
+            // A page cannot take a browser out of its own F11 or kiosk mode.
+            if (!document.fullscreenElement && !document.webkitFullscreenElement) return "unsupported";
+            try {
+                await (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+                return "done";
+            } catch (_) { return "failed"; }
+        }
+        const page = document.documentElement;
+        const enter = page.requestFullscreen || page.webkitRequestFullscreen;
+        if (!enter || document.fullscreenEnabled === false) return "unsupported";
+        try {
+            await enter.call(page);
+            return "done";
+        } catch (_) {
+            // A network request can't supply a trusted click. Offer one on
+            // the destination without closing its current game or form.
+            if (!document.getElementById("power-enter-fullscreen")) {
+                const button = createButton("Enter Fullscreen", async event => {
+                    event.stopPropagation();
+                    try { await enter.call(page); }
+                    catch (_) { createToast("This browser couldn’t enter fullscreen."); }
+                    button.closest(".toast").remove();
+                });
+                button.id = "power-enter-fullscreen";
+                button.classList.add("no-top");
+                createToast(button);
+            }
+            return "gesture";
+        }
+    }
+
+    function watchPower(update) {
+        powerView = update;
+        refreshPower();
+        return () => { if (powerView === update) powerView = null; };
+    }
+
+    function refreshPower() {
+        const view = powerView;
+        if (!view) return;
+        if (!connection || !connection.connected) return view([]);
+        connection.emit("power-list", devices => {
+            if (view === powerView && connection.connected) view(devices);
+        });
+    }
+
+    function power(id, action) {
+        if (!connection || !connection.connected) return Promise.resolve("unavailable");
+        return new Promise(resolve => connection.timeout(7000).emit("power-on", {id, action},
+            (error, status) => resolve(error ? "unconfirmed" : status)));
     }
 
     function refresh() {
@@ -440,5 +525,5 @@ window.deviceLaunch = (() => {
         e.preventDefault();
         e.stopImmediatePropagation();
     }, true);
-    return {attach, openHome, setLocalGame, running, quitLocal, hasViewer: () => viewing};
+    return {attach, openHome, setLocalGame, running, quitLocal, watchPower, power, hasViewer: () => viewing};
 })();

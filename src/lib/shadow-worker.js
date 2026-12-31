@@ -13,10 +13,13 @@ const {createSpeedControl} = require("./emulator-speed");
 const {translateEzKey} = require("./ez-bindings");
 const {readEzNativeIni} = require("./ez-config-files");
 const {inheritSettings} = require("./shadow-preferences");
+const {prepareWindowsDisc, startDiscDesktop, installerEnvironment} = require("./disc-windows");
+const {signalWineGames, wineDisplayArgs} = require("./pc-installer");
 const run = promisify(execFile);
 const wait = promisify(setTimeout);
 
 let desktop, controls, speed, emulator, gameWindow, gamePage, paused, closing;
+let computerEnv, wineEnv, paletteDisplay;
 const send = (type, data) => {
     if (process.connected) process.send({type, data}, () => {});
 };
@@ -31,17 +34,21 @@ async function close(error) {
     if (controls) controls.close();
     if (running()) {
         const stopped = new Promise(resolve => emulator.once("exit", resolve));
-        if (paused) emulator.kill("SIGCONT");
+        if (paused) signalGame("SIGCONT");
         // A window close lets emulators flush their battery-backed saves.
         if (gameWindow) {
             await wmctrl(["-ic", gameWindow]).catch(() => {});
             await Promise.race([stopped, wait(2500)]);
         }
         if (running()) {
-            emulator.kill("SIGTERM");
+            signalGame("SIGTERM");
             await Promise.race([stopped, wait(1000)]);
         }
     }
+    // Let the private wineserver flush registry changes before its namespace
+    // disappears. Never signal the station's wineserver.
+    if (wineEnv) await run("wineserver", ["-w"], {env: wineEnv, timeout: 2500}).catch(() => {});
+    if (paletteDisplay) await paletteDisplay.stop();
     if (desktop) await desktop.close().catch(() => {});
     process.exit(0);
 }
@@ -156,9 +163,45 @@ async function launchSteam({engine, directory, runtime}, env) {
     if (!closing) emulator = spawn(executable, args, {env, cwd: directory, stdio: ["ignore", "ignore", "inherit"]});
 }
 
+function signalGame(signal) {
+    // Wine's /wait process is only a launcher. The game itself runs in a
+    // different process, sometimes under winevdm for a 16-bit executable.
+    if (wineEnv) signalWineGames(computerEnv.GUYSTATION_GAME_WINDOW, signal);
+    if (running()) emulator.kill(signal);
+}
+
+async function computerOptions({system, wine, args}) {
+    computerEnv = {...desktop.env, GUYSTATION_GAME_WINDOW: path.basename(desktop.env.HOME)};
+    if (system === "dos") {
+        // Only this game uses the private display. SDL can keep fullscreen
+        // through DOS mode switches without grabbing input from the TV.
+        return {...computerEnv, DOSBOX_SDL_FULLSCREEN: "true", DOSBOX_SDL_OUTPUT: "opengl",
+            DOSBOX_SDL_AUTOLOCK: "false", DOSBOX_SDL_FULLRESOLUTION: "1280x720", SDL_MOUSE_RELATIVE: "0"};
+    }
+    const {entry, prefix, winePrefix, launchRom, directory} = wine;
+    const disc = entry.disc && await prepareWindowsDisc({prefix: winePrefix, directory, entry, rom: launchRom, host: computerEnv});
+    let env = disc ? disc.env : {...computerEnv, WINEPREFIX: prefix};
+    if (env.WINEPREFIX !== prefix) throw new Error("The Windows installation changed. Reopen Shadow Launch.");
+    const settings = disc ? disc.settings : entry;
+    if (disc && disc.dataPath) args.push(disc.dataPath);
+    args.push(...wineDisplayArgs(settings, launchRom, "1280x720"));
+    if (settings.wineAudioLatencyMs) env.PULSE_LATENCY_MSEC = String(settings.wineAudioLatencyMs);
+    if (disc) env = await installerEnvironment(launchRom, env);
+    // Xvfb already provides the single video mode that older 3D games need.
+    // Only indexed games need the extra 256-color display and presenter.
+    if (disc && disc.indexed) {
+        paletteDisplay = await startDiscDesktop(env, env, true);
+        env = paletteDisplay.env;
+        delete env.GUYSTATION_VIRTUALGL;
+    }
+    wineEnv = env;
+    return env;
+}
+
 async function launchEmulator(spec) {
     const {metadata, system, args} = spec;
-    const env = {...desktop.env};
+    const computer = system === "pc" || system === "dos";
+    const env = computer ? await computerOptions(spec) : {...desktop.env};
     await prepareShadowControls({...spec, home: env.HOME, env});
     if (system === "ps2") args.push("--nogui");
     if (system === "ps1") {
@@ -184,12 +227,12 @@ async function launchEmulator(spec) {
     }
     const plan = await prepareShadowSpeed(system, env.HOME).catch(err => console.warn("Speed Up unavailable:", err.message));
     if (plan) speed = createSpeedControl(plan, {
-        shadow: true, env: desktop.env, holdKey: controls.holdKey, focused: () => !closing && !paused && running(),
+        shadow: true, env: desktop.env, holdKey: plan.modifier ? undefined : controls.holdKey, focused: () => !closing && !paused && running(),
         publish: state => send("speed", state)
     });
     const command = await graphicsCommand(system, metadata.command, args, env);
     if (closing) return;
-    emulator = spawn(command, args, {env, stdio: "ignore"});
+    emulator = spawn(command, args, {env, cwd: computer ? path.dirname(spec.rom) : undefined, stdio: "ignore"});
 }
 
 async function waitForGame(spec) {
@@ -204,6 +247,25 @@ async function waitForGame(spec) {
     });
     for (let i = 0; i < 100 && !closing; i++) {
         await wait(150);
+        if (spec.system === "dos" || spec.system === "pc") {
+            if (paletteDisplay) {
+                // The palette presenter exists before Wine has even booted.
+                // Wait for a real window on the nested display before pausing.
+                const guest = await run("wmctrl", ["-l"], {env: wineEnv, timeout: 2000}).catch(() => null);
+                if (!guest || !guest.stdout.trim()) continue;
+            }
+            // SDL replaces its splash and Wine can own several child windows.
+            // Use the same tagged-window matcher and resize logic as the TV.
+            const args = [path.resolve(__dirname, "../../scripts/game-window.py")];
+            if (spec.system === "dos") args.push("--dosbox");
+            const options = {env: computerEnv, timeout: 3000};
+            const found = await run("python3", args, options).catch(() => null);
+            if (!found) continue;
+            const active = await run("xdotool", ["getactivewindow"], options).catch(() => null);
+            if (!active || !/^\d+$/.test(active.stdout.trim())) continue;
+            gameWindow = active.stdout.trim();
+            return;
+        }
         const {stdout} = await wmctrl(["-lpGx"]);
         const windows = stdout.trim().split("\n").map(line => line.split(/\s+/)).filter(fields =>
             (Number(fields[2]) === emulator.pid || (steam && fields[2] === "0" &&
@@ -316,7 +378,7 @@ async function launch(spec) {
 async function setPaused(value) {
     if (!!paused === value) return;
     paused = value;
-    if (running()) emulator.kill(value ? "SIGSTOP" : "SIGCONT");
+    if (running()) signalGame(value ? "SIGSTOP" : "SIGCONT");
     if (gamePage) await gamePage.evaluate(pause => {
         const media = document.querySelector("video,audio");
         if (!media) return;

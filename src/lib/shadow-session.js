@@ -7,12 +7,14 @@ const {randomBytes} = require("crypto");
 const {fork, execFile} = require("child_process");
 const run = require("util").promisify(execFile);
 const {shadowPlayerCounts, shadowKeys} = require("./shadow-controls");
+const {emulatorArguments} = require("./game-files");
+const {windowsDiscProfile} = require("./disc-windows");
 const saveHistory = require("./save-history");
 
-const supported = new Set(["gba", "snes", "nes", "sg", "n64", "nds", "3ds", "ps1", "ps2", "psp", "ngc", "wii", "browser", "media", "steam"]);
+const supported = new Set(["gba", "snes", "nes", "sg", "n64", "nds", "3ds", "ps1", "ps2", "psp", "ngc", "wii", "browser", "media", "steam", "pc", "dos"]);
 const shared = new Set(["browser", "media"]);
 const dolphin = new Set(["ngc", "wii"]);
-const accelerated = new Set(["ngc", "wii", "n64", "psp", "3ds"]);
+const accelerated = new Set(["ngc", "wii", "n64", "psp", "3ds", "pc"]);
 const quitHint = "Open Shadow Launch to resume or quit the game.";
 const validPart = value => typeof value === "string" && value && value !== "." && value !== ".." && !/[\/\0]/.test(value);
 
@@ -67,10 +69,39 @@ function shadowGraphics(system, env, args) {
     } catch (_) { /* A read-only install can still use a temporary cache. */ }
 }
 
+// PC and DOS games save in the installed program or its Wine prefix, not
+// in emulator save slots. Never bind an arbitrary absolute ROM's parent.
+async function shadowComputer({system, metadata, directory, gamesRoot, launchRom, entry, winePrefix}) {
+    const pc = system === "pc";
+    const command = pc ? "wine" : "dosbox";
+    if (metadata.command !== command && metadata.command !== "/usr/bin/" + command) {
+        throw new Error("Use the standard " + command + " launcher for Shadow Launch.");
+    }
+    metadata = {...metadata, command: "/usr/bin/" + command};
+    await fs.access(metadata.command, fs.constants.X_OK);
+    const rom = await fs.realpath(launchRom.location);
+    if (!(await fs.stat(rom)).isFile()) throw new Error("Select a game executable.");
+    const spec = {system, metadata, rom, args: emulatorArguments(metadata, launchRom, directory, "", "")};
+    const root = await fs.realpath(gamesRoot);
+    const game = await fs.realpath(directory);
+    if (!game.startsWith(root + path.sep) || path.relative(root, game) !== path.relative(gamesRoot, directory)) {
+        throw new Error("Shadow Launch needs a game folder inside this system's library.");
+    }
+    if (rom.startsWith(game + path.sep) && !(pc && entry.disc)) {
+        spec.portable = path.dirname(rom);
+    }
+    if (pc) {
+        const {disc, installer, wineAudioLatencyMs, wineUseDesktopSize} = entry;
+        const {prefix} = await windowsDiscProfile(winePrefix, disc, launchRom);
+        spec.wine = {prefix, winePrefix, directory, launchRom, entry: {rom: entry.rom, disc, installer, wineAudioLatencyMs, wineUseDesktopSize}};
+    }
+    return spec;
+}
+
 // Give the worker its own PID namespace, devices, settings and temporary files.
 // No physical/virtual pads, audio hardware or TV display credentials are inherited.
 // A missing sandbox must fail the launch, never fall back to the host desktop.
-function startWorker(home, save, system, account) {
+function startWorker(home, save, system, account, spec) {
     const env = {
         PATH: process.env.PATH, LANG: process.env.LANG || "C.UTF-8",
         HOME: home, TMPDIR: home, XDG_RUNTIME_DIR: home,
@@ -89,6 +120,16 @@ function startWorker(home, save, system, account) {
         }
         if (process.getuid() !== account.uid) Object.assign(credentials, {uid: account.uid, gid: account.gid});
         args.push("--bind", save, path.join(home, "steam-save"));
+    } else if (system === "pc" || system === "dos") {
+        const {portable, wine} = spec;
+        if (wine) args.push("--bind", wine.prefix, wine.prefix);
+        if (portable) {
+            args.push("--bind", portable, portable);
+            for (const name of ["metadata.json", "saves", "guystation-players"]) {
+                const file = path.join(portable, name);
+                if (fs.existsSync(file) && !fs.lstatSync(file).isSymbolicLink()) args.push("--ro-bind", file, file);
+            }
+        }
     } else if (save) args.push("--bind", save, save);
     if (save && (system === "wii" || system === "3ds")) {
         // The console sees the same persistent files through a second mount.
@@ -105,7 +146,7 @@ function startWorker(home, save, system, account) {
 }
 
 function createShadowSession({tvSystem, busy, resolve, authorize, recordLaunch, recordTime, onLocksChanged = () => {}, onGamesChanged = () => {}, worker = startWorker,
-    browserWorker, grace = 5 * 60 * 1000, startup = 45000, guestTimeout = 30000}) {
+    browserWorker, monitorWineInstall, grace = 5 * 60 * 1000, startup = 45000, guestTimeout = 30000}) {
     // A socket can own several paused games but can only connect to one
     // stream at a time. Reserve its viewer slot before the first async launch.
     const sessions = new Map(); // public launch ID -> session
@@ -380,7 +421,17 @@ function createShadowSession({tvSystem, busy, resolve, authorize, recordLaunch, 
                     if ((await fs.realpath(spec.save)) !== spec.save) throw new Error("Steam needs a local save directory.");
                     if (session.closing) return;
                 }
-                session.child = worker(home, spec.save, spec.system, spec.account);
+                let installer;
+                if (spec.wine) {
+                    const {prefix} = spec.wine;
+                    await fs.ensureDir(prefix);
+                    if (prefix === "/" || await fs.realpath(prefix) !== prefix) throw new Error("Shadow Launch needs a local Wine prefix.");
+                    if (session.closing) return;
+                    if (monitorWineInstall) installer = await monitorWineInstall(session.item, spec.wine);
+                    if (session.closing) return;
+                }
+                session.child = worker(home, spec.save, spec.system, spec.account, spec);
+                if (installer && session.child.pid) installer.start(session.child);
             }
             const child = session.child;
             child.on("error", err => {
@@ -720,4 +771,4 @@ function createShadowSession({tvSystem, busy, resolve, authorize, recordLaunch, 
     };
 }
 
-module.exports = {createShadowSession, conflict, startWorker};
+module.exports = {createShadowSession, conflict, startWorker, shadowComputer};

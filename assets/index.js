@@ -1295,7 +1295,7 @@ function enableControls() {
     }, true);
     document.onkeydown = function(event) {
         if( event.key === "Escape" || event.keyCode === 27 ) {
-            if( shadowViewer ) {
+            if( shadowViewer && !(shadowViewer.ready && shadowViewer.gameEscape) ) {
                 event.preventDefault();
                 if( !event.repeat ) closeModal(true);
                 return;
@@ -1383,7 +1383,7 @@ function enableControls() {
         // for the video
         else if( enableModalControls && document.querySelector(".modal #remote-screencast-form video, .modal #browser-controls-form video, .black-background video") ) {
             if( shadowViewer ) {
-                if( event.target && event.target.closest && event.target.closest("button, input, select") ) return;
+                if( event.keyCode !== 27 && event.target && event.target.closest && event.target.closest("button, input, select") ) return;
                 event.preventDefault();
             }
             var browserControl = document.querySelector(".modal #browser-controls-form");
@@ -6195,7 +6195,7 @@ function shadowLaunchTarget(row, running) {
         parents: parentsStringToArray(row.getAttribute("data-parents") || "")
     };
     // The server resolves these names once, without applying EZ Config to the TV.
-    if( !["browser", "media", "steam"].includes(target.system) ) {
+    if( !nonSaveSystems.includes(target.system) ) {
         var gameProfiles = gameEzAssignments(target);
         if( gameProfiles.some(Boolean) ) target.gameProfiles = gameProfiles;
         var profiles = getCurrentAutoloadProfiles();
@@ -6290,7 +6290,8 @@ function openShadowLaunch(row, automatic, {deviceReply, managedGame} = {}) {
     var target = shadowLaunchTarget(row, running);
     var launchPlayer = shadowPlayerContext();
     var guest = false;
-    var viewer = {ready: false, guest: false, token: target.token, quitId: running && running.quitId};
+    var viewer = {ready: false, guest: false, token: target.token, quitId: running && running.quitId,
+        gameEscape: ["pc", "dos", "steam"].includes(target.system)};
     if( previous ) {
         var lastTitle = menuGameTitle(shadowGameEntry(previous));
         notice = blocker ? lastTitle + " uses the same emulator. Quit it for everyone to launch this game?" :
@@ -8607,121 +8608,174 @@ async function toggleLocalFullscreen(form) {
     }
 }
 
-function tvFullscreenButton(form) {
-    const button = createButton("GuyStation Fullscreen", () => request(fullscreen === null ? null : !fullscreen));
-    button.id = "tv-menu-fullscreen";
-    let fullscreen = null;
-    function request(value) {
-        if( button.disabled ) return;
-        button.disabled = true;
-        let settled = false;
+/**
+ * Display power options for this window, another browser or the station.
+ */
+function displayPowerOptions() {
+    const form = createMenuForm("power-options-form", "Power Options");
+    const picker = createMenu(null, [], "power-device", "Device");
+    const select = picker.querySelector("select");
+    form.appendChild(picker);
+    if( window.screenMirror && screenMirror.identify ) form.appendChild(screenMirror.identify(document.createElement("small")));
+
+    const fullscreen = createButton("", toggle);
+    fullscreen.id = "menu-fullscreen";
+    const restart = createButton("Restart GuyStation", restartDevice);
+    restart.id = "restart-guystation";
+    const update = createButton("Update GuyStation", () => stationAction("update"));
+    update.id = "update-guystation";
+    update.disabled = true;
+    const reboot = createButton("Reboot Machine", () => stationAction("reboot"));
+    reboot.id = "reboot-machine";
+    const settings = createButton("Settings", displaySettings);
+    settings.id = "open-settings";
+    form.append(fullscreen, restart, settings);
+    updatePowerRunningGames(form);
+
+    const screenMode = matchMedia("(display-mode: fullscreen)");
+    let devices = [], stationFullscreen, stationReported, checkedUpdates = false, pending = false, query = 0;
+    const station = () => select.value === "server";
+    const local = () => select.value === "self" || (isServer && station());
+    const remote = () => devices.find(device => device.id === select.value);
+    function render() {
+        const target = remote();
+        const state = local() ? !!(document.fullscreenElement || document.webkitFullscreenElement || screenMode.matches) :
+            station() ? stationFullscreen : target && target.fullscreen;
+        fullscreen.textContent = state === null ? "Retry Fullscreen" :
+            state === undefined ? "Fullscreen" : state ? "Exit Fullscreen" : "Enter Fullscreen";
+        fullscreen.disabled = pending || !select.value || state === undefined;
+        restart.disabled = pending || !select.value;
+        if( station() ) {
+            if( !update.parentNode ) restart.after(update, reboot);
+            if( !checkedUpdates ) {
+                checkedUpdates = true;
+                makeRequest("GET", "/system/has-updates", [], text => {
+                    update.disabled = !JSON.parse(text).hasUpdates;
+                });
+            }
+        } else {
+            update.remove();
+            reboot.remove();
+        }
+    }
+    function populate(screens) {
+        devices = screens.filter(screen => !screen.self && !screen.tv);
+        const server = screens.find(screen => screen.tv);
+        const changed = server && stationReported !== undefined && server.fullscreen !== stationReported;
+        stationReported = server && server.fullscreen;
+        const before = select.options.length ? select.value : isServer ? "server" : "self";
+        const stationName = isServer ? "GuyStation (This Device)" : server && server.name || "GuyStation";
+        const options = [new Option(stationName, "server")];
+        if( !isServer ) options.unshift(new Option("This Device", "self"));
+        for( const device of devices ) options.push(new Option(device.name, device.id));
+        // Never direct a pending restart to another screen after a disconnect.
+        const available = options.some(option => option.value === before);
+        if( !available ) {
+            options.unshift(new Option("Choose a Device", ""));
+            options[0].disabled = true;
+        }
+        if( options.length !== select.options.length || options.some((option, i) =>
+            option.value !== select.options[i].value || option.text !== select.options[i].text) ) {
+            select.replaceChildren(...options);
+            select.value = available ? before : "";
+        }
+        if( changed && station() && !isServer && stationFullscreen !== undefined ) queryStation(null);
+        else render();
+    }
+    function queryStation(value) {
+        const request = ++query;
+        stationFullscreen = undefined;
+        render();
         const done = state => {
-            if( settled ) return;
-            settled = true;
+            if( query !== request ) return;
+            query++;
             clearTimeout(timer);
-            button.disabled = false;
-            fullscreen = typeof state === "boolean" ? state : null;
-            button.textContent = fullscreen === null ? "Retry GuyStation Fullscreen" :
-                fullscreen ? "Exit Fullscreen on GuyStation" : "Enter Fullscreen on GuyStation";
-            if( value !== null && form.closest(".modal") ) {
-                if( fullscreen === value ) closeModal();
-                else createToast("Couldn’t change fullscreen on GuyStation.");
+            stationFullscreen = typeof state === "boolean" ? state : null;
+            if( !station() || !form.closest(".modal") ) return;
+            render();
+            if( value !== null ) {
+                if( state === value ) closeModal();
+                else alertError("Couldn’t change fullscreen on GuyStation.");
             }
         };
         const timer = setTimeout(() => done(null), 5000);
         if( socket && socket.connected ) socket.emit("menu-fullscreen", value, done);
         else done(null);
     }
-    request(null);
-    return button;
-}
-
-/**
- * Display power options.
- */
-function displayPowerOptions() {
-    var form = document.createElement("div");
-    form.appendChild( createFormTitle("Power Options") );
-    form.setAttribute("id", "power-options-form");
-    if( window.screenMirror && screenMirror.identify ) form.appendChild(screenMirror.identify(document.createElement("small")));
-    var fullscreenButton = createButton('<span class="enter-fullscreen">Enter Fullscreen</span><span class="exit-fullscreen">Exit Fullscreen</span>',
-        () => toggleLocalFullscreen(form));
-    fullscreenButton.id = "menu-fullscreen";
-    form.appendChild(fullscreenButton);
-    if( !isServer ) form.appendChild(tvFullscreenButton(form));
-    var refresh = createButton("Refresh Page", () => window.location.reload());
-    refresh.id = "refresh-page";
-    form.appendChild(refresh);
-    var updateButton = createButton("Update GuyStation", function(event) {
-        if( (!event.detail || event.detail == 1) && !makingRequest && !this.classList.contains("inactive") ) {
-            displayConfirm( "Are you sure you want to update GuyStation?", function() { 
-                startRequest(); 
-                makeRequest( "GET", "/system/update", [], function() {
-                    createToast("Please restart GuyStation to apply updates");
-                    endRequest();
-                    closeModal();
-                }, function(responseText) {
-                    try {
-                        var message = JSON.parse(responseText).message;
-			            createToast(message);
-                    }
-                    catch(err) {
-                        createToast("An error occurred while trying to update");
-                    }
-                    endRequest();
-                } );
-            }, closeModal);
-        }
-    });
-    updateButton.classList.add("inactive");
-    form.appendChild(updateButton);
-    // See if there are updates
-    makeRequest( "GET", "/system/has-updates", [], function(responseText) {
-        var response = JSON.parse(responseText);
-        if( response.hasUpdates ) {
-            updateButton.classList.remove("inactive");
-        }
-    });
-    form.appendChild( createButton("Restart GuyStation", function(event) {
-        if( (!event.detail || event.detail == 1) && !makingRequest ) {
-            displayConfirm( "Are you sure you want to restart GuyStation?", function() { 
-                startRequest();
-                didRestart = true;
-                makeRequest( "GET", "/system/restart", [], null, function(responseText) {
-                    try {
-                        var message = JSON.parse(responseText).message;
-			            createToast(message);
-                    }
-                    catch(err) {
-                        createToast("Lost connection probably due to a successful restart.");
-                    }
-                    endRequest();
-                } );
-            }, closeModal);
-        }
-    }) );
-    form.appendChild( createButton("Reboot Machine", function(event) {
-        if( (!event.detail || event.detail == 1) && !makingRequest ) {
-            displayConfirm( "Are you sure you want to reboot GuyStation?", function() { 
-                startRequest();
-                didRestart = true;
-                makeRequest( "GET", "/system/reboot", [], null, function(responseText) {
-                    try {
-                        var message = JSON.parse(responseText).message;
-                        createToast(message);
-                    }
-                    catch(err) {
-                        createToast("Lost connection probably due to a successful reboot.");
-                    }
-                    endRequest();
-                } );
-            }, closeModal);
-        }
-    }) );
-    updatePowerRunningGames(form);
-    var settingsButton = createButton("Settings", displaySettings);
-    settingsButton.id = "open-settings";
-    form.appendChild(settingsButton);
+    select.onchange = () => {
+        if( station() && !isServer ) queryStation(null);
+        else render();
+    };
+    async function send(id, action) {
+        const result = await window.deviceLaunch.power(id, action);
+        const messages = {
+            gesture: "Tap Enter Fullscreen on the other device.",
+            unsupported: "Use that browser’s fullscreen control.",
+            unavailable: "That device disconnected.",
+            unconfirmed: "Couldn’t confirm the change. Check the other device."
+        };
+        if( result !== "done" ) createToast(messages[result] || "Couldn’t change that screen.");
+        return result === "done" || result === "gesture";
+    }
+    async function toggle() {
+        if( fullscreen.disabled ) return;
+        if( local() ) return toggleLocalFullscreen(form);
+        if( station() ) return queryStation(stationFullscreen === null ? null : !stationFullscreen);
+        const device = remote();
+        if( !device || pending ) return;
+        pending = true;
+        render();
+        const success = await send(device.id, device.fullscreen ? "exit" : "enter");
+        pending = false;
+        if( success && form.closest(".modal") && select.value === device.id ) closeModal();
+        else render();
+    }
+    function restartDevice() {
+        if( station() ) return stationAction("restart");
+        if( local() ) return window.location.reload();
+        const device = remote();
+        if( !device ) return;
+        displayConfirm("Reload GuyStation on " + device.name + "?", () => {
+            closeModal();
+            send(device.id, "refresh");
+        }, closeModal);
+    }
+    function stationAction(action) {
+        if( makingRequest || !station() ) return;
+        displayConfirm("Are you sure you want to " + action + " GuyStation?", () => {
+            startRequest();
+            didRestart = action !== "update";
+            makeRequest("GET", "/system/" + action, [], action === "update" ? () => {
+                createToast("Please restart GuyStation to apply updates");
+                endRequest();
+                closeModal();
+            } : null, text => {
+                let message;
+                try { message = JSON.parse(text).message; } catch(err) {}
+                createToast(message || (action === "update" ? "Couldn’t update GuyStation." :
+                    "Lost connection while waiting for GuyStation to " + action + "."));
+                endRequest();
+            });
+        }, closeModal);
+    }
+    // Controller Back remounts the same form with its selection intact.
+    form.onModalOpen = () => {
+        populate(devices);
+        const stop = window.deviceLaunch && deviceLaunch.watchPower && deviceLaunch.watchPower(populate);
+        if( screenMode.addEventListener ) screenMode.addEventListener("change", render);
+        else if( screenMode.addListener ) screenMode.addListener(render);
+        document.addEventListener("fullscreenchange", render);
+        document.addEventListener("webkitfullscreenchange", render);
+        select.onchange();
+        return () => {
+            query++;
+            if( stop ) stop();
+            if( screenMode.removeEventListener ) screenMode.removeEventListener("change", render);
+            else if( screenMode.removeListener ) screenMode.removeListener(render);
+            document.removeEventListener("fullscreenchange", render);
+            document.removeEventListener("webkitfullscreenchange", render);
+        };
+    };
     launchModal(form);
 }
 
@@ -8765,9 +8819,7 @@ function syncTvRemoteSelect(select, remotes, saved, hasRemotes) {
 }
 
 function displaySettings() {
-    var form = document.createElement("div");
-    form.id = "settings-form";
-    form.appendChild(createFormTitle("Settings"));
+    var form = createMenuForm("settings-form", "Settings");
     form.appendChild(document.createElement("h3")).textContent = "Browser";
     var classicView = createInput(!isBookshelfView(), "classic-view", "Classic View", "checkbox");
     var classicInput = classicView.querySelector("input");
@@ -8841,6 +8893,7 @@ function displaySettings() {
         var motionDetectGameLabel = createInput( json.motionDetectGame ? true: false, "motion-detect-game-checkbox", "Motion Detect Game: ", "checkbox");
         var motionDetectInput = motionDetectGameLabel.querySelector("input");
         var motionDetectSection = document.createElement("div");
+        motionDetectSection.className = "motion-settings";
         var selected = ( json.motionDetectGame && json.motionDetectGame.system && json.motionDetectGame.game && json.motionDetectGame.parents ) ? json.motionDetectGame : getSelectedValues();
         if( !systemsDict[selected.system] ) selected = getSelectedValues();
         motionDetectSection.appendChild( createSystemMenu( selected.system, false, false, true, false, true, false, false, false, true ) );
@@ -9096,9 +9149,7 @@ function displayQuickResume() {
     makeRequest("POST", "/quick-resume", {action: "list", omitSystems: true}, function(text) {
         endRequest();
         const {running, playing, items} = JSON.parse(text);
-        const form = document.createElement("div");
-        form.id = "quick-resume-form";
-        form.appendChild(createFormTitle("Quick Resume"));
+        const form = createMenuForm("quick-resume-form", "Quick Resume");
         function send(action, token, message) {
             if( makingRequest ) return;
             startRequest();
@@ -9146,9 +9197,8 @@ function selectedSaveSlot(form) {
 }
 
 function displaySaveHistory(selected) {
-    const form = document.createElement("div");
+    const form = createMenuForm("save-history-form", "Save History");
     const playerId = window.playerProfiles ? window.playerProfiles.id() : "default";
-    form.id = "save-history-form";
     const versions = document.createElement("select");
     versions.id = "save-version";
     const note = createWarning("");
@@ -9171,8 +9221,7 @@ function displaySaveHistory(selected) {
         }, () => launchModal(form));
     });
     restore.id = "restore-save";
-    form.append(createFormTitle("Save History"),
-        createSystemMenu(selected.system, false, true, true, true, true),
+    form.append(createSystemMenu(selected.system, false, true, true, true, true),
         createFolderMenu(selected.parents, selected.system, false, false, true, true),
         createGameMenu(selected.game, selected.system, false, true, selected.parents, true),
         createSaveMenu(selected.save, selected.system, selected.game, true, selected.parents),
@@ -9210,10 +9259,8 @@ function displaySaveHistory(selected) {
  * Display the menu to delete a save.
  */
 function displayDeleteSave() {
-    var form = document.createElement("div");
+    var form = createMenuForm("delete-save-form", "Delete Save");
     var selected = getSelectedValues(true, true);
-    form.setAttribute("id", "delete-save-form");
-    form.appendChild( createFormTitle("Delete Save") );
     form.appendChild( createSystemMenu( selected.system, false, true, true, true, true ) );
     form.appendChild( createFolderMenu( selected.parents, selected.system, false, false, true, true) );
     form.appendChild( createGameMenu(selected.game, selected.system, false, true, selected.parents, true) );
@@ -9237,10 +9284,8 @@ function displayDeleteSave() {
  * Change the active save or view the selected slot's history.
  */
 function displaySelectSave() {
-    var form = document.createElement("div");
+    var form = createMenuForm("change-save-form", "Change Save");
     var selected = getSelectedValues(true, true);
-    form.setAttribute("id", "change-save-form");
-    form.appendChild( createFormTitle("Change Save") );
     form.appendChild( createSystemMenu( selected.system, false, true, true, true, true ) );
     form.appendChild( createFolderMenu( selected.parents, selected.system, false, false, true, true) );
     form.appendChild( createGameMenu(selected.game, selected.system, false, true, selected.parents, true) );
@@ -9256,7 +9301,7 @@ function displaySelectSave() {
         if( !makingRequest ) displaySaveHistory(selectedSaveSlot(form));
     });
     historyButton.id = "save-history";
-    form.appendChild(historyButton);
+    form.insertBefore(historyButton, form.lastElementChild);
     launchModal( form );
 }
 
@@ -9281,10 +9326,8 @@ function cycleSave(offset) {
  * Rename a save.
  */
 function displayUpdateSave() {
-    var form = document.createElement("div");
+    var form = createMenuForm("update-save-form", "Update Save");
     var selected = getSelectedValues(true, true);
-    form.setAttribute("id", "update-save-form");
-    form.appendChild( createFormTitle("Update Save") );
     form.appendChild( createSystemMenu( selected.system, false, true, true, true, true, null, null, true ) );
     form.appendChild( createFolderMenu( selected.parents, selected.system, false, false, true, true, null, null, null, null, true) );
     form.appendChild( createGameMenu(selected.game, selected.system, false, true, selected.parents, true, null, true) );
@@ -9306,10 +9349,8 @@ function displayUpdateSave() {
  * Display the menu to add a save.
  */
 function displayAddSave() {
-    var form = document.createElement("div");
+    var form = createMenuForm("add-save-form", "Add Save");
     var selected = getSelectedValues(true, true);
-    form.setAttribute("id", "add-save-form");
-    form.appendChild( createFormTitle("Add Save") );
     form.appendChild( createSystemMenu( selected.system, false, true, true, true, true ) );
     form.appendChild( createFolderMenu( selected.parents, selected.system, false, false, true, true) );
     form.appendChild( createGameMenu(selected.game, selected.system, false, true, selected.parents, true) );
@@ -9332,10 +9373,8 @@ function displayAddSave() {
  * Display the menu to delete a game.
  */
 function displayDeleteGame() {
-    var form = document.createElement("div");
+    var form = createMenuForm("delete-game-form", "Delete Game");
     var selected = getSelectedValues(null, null, true, false, true);
-    form.setAttribute("id", "delete-game-form");
-    form.appendChild( createFormTitle("Delete Game") );
     form.appendChild( createSystemMenu( selected.system, false, true, true, false, false, true ) );
     form.appendChild( createFolderMenu( selected.parents, selected.system, false, false, true, false, null, true) );
     form.appendChild( createGameMenu(selected.game, selected.system, false, true, selected.parents, false, true) );
@@ -9360,9 +9399,7 @@ function displayDeleteGame() {
  * @param {HTMLElement} [details] - Additional information to show before the buttons.
  */
 function displayConfirm( message, yesCallback, noCallback, details ) {
-    var form = document.createElement("div");
-    form.setAttribute("id", "are-you-sure");
-    form.appendChild( createFormTitle("Are You Sure?") );
+    var form = createMenuForm("are-you-sure", "Are You Sure?");
     form.appendChild( createWarning(message) );
     if( details ) form.appendChild(details);
     form.appendChild( createButton( "No", function(event) { if(!event.detail || event.detail == 1) noCallback(event); } ) );
@@ -9374,13 +9411,11 @@ function displayConfirm( message, yesCallback, noCallback, details ) {
  * Display the menu to update a game.
  */
 function displayUpdateGame() {
-    var form = document.createElement("div");
+    var form = createMenuForm("update-game-form", "Update Game");
     var selected = getSelectedValues(false, false, false, false, true);
     var selectedGame = getGamesInFolder(selected.parents, selected.system)[selected.game];
     var mediaOnly = false;
     if( selectedGame.isPlaylist ) mediaOnly = true;
-    form.setAttribute("id", "update-game-form");
-    form.appendChild( createFormTitle("Update Game") );
     form.appendChild( createSystemMenu( selected.system, true, true, true, false, false ) );
     form.appendChild( createFolderMenu( selected.parents, selected.system, true, false, true, false) );
     form.appendChild( createGameMenu( selected.game, selected.system, true, true, selected.parents, false ) );
@@ -9461,12 +9496,10 @@ function translateSymlinks(gameDictEntry, system) {
  * Display the menu to add a game.
  */
 function displayAddGame() {
-    var form = document.createElement("div");
+    var form = createMenuForm("add-game-form", "Add Game");
     var current = document.querySelector(".system.selected");
     var selected = !current.querySelector(".game.selected") && gameSystemKeys().includes(current.dataset.system) ?
         {system: current.dataset.system, parents: []} : getSelectedValues(false, false, false, false, true);
-    form.setAttribute("id", "add-game-form");
-    form.appendChild( createFormTitle("Add Game") );
     var systemMenu = createSystemMenu(selected.system, false, true, false, false, false);
     form.appendChild(systemMenu);
     var selectedSystem = systemMenu.querySelector("select").value;
@@ -9674,7 +9707,7 @@ function parentsStringToArray(parents) {
  * @returns {HTMLElement} An input element wrapped by a label.
  */
 function createRomDownloadInput( required ) {
-    return createInput( "", "rom-download-input", "or Rom URL: ", null, required );
+    return createInput( "", "rom-download-input", "or ROM URL", null, required );
 }
 
 /**
@@ -9791,7 +9824,7 @@ function ensureRomInputAndPlaylistSelectIsDisplayedOrHidden( modal, old ) {
         var form = oldGameSelect.closest("#update-game-form");
         if( form ) {
             var error = getGamesInFolder(oldParents, oldSystem)[oldGame].discError;
-            form.querySelector(".warning").textContent = error || "If you do not wish to change a field, you may leave it blank.";
+            form.querySelector(".warning").textContent = error || "Leave fields blank to keep their current values.";
             form.classList.toggle("disc-available", !isFolder && !isPlaylist && ["pc", "media"].includes(oldSystem));
             setDiscInput(form, false);
         }
@@ -10245,7 +10278,7 @@ function createFolderMenu( parents, system, old, required, onlyWithGames, onlyWi
  * @returns {HTMLElement} An input element wrapped by a label.
  */
 function createRomFileInput(required) {
-    return createInput( null, "rom-file-input", "Rom File: ", "file", required );
+    return createInput( null, "rom-file-input", "ROM File", "file", required );
 }
 
 /**
@@ -10308,7 +10341,7 @@ function showDiscPicker(form, submit) {
     function selectDisc() {
         var disc = discs[drive.selectedIndex];
         tracks.classList.toggle("hidden", disc.kind === "windows");
-        tracks.firstElementChild.textContent = disc.kind === "dvd" ? "DVD Title: " : "Track: ";
+        tracks.firstElementChild.textContent = disc.kind === "dvd" ? "DVD Title" : "Track";
         track.length = 0;
         var longest = 0;
         for( var item of disc.tracks ) {
@@ -10417,7 +10450,7 @@ function addLabel( element, text ) {
     var id = element.getAttribute("id");
     label.setAttribute("for", id);
     var labelText = document.createElement("span");
-    labelText.innerText = text;
+    labelText.innerText = (text || "").replace(/:\s*$/, "");
     label.appendChild(labelText);
     label.appendChild(element);
     return label;
@@ -10545,6 +10578,14 @@ function createFormTitle( title ) {
     return element;
 }
 
+function createMenuForm(id, title) {
+    const form = document.createElement("div");
+    form.id = id;
+    form.className = "menu-form";
+    form.appendChild(createFormTitle(title));
+    return form;
+}
+
 /**
  * Launch a modal.
  * @param {HTMLElement} element - The element within the modal.
@@ -10567,6 +10608,7 @@ function launchModal( element, closeModalCallbackFunction, force ) {
         disableMenuControls = true;
         enableModalControls = true;
         document.body.appendChild(modal);
+        if( element.onModalOpen ) closeModalCallback = element.onModalOpen();
         // set timeout to force draw prior
         setTimeout( function() { 
             if( !modal.classList.contains("modal") ) return;
@@ -12595,7 +12637,7 @@ function emitScreencastInput(path, body, ack) {
     }
     var home = path === "/screencast/gamepad" && body.event.type === 1 && body.event.code === PADCODES["🏠"];
     var escape = path === "/screencast/buttons" && body.buttons.includes(27);
-    if( home || escape ) {
+    if( home || (escape && (!viewer.gameEscape || viewer.guest)) ) {
         // Finish this poll before releasing pads and removing the viewer.
         if( home ? body.event.value : body.down ) Promise.resolve().then(function() {
             if( shadowViewer === viewer ) closeModal(true);
